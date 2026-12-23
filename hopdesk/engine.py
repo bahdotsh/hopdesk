@@ -186,10 +186,11 @@ class Engine:
 
     def send(self, address: str, body: dict[str, Any]) -> None:
         """Send over the live link, once. ``ephemeral`` keeps the clipboard
-        out of the SDK's stored outbox. Raises when there is no link."""
+        out of the SDK's stored outbox. Raises when there is no link, and for
+        more than 256 KiB."""
         self.core.send_message_rich(
             address,
-            json.dumps({"hop": 1, **body}),
+            json.dumps({"hop": 1, **body}, ensure_ascii=False),
             SendMessageOptions(priority=MessagePriority.HIGH, ephemeral=True),
         )
 

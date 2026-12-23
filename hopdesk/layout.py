@@ -117,6 +117,15 @@ class Desk:
             out.append(_Rect(device, left, top, right, bottom))
         return out
 
+    def outline(self, device: str) -> list[tuple[float, float, float, float]]:
+        """Its monitors as x, y, width, height in shared units, measured from
+        where the device is placed."""
+        ox, oy = self.places[device]
+        return [
+            (r.left - ox, r.top - oy, r.right - r.left, r.bottom - r.top)
+            for r in self._rects_of(device)
+        ]
+
     def step(self, spot: Spot, dx: float, dy: float, *, stay: bool = False) -> Spot:
         """Move by ``dx, dy`` shared units and return where that ends. The
         pointer goes to another monitor or device only through an edge they
