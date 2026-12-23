@@ -1,7 +1,10 @@
 //! Two whole devices on this computer: real sessions, sockets and links.
 
 use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -55,13 +58,16 @@ impl Store {
 }
 
 fn start(store: &Store, name: &str, peers: &[&Side]) -> Side {
+    let ports: Vec<u16> = peers.iter().map(|side| side.node.listen_port().unwrap()).collect();
+    start_toward(store, name, &ports)
+}
+
+fn start_toward(store: &Store, name: &str, ports: &[u16]) -> Side {
     let mut poll = Poll::new().unwrap();
     let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
     let (todo, waiting) = mpsc::channel();
     let (send, wake) = (todo.clone(), waker.clone());
-    let at = |side: &&Side| {
-        PeerEntry::parse(&format!("127.0.0.1:{}", side.node.listen_port().unwrap())).unwrap()
-    };
+    let at = |port: &u16| PeerEntry::parse(&format!("127.0.0.1:{port}")).unwrap();
     let node = Node::start(
         Settings {
             profile: name.into(),
@@ -69,7 +75,7 @@ fn start(store: &Store, name: &str, peers: &[&Side]) -> Side {
             key: store.key,
             name: name.into(),
             listen: ([127, 0, 0, 1], 0).into(),
-            peers: peers.iter().map(at).collect(),
+            peers: ports.iter().map(at).collect(),
             discovery: false,
         },
         Arc::new(move |event| {
@@ -259,6 +265,57 @@ fn silence_is_noticed_before_the_link_ends() {
     assert!(since.elapsed() < Duration::from_secs(2), "{:?}", since.elapsed());
     until("lost", || a.link_log().len() >= 3);
     assert_eq!(a.link_log()[1..3], ["quiet", "down: lost"]);
+}
+
+/// Passes connections on to `to`. Those there when the count goes up carry
+/// nothing more, and do not close: as when the network was away and TCP waits
+/// long before it tries again.
+fn relay(to: u16) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stuck = Arc::new(AtomicUsize::new(0));
+    let count = stuck.clone();
+    std::thread::spawn(move || {
+        for near in listener.incoming() {
+            let near = near.unwrap();
+            let far = TcpStream::connect(("127.0.0.1", to)).unwrap();
+            let born = count.load(Ordering::SeqCst);
+            for (from, to) in [(&near, &far), (&far, &near)] {
+                let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                let count = count.clone();
+                std::thread::spawn(move || {
+                    let mut buffer = [0; 4096];
+                    while let Ok(read) = from.read(&mut buffer) {
+                        if count.load(Ordering::SeqCst) != born {
+                            // Closing is not passed on either.
+                            std::thread::park();
+                        }
+                        if read == 0 || to.write_all(&buffer[..read]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = to.shutdown(Shutdown::Both);
+                });
+            }
+        }
+    });
+    (port, stuck)
+}
+
+#[test]
+fn a_stream_that_is_stuck_does_not_keep_the_link_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = start(&Store::new(dir.path(), "a"), "a", &[]);
+    let (port, stuck) = relay(a.node.listen_port().unwrap());
+    let b = start_toward(&Store::new(dir.path(), "b"), "b", &[port]);
+    link(&a, &b);
+    both_up(&a, &b);
+    std::thread::sleep(Duration::from_millis(500)); // each has heard the other
+    stuck.fetch_add(1, Ordering::SeqCst);
+    a.job(Links::mute);
+    b.job(Links::mute);
+    until("lost", || !a.is_up() && !b.is_up() && a.link_log().len() >= 3);
+    until("up again", || a.is_up() && b.is_up());
 }
 
 #[test]

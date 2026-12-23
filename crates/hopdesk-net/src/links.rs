@@ -42,6 +42,9 @@ const NO_ADDRESS_WAIT: Duration = Duration::from_secs(1);
 /// life. The link itself waits three seconds before it gives up.
 const QUIET: Duration = Duration::from_secs(1);
 const MAX_LINKS: usize = 16;
+/// Kept until the answer comes. Anyone on the network may send here.
+const MAX_EARLY: usize = 8;
+const MAX_EARLY_BYTES: usize = 1500;
 const RECEIVE_BUFFER: usize = 256 * 1024;
 
 #[derive(Debug, PartialEq)]
@@ -62,6 +65,8 @@ struct Link {
     ours: bool,
     /// Set while the peer has not answered this device's offer.
     offered_at: Option<Instant>,
+    /// What came before the answer, for the link to read after it.
+    early: Vec<(SocketAddr, Vec<u8>)>,
     /// Why it ended, when this side knows better than the link does.
     reason: Option<&'static str>,
     due: Option<Instant>,
@@ -81,7 +86,13 @@ impl Link {
         let at = SocketAddr::new(theirs.host, theirs.port);
         self.theirs = Some(at);
         urgent(&self.socket, at);
-        self.link.connect(&theirs, Instant::now()).is_ok()
+        let connected = self.link.connect(&theirs, Instant::now()).is_ok();
+        for (source, bytes) in std::mem::take(&mut self.early) {
+            // From elsewhere, or not signed with what the offer said, the
+            // link ignores it.
+            self.link.handle_datagram(Instant::now(), source, &bytes);
+        }
+        connected
     }
 }
 
@@ -359,9 +370,11 @@ impl Links {
     }
 
     pub fn set_nearby(&mut self, nearby: Vec<Near>) {
-        self.nearby = nearby.into_iter().map(|n| (n.peer.clone(), n)).collect();
-        // One that left and came back is tried at once.
-        self.retry.retain(|peer, _| self.nearby.contains_key(peer));
+        let nearby = nearby.into_iter().map(|n| (n.peer.clone(), n)).collect();
+        let before = std::mem::replace(&mut self.nearby, nearby);
+        // One that left and came back is tried at once, also when an offer
+        // from before it left failed only since.
+        self.retry.retain(|peer, _| before.contains_key(peer) && self.nearby.contains_key(peer));
     }
 
     /// Makes every open link go quiet without a goodbye, as when Wi-Fi drops.
@@ -420,6 +433,14 @@ impl Links {
                     if link.theirs == Some(source) {
                         link.heard = Instant::now();
                         link.quiet = false;
+                    }
+                    // The peer starts before its answer is here. Dropped, its
+                    // first packets are sent again only after a while.
+                    if link.offered_at.is_some() {
+                        if link.early.len() < MAX_EARLY && size <= MAX_EARLY_BYTES {
+                            link.early.push((source, self.buffer[..size].to_vec()));
+                        }
+                        continue;
                     }
                     link.link.handle_datagram(Instant::now(), source, &self.buffer[..size]);
                     self.pump(token);
@@ -506,6 +527,7 @@ impl Links {
                 socket,
                 ours,
                 offered_at: ours.then_some(now),
+                early: Vec::new(),
                 reason: None,
                 due: None,
                 theirs: None,
@@ -639,6 +661,10 @@ impl Links {
                     }
                 }
                 RealtimeEvent::Ended(end) => {
+                    if end == RealtimeEnd::Lost && self.up.get(&link.peer) == Some(&token) {
+                        // The next offer goes over the stream, so it has to work.
+                        self.signals.silent(&link.peer, link.heard);
+                    }
                     let reason = link.reason.unwrap_or(match end {
                         RealtimeEnd::Closed => "closed",
                         RealtimeEnd::Lost => "lost",

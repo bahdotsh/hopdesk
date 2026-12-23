@@ -32,6 +32,15 @@ const MAX_STREAMS: usize = 64;
 const MAX_STREAMS_PER_HOST: usize = 8;
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_LONGEST: Duration = Duration::from_secs(30);
+/// For this long after a stream that worked, its device is probably coming
+/// back. A connection that waits long is one that the system asks for again
+/// ever more seldom, so short ones find it sooner.
+const EAGER: Duration = Duration::from_secs(60);
+const EAGER_TIMEOUT: Duration = Duration::from_secs(1);
+const EAGER_WAIT: Duration = Duration::from_millis(500);
+/// How often a stream that waits looks whether it was ended.
+#[cfg(windows)]
+const LOOK_EVERY: Duration = Duration::from_millis(250);
 const REFUSED_LONGEST: Duration = Duration::from_secs(600);
 /// A peer that takes no byte for this long is gone.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -82,6 +91,7 @@ struct Row {
     remote: SocketAddr,
     outbound: bool,
     peer: Option<String>,
+    since: Instant,
     queue: Sender<Vec<u8>>,
     flow: Arc<Flow>,
 }
@@ -142,6 +152,11 @@ fn listen(at: SocketAddr) -> io::Result<TcpListener> {
         let both = || -> io::Result<TcpListener> {
             let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
             socket.set_only_v6(false)?;
+            // Else a port the user chose is taken for a minute after hopdesk
+            // ends. On Windows it is not, and there this would let another
+            // program have the port as well.
+            #[cfg(unix)]
+            socket.set_reuse_address(true)?;
             socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, at.port())).into())?;
             socket.listen(16)?;
             Ok(socket.into())
@@ -161,6 +176,23 @@ fn tune(socket: &TcpStream) {
         .with_retries(3);
     let _ = SockRef::from(socket).set_tcp_keepalive(&keepalive);
     let _ = socket.set_nodelay(true);
+}
+
+/// Whether a read would return now, waiting up to `wait` for that.
+///
+/// Ending a stream shuts its socket down. Elsewhere that wakes a thread that
+/// is reading it. Windows leaves the thread there until the peer answers,
+/// which one that is gone never does. A read with a time limit would be
+/// simpler, but on Windows it can lose what arrives as it runs out.
+#[cfg(windows)]
+fn readable(socket: &TcpStream, wait: Duration) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, WSAPOLLFD};
+    let mut asked =
+        WSAPOLLFD { fd: socket.as_raw_socket() as usize, events: POLLRDNORM, revents: 0 };
+    // SAFETY: one live entry, and the socket outlives the call. An error
+    // counts as readable, and the read then says what it is.
+    unsafe { WSAPoll(&mut asked, 1, wait.as_millis() as i32) != 0 }
 }
 
 fn spawn(name: &str, run: impl FnOnce() + Send + 'static) {
@@ -228,6 +260,19 @@ impl Lan {
         }
         row.flow.queued.fetch_add(framed.len(), Ordering::Relaxed);
         let _ = row.queue.send(framed);
+    }
+
+    /// `peer` was last heard at `heard`, and nothing got through since. A
+    /// stream from before that is dead too, or takes many seconds to notice
+    /// that the network is back. One opened since then works.
+    pub(crate) fn silent(&self, peer: &str, heard: Instant) {
+        let table = lock(&self.inner.table);
+        let id = table.by_peer.get(peer).copied();
+        let id = id.filter(|id| table.rows.get(id).is_some_and(|row| row.since <= heard));
+        drop(table);
+        if let Some(id) = id {
+            self.inner.end(id, "nothing came from it");
+        }
     }
 
     pub(crate) fn stop(self) {
@@ -310,6 +355,7 @@ impl Inner {
         let mut delay = RETRY_FIRST;
         let mut refusals = 0u32;
         let mut reached: Option<String> = None;
+        let mut eager: Option<Instant> = None;
         loop {
             // Wait while the device is reached another way.
             let entries = {
@@ -332,7 +378,12 @@ impl Inner {
                     table = self.changed.wait(table).unwrap_or_else(PoisonError::into_inner);
                 }
             };
-            let timeout = if entries.len() > 1 { CONNECT_TIMEOUT_EACH } else { CONNECT_TIMEOUT };
+            let is_eager = eager.is_some_and(|until| Instant::now() < until);
+            let timeout = match entries.len() {
+                _ if is_eager => EAGER_TIMEOUT,
+                0 | 1 => CONNECT_TIMEOUT,
+                _ => CONNECT_TIMEOUT_EACH,
+            };
             let opened = entries.iter().find_map(|entry| {
                 TcpStream::connect_timeout(&entry.at, timeout).ok().map(|socket| (socket, entry))
             });
@@ -348,7 +399,10 @@ impl Inner {
                 }
             }
             if worked {
-                (wait, delay) = (RETRY_FIRST, RETRY_FIRST);
+                (wait, delay) = (EAGER_WAIT, RETRY_FIRST);
+                eager = Some(Instant::now() + EAGER);
+            } else if is_eager && refusals == 0 {
+                wait = EAGER_WAIT;
             } else {
                 delay = (delay * 2).min(RETRY_LONGEST);
             }
@@ -405,6 +459,7 @@ impl Inner {
                     remote,
                     outbound,
                     peer: None,
+                    since: Instant::now(),
                     queue,
                     flow: flow.clone(),
                 },
@@ -460,6 +515,12 @@ impl Inner {
                     return "no preamble in time".into();
                 }
             }
+            #[cfg(windows)]
+            while done.announced && !readable(socket, LOOK_EVERY) {
+                if !lock(&self.table).rows.contains_key(&id) {
+                    return "it was ended".into();
+                }
+            }
             let read = match reader.read(&mut buffer) {
                 Ok(0) => return "the peer closed it".into(),
                 Ok(read) => read,
@@ -508,6 +569,7 @@ impl Inner {
         }
         if let Some(row) = table.rows.get_mut(&id) {
             row.peer = Some(peer.to_owned());
+            row.since = Instant::now();
         }
         table.by_peer.insert(peer.to_owned(), id);
         if older.is_none() {
@@ -559,4 +621,23 @@ fn write(mut socket: TcpStream, waiting: &Receiver<Vec<u8>>, flow: &Flow) -> io:
         sent?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chosen_port_can_be_used_again_at_once() {
+        let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        let first = listen(any).unwrap();
+        let port = first.local_addr().unwrap().port();
+        let mut there = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (here, _) = first.accept().unwrap();
+        // The side that closes first is the one that keeps the port a while.
+        drop(here);
+        assert_eq!(there.read(&mut [0]).unwrap(), 0);
+        drop((there, first));
+        listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).unwrap();
+    }
 }
