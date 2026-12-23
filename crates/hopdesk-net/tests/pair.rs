@@ -13,6 +13,10 @@ use hopdesk_net::{Event, LinkEvent, Links, Node, Settings};
 use mio::{Events, Poll, Token, Waker};
 use serde_json::{json, Value};
 
+/// Seconds to link and connect. It takes about 2 alone, but the engines of all
+/// the tests save to one disk, and wait for each other there.
+const SETUP: u64 = 60;
+
 type Job = Box<dyn FnOnce(&mut Links) + Send>;
 
 enum Do {
@@ -173,8 +177,13 @@ impl Drop for Side {
 }
 
 #[track_caller]
-fn until(what: &str, mut check: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(20);
+fn until(what: &str, check: impl FnMut() -> bool) {
+    within(20, what, check);
+}
+
+#[track_caller]
+fn within(seconds: u64, what: &str, mut check: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(seconds);
     while !check() {
         assert!(Instant::now() < end, "never happened: {what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -190,19 +199,26 @@ fn pair(root: &Path) -> (Side, Side) {
 #[track_caller]
 fn link(a: &Side, b: &Side) {
     let code = a.node.create_link_code().unwrap();
-    until("linking", || {
-        if b.node.is_linked(a.node.address()) {
-            return a.node.is_linked(b.node.address());
+    let end = Instant::now() + Duration::from_secs(SETUP);
+    let mut last = String::from("never tried");
+    loop {
+        let sides = (a.node.is_linked(b.node.address()), b.node.is_linked(a.node.address()));
+        if sides == (true, true) {
+            return;
         }
-        let _ = b.node.link_with_code(&code);
+        assert!(Instant::now() < end, "never linked: {last}; linked on a, on b: {sides:?}");
+        if !sides.1 {
+            if let Err(error) = b.node.link_with_code(&code) {
+                last = error.to_string();
+            }
+        }
         std::thread::sleep(Duration::from_millis(300));
-        false
-    });
+    }
 }
 
 #[track_caller]
 fn both_up(a: &Side, b: &Side) {
-    until("both links up", || a.is_up() && b.is_up());
+    within(SETUP, "both links up", || a.is_up() && b.is_up());
 }
 
 #[test]

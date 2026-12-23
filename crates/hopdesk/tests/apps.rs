@@ -90,8 +90,17 @@ impl Drop for Side {
 }
 
 #[track_caller]
-fn until(what: &str, mut check: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(20);
+fn until(what: &str, check: impl FnMut() -> bool) {
+    within(20, what, check);
+}
+
+/// Seconds to link and connect. It takes about 2 alone, but the engines of all
+/// the tests save to one disk, and wait for each other there.
+const SETUP: u64 = 60;
+
+#[track_caller]
+fn within(seconds: u64, what: &str, mut check: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(seconds);
     while !check() {
         assert!(Instant::now() < end, "never happened: {what}");
         std::thread::sleep(Duration::from_millis(10));
@@ -106,10 +115,10 @@ fn keys(names: &[&str]) -> std::collections::BTreeSet<u16> {
 fn desk(root: &Path) -> (Side, Side) {
     let mac = Side::start(root, Os::Macos, &[]);
     let pc = Side::start(root, Os::Windows, &[&mac]);
-    until("they meet", || pc.app.state()["nearby"] == 1);
+    within(SETUP, "they meet", || pc.app.state()["nearby"] == 1);
     let code = mac.app.new_code().unwrap();
-    until("the code is taken", || pc.app.use_code(&code).is_ok());
-    until("both connect", || mac.is_up() && pc.is_up());
+    within(SETUP, "the code is taken", || pc.app.use_code(&code).is_ok());
+    within(SETUP, "both connect", || mac.is_up() && pc.is_up());
     let both = |side: &Side| side.app.state()["desk"].as_object().unwrap().len() == 2;
     until("both know both screens", || both(&mac) && both(&pc));
     let places = json!({ mac.app.address(): [0, 0], pc.app.address(): [1500, 0] });
