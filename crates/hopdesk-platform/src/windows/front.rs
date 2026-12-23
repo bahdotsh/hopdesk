@@ -4,7 +4,8 @@ use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    GetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeDefault,
+    TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
@@ -33,21 +34,33 @@ impl Drop for Handle {
     }
 }
 
-/// Whether a program runs as administrator. False if it cannot be told.
-fn elevated(process: HANDLE) -> bool {
-    // SAFETY: the token is closed once, and the value has the size given.
+/// One number about the user a program runs as.
+fn about(process: HANDLE, what: TOKEN_INFORMATION_CLASS) -> Option<i32> {
+    // SAFETY: the token is closed once, and both things asked for here are one
+    // 32-bit number.
     unsafe {
         let mut token = std::ptr::null_mut();
         if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
-            return false;
+            return None;
         }
         let token = Handle(token);
-        let mut value = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let (size, mut got) = (size_of::<TOKEN_ELEVATION>() as u32, 0);
+        let (mut value, mut got) = (0i32, 0);
         let to = (&raw mut value).cast();
-        GetTokenInformation(token.0, TokenElevation, to, size, &mut got) != 0
-            && value.TokenIsElevated != 0
+        let done = GetTokenInformation(token.0, what, to, size_of::<i32>() as u32, &mut got);
+        (done != 0).then_some(value)
     }
+}
+
+/// Whether a program runs as administrator. False if it cannot be told.
+fn elevated(process: HANDLE) -> bool {
+    about(process, TokenElevation).is_some_and(|value| value != 0)
+}
+
+/// Whether this user is an administrator whose programs do not all run as one.
+pub fn may_elevate() -> bool {
+    // SAFETY: a handle that needs no closing.
+    let kind = about(unsafe { GetCurrentProcess() }, TokenElevationType);
+    kind.is_some_and(|kind| kind != TokenElevationTypeDefault)
 }
 
 pub fn this_is_elevated() -> bool {

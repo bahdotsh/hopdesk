@@ -20,6 +20,10 @@ const GERMAN: &[(&str, &str)] = &[
 ];
 const FRENCH: &[(&str, &str)] =
     &[("Q", "aA"), ("A", "qQ"), ("W", "zZ"), ("Z", "wW"), ("1", "&1"), ("2", "é2"), (";", "mM")];
+const RUSSIAN: &[(&str, &str)] =
+    &[("C", "сС"), ("Z", "яЯ"), ("Y", "нН"), ("Q", "йЙ"), ("X", "чЧ"), ("V", "мМ")];
+const DVORAK: &[(&str, &str)] = &[("Q", "'\""), ("X", "qQ"), ("'", "-_")];
+const US: &[(&str, &str)] = &[];
 const LAYOUTS: [&[(&str, &str)]; 3] = [&[], GERMAN, FRENCH];
 
 fn us(usage: u16, shift: bool) -> String {
@@ -76,6 +80,8 @@ struct Typist {
     there: There,
     t: Translator,
     mods: u8,
+    /// A version that says nothing of what a shortcut's key types.
+    old: bool,
     down: BTreeSet<u16>,
     texts: String,
     events: Vec<String>,
@@ -108,6 +114,7 @@ impl Typist {
             there: There { layout: there, terminal },
             t: Translator::new(source, target, shortcuts),
             mods: 0,
+            old: false,
             down: BTreeSet::new(),
             texts: String::new(),
             events: vec![],
@@ -153,7 +160,13 @@ impl Typist {
         let char = match how.char {
             _ if !down => String::new(),
             Some(char) => char.into(),
-            None if mods & (CTRL | ALT | GUI) != 0 => String::new(),
+            None if mods & (CTRL | ALT | GUI) != 0 => {
+                if self.old {
+                    String::new()
+                } else {
+                    typed(self.layout, usage, false)
+                }
+            }
             None => typed(self.layout, usage, mods & SHIFT != 0),
         };
         let key = Key { usage, down, repeat: how.repeat, dead: how.dead, mods, char };
@@ -281,6 +294,49 @@ fn terminals_are_the_exception() {
         (Macos, Windows, "cmd+V", "ctrl+shift+V"),
     ] {
         let mut typist = Typist::with(source, target, &[], &[], true, true);
+        assert_eq!(typist.chord(sent), arrives, "{sent}");
+    }
+}
+
+#[test]
+fn a_shortcut_goes_by_the_letter_not_the_place() {
+    for (source, target, a, b, sent, arrives) in [
+        // The key a German keyboard has Z on is a US keyboard's Y.
+        (Windows, Windows, GERMAN, US, "ctrl+Y", "ctrl+Z"),
+        (Windows, Windows, US, GERMAN, "ctrl+Z", "ctrl+Y"),
+        (Windows, Windows, GERMAN, GERMAN, "ctrl+Y", "ctrl+Y"),
+        (Macos, Macos, FRENCH, US, "cmd+Q", "gui+A"),
+        (Windows, Linux, FRENCH, GERMAN, "ctrl+W", "ctrl+Y"),
+        // The tables too: undo stays undo, redo becomes the Mac's.
+        (Windows, Macos, GERMAN, US, "ctrl+Y", "gui+Z"),
+        (Windows, Macos, GERMAN, US, "ctrl+Z", "gui+shift+Z"),
+        (Windows, Macos, US, GERMAN, "ctrl+Y", "gui+shift+Y"),
+        (Macos, Windows, FRENCH, US, "cmd+A", "alt+F4"),
+        (Macos, Windows, FRENCH, US, "cmd+Q", "ctrl+A"),
+        // What is not on the other keyboard goes by its place.
+        (Windows, Macos, FRENCH, US, "ctrl+1", "gui+1"),
+        (Windows, Macos, US, FRENCH, "ctrl+1", "gui+1"),
+        (Windows, Macos, RUSSIAN, US, "ctrl+C", "gui+C"),
+        (Windows, Macos, US, RUSSIAN, "ctrl+C", "gui+C"),
+        (Windows, Macos, GERMAN, RUSSIAN, "ctrl+Y", "gui+Z"),
+        (Windows, Macos, RUSSIAN, GERMAN, "ctrl+Z", "gui+Y"),
+        (Windows, Macos, RUSSIAN, GERMAN, "ctrl+Y", "gui+shift+Y"),
+        // A key that types no letter is not the one the tables mean.
+        (Macos, Windows, DVORAK, US, "cmd+Q", "ctrl+'"),
+        (Macos, Windows, DVORAK, US, "cmd+X", "alt+F4"),
+    ] {
+        let mut typist = Typist::with(source, target, a, b, false, true);
+        assert_eq!(typist.chord(sent), arrives, "{sent} from {source:?} to {target:?}");
+    }
+    let mut typist = Typist::with(Windows, Macos, GERMAN, US, false, false);
+    assert_eq!(typist.chord("ctrl+Y"), "ctrl+Z", "also with translation off");
+}
+
+#[test]
+fn an_older_sender_is_still_understood() {
+    for (sent, arrives) in [("ctrl+C", "gui+C"), ("ctrl+Y", "gui+shift+Z"), ("Home", "gui+Left")] {
+        let mut typist = Typist::with(Windows, Macos, US, GERMAN, false, true);
+        typist.old = true;
         assert_eq!(typist.chord(sent), arrives, "{sent}");
     }
 }

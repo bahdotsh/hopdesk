@@ -70,21 +70,29 @@ impl Clipboard for Board {
     }
 
     fn read(&self) -> Option<Clip> {
-        let text = self.call(|env, board| {
+        self.call(|env, board| {
             let text = env.call_method(board, "read", "()Ljava/lang/String;", &[])?.l()?;
-            if text.is_null() {
+            if !text.is_null() {
+                let text = env.get_string(&JString::from(text))?.into();
+                return Ok(Some(Clip::Text(text)));
+            }
+            let png = env.call_method(board, "readPicture", "()[B", &[])?.l()?;
+            if png.is_null() {
                 return Ok(None);
             }
-            Ok(Some(String::from(env.get_string(&JString::from(text))?)))
-        })??;
-        Some(Clip::Text(text))
+            Ok(Some(Clip::Png(env.convert_byte_array(JByteArray::from(png))?)))
+        })?
     }
 
     fn write(&self, clip: &Clip) {
-        let Clip::Text(text) = clip else { return };
         self.call(|env, board| {
-            let text = env.new_string(text)?;
-            env.call_method(board, "write", "(Ljava/lang/String;)V", &[JValue::Object(&text)])?;
+            let (name, kind, what): (_, _, JObject) = match clip {
+                Clip::Text(text) => {
+                    ("write", "(Ljava/lang/String;)V", env.new_string(text)?.into())
+                }
+                Clip::Png(png) => ("writePicture", "([B)V", env.byte_array_from_slice(png)?.into()),
+            };
+            env.call_method(board, name, kind, &[JValue::Object(&what)])?;
             Ok(())
         });
     }

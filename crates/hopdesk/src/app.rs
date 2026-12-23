@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -81,6 +82,9 @@ pub struct App {
     url: OnceLock<String>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     failed: OnceLock<()>,
+    again: AtomicBool,
+    /// Whether it makes sense to offer to run as administrator.
+    may_elevate: bool,
 }
 
 /// Every linked device whose screens are known, connected or not, after this
@@ -108,6 +112,8 @@ impl App {
         let seat = Seat::new()?;
         let (todo, waiting) = mpsc::channel();
         let (asker, tell) = (seat.asker.clone(), todo.clone());
+        let may_elevate =
+            profile == "default" && platform.fake().is_none() && os::admin::may_elevate();
         let node = Node::start(
             Settings {
                 profile,
@@ -170,6 +176,8 @@ impl App {
             url: OnceLock::new(),
             threads: Mutex::default(),
             failed: OnceLock::new(),
+            again: AtomicBool::new(false),
+            may_elevate,
         });
         let (sender, asked) = (app.clone(), app.clone());
         let sync = Clips::new(
@@ -224,6 +232,20 @@ impl App {
     /// Whether it ended because something in it broke.
     pub fn failed(&self) -> bool {
         self.failed.get().is_some()
+    }
+
+    /// Whether it ended to start again with other rights.
+    pub fn again(&self) -> bool {
+        self.again.load(Ordering::SeqCst)
+    }
+
+    /// Lets this app control programs that run as administrator, or not. It
+    /// has to start again for that, by itself.
+    pub fn set_admin(&self, on: bool) -> Result<(), String> {
+        let done = if on { os::admin::turn_on() } else { os::admin::turn_off() };
+        done.map_err(|e| e.to_string())?;
+        self.again.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn set_url(&self, url: String) {
@@ -640,6 +662,7 @@ impl App {
                 "terminals": state.config.terminals,
             },
             "autostart": os::autostart::enabled(),
+            "admin": self.may_elevate.then(os::admin::on),
             "virtual": self.pretend(),
         })
     }

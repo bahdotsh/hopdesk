@@ -177,6 +177,15 @@ impl Desk {
         }
     }
 
+    fn quit(&self) -> Answer {
+        let app = self.app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100)); // the answer goes first
+            app.quit();
+        });
+        Answer::json(200, &json!({ "ok": true }))
+    }
+
     fn act(&self, action: &str, body: &Value) -> Answer {
         let app = &self.app;
         let word = |name: &str| body[name].as_str().ok_or_else(|| format!("missing {name}"));
@@ -207,14 +216,14 @@ impl Desk {
                 extra = Some(app.speedtest(address, seconds)?);
                 Ok(())
             }),
-            "quit" => {
-                let app = app.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(100)); // the answer goes first
-                    app.quit();
-                });
-                return Answer::json(200, &json!({ "ok": true }));
+            "admin" => {
+                let on = body["on"].as_bool().ok_or_else(|| "missing on".to_owned());
+                match on.and_then(|on| app.set_admin(on)) {
+                    Ok(()) => return self.quit(),
+                    Err(why) => Err(why),
+                }
             }
+            "quit" => return self.quit(),
             _ => return Answer::error(404, "no such action"),
         };
         if let Err(why) = done {

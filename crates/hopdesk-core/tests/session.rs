@@ -51,8 +51,15 @@ impl World<'_> {
 }
 
 impl Here for World<'_> {
-    fn typed(&self, _: u16, _: bool) -> String {
-        String::new()
+    /// The first has a German keyboard, where Y and Z trade places.
+    fn typed(&self, usage: u16, _: bool) -> String {
+        let german = self.me == 0;
+        let is = |name| named(name) == Some(usage);
+        match (is("Y"), is("Z")) {
+            (true, _) => if german { "z" } else { "y" }.into(),
+            (_, true) => if german { "y" } else { "z" }.into(),
+            _ => String::new(),
+        }
     }
     fn in_terminal(&self) -> bool {
         false
@@ -324,6 +331,18 @@ fn a_lost_move_is_repaired_and_a_click_lands_in_the_right_place() {
     net.button(A, true, 0);
     net.settle();
     assert_eq!(net.bodies[B].log[net.bodies[B].log.len() - 2..], ["move 140 405", "button 1 true"]);
+}
+
+#[test]
+fn a_shortcut_says_what_is_printed_on_its_key() {
+    let mut net = Net::new(2);
+    net.cross();
+    net.key(A, "Y", true, CTRL);
+    net.key(A, "Y", false, CTRL);
+    net.settle();
+    let z = named("Z").unwrap();
+    let log = &net.bodies[B].log;
+    assert_eq!(log[log.len() - 2..], [format!("key {z} true"), format!("key {z} false")]);
 }
 
 #[test]

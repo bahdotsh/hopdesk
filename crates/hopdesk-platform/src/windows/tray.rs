@@ -72,14 +72,14 @@ pub fn run(app: Arc<dyn Shell>, front: Arc<Front>, window_id: &AtomicIsize) {
         icon.uCallbackMessage = WM_TRAY;
         icon.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
         set_tip(&mut icon, "hopdesk");
+        // The taskbar does not run as administrator, and this may.
+        let taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
+        for message in [WM_TRAY, taskbar] {
+            ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, std::ptr::null_mut());
+        }
         Shell_NotifyIconW(NIM_ADD, &icon);
         front.refresh();
-        TRAY.set(Some(Tray {
-            app,
-            front,
-            icon,
-            taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
-        }));
+        TRAY.set(Some(Tray { app, front, icon, taskbar }));
         SetTimer(window, 1, TICK_MS, None);
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
