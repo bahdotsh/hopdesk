@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -417,6 +417,37 @@ fn a_restarted_network_reconnects() {
         let _ = b.node.send(&to, json!({"n": 3}));
         !a.seen.lock().unwrap().messages.is_empty()
     });
+}
+
+#[test]
+fn a_change_of_network_ends_only_what_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = pair(dir.path());
+    link(&a, &b);
+    both_up(&a, &b);
+    let before = b.link_log();
+    let moved = |held: BTreeSet<IpAddr>| {
+        let links = held.clone();
+        b.job(move |all| all.end_gone(&links));
+        b.node.follow_network(&held).unwrap();
+    };
+
+    // The address of the link is still there: it goes on, and so does the stream.
+    // Connecting sends nothing; links ask for their address the same way.
+    let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("192.0.2.1:9").unwrap();
+    moved([probe.local_addr().unwrap().ip(), [127, 0, 0, 1].into()].into());
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(b.link_log(), before);
+    let to = a.address();
+    b.node.send(&to, json!({"n": 1})).unwrap();
+    until("a message over what was kept", || !a.seen.lock().unwrap().messages.is_empty());
+    assert_eq!(b.link_log(), before);
+
+    // It is gone: both end at once, and come back by themselves.
+    moved(BTreeSet::new());
+    until("the end", || b.link_log().contains(&"down: its address is gone".to_owned()));
+    both_up(&a, &b);
 }
 
 #[test]

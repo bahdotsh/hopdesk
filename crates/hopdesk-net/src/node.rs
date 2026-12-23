@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -432,11 +432,28 @@ impl Node {
         self.shared.core.set_status(TransportStatus::Disconnected);
     }
 
-    /// After sleep or a change of network: open streams may be dead without
-    /// knowing it.
+    /// After sleep: open streams may be dead without knowing it.
     pub fn restart_network(&self) -> io::Result<()> {
         self.stop_network();
         self.start_network()
+    }
+
+    /// After a change of network, which left this computer the addresses
+    /// `held`. What goes on from one of those is kept.
+    pub fn follow_network(&self, held: &BTreeSet<IpAddr>) -> io::Result<()> {
+        // The engine sends through this lock, so it is not held for long.
+        let parts = lock(&self.shared.lan).as_mut().map(Lan::parts);
+        let Some((streams, discovery)) = parts else {
+            return self.restart_network();
+        };
+        streams.moved(held);
+        if let Some(discovery) = discovery {
+            discovery.stop();
+        }
+        if let Some(lan) = lock(&self.shared.lan).as_mut() {
+            lan.discover();
+        }
+        Ok(())
     }
 
     pub fn address(&self) -> &str {

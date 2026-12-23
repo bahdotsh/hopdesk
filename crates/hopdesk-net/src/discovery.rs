@@ -9,7 +9,7 @@ use std::sync::Arc;
 use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use sha2::{Digest, Sha256};
 
-use crate::lan::{Inner, PeerEntry};
+use crate::lan::{Inner, PeerEntry, FOUND};
 
 const SERVICE_TYPE: &str = "_offlineprotocol._tcp.local.";
 
@@ -106,12 +106,12 @@ impl Discovery {
                                 (SocketAddr::new(ip.to_ip_addr(), 0), scope)
                             });
                             lan.connect_to(
-                                format!("dns-sd:{}", info.get_fullname()),
+                                format!("{FOUND}{}", info.get_fullname()),
                                 entries(info.get_port(), address, ips),
                             );
                         }
                         ServiceEvent::ServiceRemoved(_, name) => {
-                            lan.retire(&format!("dns-sd:{name}"));
+                            lan.retire(&format!("{FOUND}{name}"));
                         }
                         _ => {}
                     }

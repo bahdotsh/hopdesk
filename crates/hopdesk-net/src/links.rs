@@ -383,7 +383,18 @@ impl Links {
         self.links.values_mut().for_each(|link| link.muted = true);
     }
 
-    /// Ends every link now, as after sleep or a change of network.
+    /// After a change of network, which left this computer the addresses
+    /// `held`: ends the links from another one, and lets the rest go on.
+    pub fn end_gone(&mut self, held: &BTreeSet<IpAddr>) {
+        let gone = |link: &Link| !held.contains(&link.link.description().host);
+        let gone = self.links.iter().filter(|(_, link)| gone(link));
+        for token in gone.map(|(token, _)| *token).collect::<Vec<_>>() {
+            self.close(token, "its address is gone");
+        }
+        self.retry.clear();
+    }
+
+    /// Ends every link now, as after sleep.
     pub fn end_all(&mut self) {
         for token in self.links.keys().copied().collect::<Vec<_>>() {
             self.close(token, "closed");

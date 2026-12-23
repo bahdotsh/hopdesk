@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
+use std::net::IpAddr;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -43,6 +44,8 @@ pub enum Do {
     /// Lets go of everything, then says so.
     End(SyncSender<()>),
     EndLinks,
+    /// This computer now has these addresses, and no others.
+    Moved(BTreeSet<IpAddr>),
     Speed(String, Duration, SyncSender<Answer>),
     #[doc(hidden)]
     Mute,
@@ -432,6 +435,7 @@ impl Worker {
                 self.session.end(hands);
                 hands.links.end_all();
             }
+            Do::Moved(held) => hands.links.end_gone(&held),
             Do::Speed(peer, length, done) => {
                 if self.speed.is_some() {
                     let _ = done.send(Err("a speed test is already running".into()));
