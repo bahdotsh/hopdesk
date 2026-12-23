@@ -461,9 +461,12 @@ impl Session {
         if let Some(here) = nearest(self.desk.monitors(&self.me), to.x, to.y) {
             self.set_home(here.clamp(to.x, to.y, 0), host);
         }
+        // Asked for first: a device that is left offers what was copied there.
+        if let Some(source) = &carried {
+            self.send_for(source, &self.me, host);
+        }
         self.release(None, host);
         if let Some(source) = carried {
-            self.send_for(&source, &self.me, host);
             self.expect(session, source, self.home, host);
         }
     }
@@ -748,7 +751,7 @@ impl Session {
         device: String,
         host: &mut dyn Host,
     ) {
-        // It comes after control has left here, for whoever got the files.
+        // It may come after control has left here, for whoever got the files.
         if step == DragStep::Haul {
             let may = |(to, when): &mut (String, [u32; 2])| to == peer && when.contains(&session);
             let current = session == self.claim.0 && peer == self.claim.1;
@@ -889,7 +892,8 @@ impl Session {
         match &mut self.drop {
             Some(drop) if drop.stage == Stage::Live => {
                 self.drop = None;
-                // This device's own mouse may have carried them since they began.
+                // This device's own mouse may have carried them since they began,
+                // and a button is let go where the pointer was last put.
                 host.move_to(at.0, at.1);
                 host.button(1, false);
             }

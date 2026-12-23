@@ -138,6 +138,9 @@ impl Host for World<'_> {
         self.body.gate.send_button_away();
     }
     fn haul(&mut self, to: &str, session: u32) {
+        // Crossing offers what was copied, which must not hold these up.
+        let offered = self.body.crossed.last().is_some_and(|(_, last)| last == to);
+        assert!(!offered, "what was copied went before the files in hand");
         self.body.drag.push(format!("haul {to} {session}"));
     }
     fn has_files(&self, from: &str, session: u32) -> bool {
