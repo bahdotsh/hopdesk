@@ -174,6 +174,7 @@ impl Hands {
 /// The thread that moves input holds one of these.
 pub struct EiInject {
     pub hands: Arc<Hands>,
+    pub shared: Arc<super::wayland::Shared>,
     pub asker: super::wayland::Asker,
 }
 
@@ -181,6 +182,7 @@ impl Inject for EiInject {
     fn watched(&mut self, watched: bool) {
         // The user may have moved the pointer since we last knew.
         lock(&self.hands.state).at = None;
+        self.shared.front.watched(watched);
         self.asker.ask(super::wayland::Do::Watched(watched));
     }
 

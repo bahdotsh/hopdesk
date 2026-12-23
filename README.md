@@ -128,8 +128,9 @@ On Linux with Wayland, because the desktop allows no more:
   45 to 48 ask again when the screens change. There, after a device moves to
   another side, the pointer does not cross within 100 pixels of a corner on that
   side until hopdesk starts again.
-- hopdesk cannot see which program is in front, so Cmd+C from a Mac is Ctrl+C in
-  a terminal too. Use Ctrl+Shift+C there.
+- Outside KDE, hopdesk knows which program is in front from what programs tell
+  screen readers. Some terminals tell nothing, such as kitty and Alacritty, and
+  Cmd+C from a Mac is Ctrl+C in those. Use Ctrl+Shift+C there.
 - Using the keyboard or mouse of a computer that another one controls does not
   take it back. Press the hotkey on the other.
 - A character that the keyboard layout cannot make, also not with a dead key,
