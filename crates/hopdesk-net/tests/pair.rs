@@ -1,0 +1,334 @@
+//! Two whole devices on this computer: real sessions, sockets and links.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use hopdesk_core::wire::{Frame, LATEST_PING};
+use hopdesk_net::lan::PeerEntry;
+use hopdesk_net::{Event, LinkEvent, Links, Node, Settings};
+use mio::{Events, Poll, Token, Waker};
+use serde_json::{json, Value};
+
+type Job = Box<dyn FnOnce(&mut Links) + Send>;
+
+enum Do {
+    Net(Event),
+    Job(Job),
+    Stop,
+}
+
+#[derive(Default)]
+struct Seen {
+    links: Vec<String>,
+    frames: Vec<Frame>,
+    trips: Vec<Duration>,
+    messages: Vec<(String, Value)>,
+    refused: Vec<String>,
+}
+
+/// One device: a node, and the thread that owns its links.
+struct Side {
+    node: Arc<Node>,
+    todo: Sender<Do>,
+    waker: Arc<Waker>,
+    seen: Arc<Mutex<Seen>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct Store {
+    root: PathBuf,
+    key: [u8; 32],
+}
+
+impl Store {
+    fn new(root: &Path, name: &str) -> Store {
+        Store { root: root.join(name), key: [name.as_bytes()[0]; 32] }
+    }
+}
+
+fn start(store: &Store, name: &str, peers: &[&Side]) -> Side {
+    let mut poll = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poll.registry(), Token(0)).unwrap());
+    let (todo, waiting) = mpsc::channel();
+    let (send, wake) = (todo.clone(), waker.clone());
+    let at = |side: &&Side| {
+        PeerEntry::parse(&format!("127.0.0.1:{}", side.node.listen_port().unwrap())).unwrap()
+    };
+    let node = Node::start(
+        Settings {
+            profile: name.into(),
+            root: store.root.clone(),
+            key: store.key,
+            name: name.into(),
+            listen: ([127, 0, 0, 1], 0).into(),
+            peers: peers.iter().map(at).collect(),
+            discovery: false,
+        },
+        Arc::new(move |event| {
+            let _ = send.send(Do::Net(event));
+            let _ = wake.wake();
+        }),
+    )
+    .unwrap();
+    let node = Arc::new(node);
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let mut links =
+        Links::new(node.address(), poll.registry().try_clone().unwrap(), 1, node.signaller());
+    let (owner, sees) = (node.clone(), seen.clone());
+    let thread = std::thread::spawn(move || {
+        let mut events = Events::with_capacity(64);
+        let linked = || -> BTreeSet<String> {
+            let others = owner.devices().into_iter().filter(|d| !d.this_device);
+            others.map(|d| d.address).collect()
+        };
+        links.set_linked(linked());
+        loop {
+            let now = Instant::now();
+            let wait = links.next_timeout().map(|at| at.saturating_duration_since(now));
+            poll.poll(&mut events, wait).unwrap();
+            for event in &events {
+                if event.token() != Token(0) {
+                    links.on_readable(event.token());
+                }
+            }
+            while let Ok(next) = waiting.try_recv() {
+                let mut seen = sees.lock().unwrap();
+                match next {
+                    Do::Stop => {
+                        links.end_all();
+                        return;
+                    }
+                    Do::Job(job) => job(&mut links),
+                    Do::Net(Event::Devices) => links.set_linked(linked()),
+                    Do::Net(Event::Nearby(near)) => links.set_nearby(near),
+                    Do::Net(Event::Signal(signal)) => links.on_signal(signal),
+                    Do::Net(Event::SignalFailed(id)) => links.on_signal_failed(&id),
+                    Do::Net(Event::Message { peer, body }) => seen.messages.push((peer, body)),
+                    Do::Net(Event::Refused { reason, .. }) => seen.refused.push(reason),
+                    Do::Net(Event::Linked(_)) => {}
+                }
+            }
+            links.tick(Instant::now());
+            while let Some(event) = links.poll_event() {
+                let mut seen = sees.lock().unwrap();
+                match event {
+                    LinkEvent::Up(_) => seen.links.push("up".into()),
+                    LinkEvent::Down(_, why) => seen.links.push(format!("down: {why}")),
+                    LinkEvent::Frame(peer, Frame::Ping { echo: false, reliable, n, stamp }) => {
+                        let echo = Frame::Ping { echo: true, reliable, n, stamp };
+                        if reliable {
+                            links.reliable(&peer, &echo);
+                        } else {
+                            links.latest(&peer, LATEST_PING, &echo);
+                        }
+                    }
+                    LinkEvent::Frame(_, Frame::Ping { stamp, .. }) => {
+                        seen.trips.push(Duration::from_nanos(nanos() - stamp));
+                    }
+                    LinkEvent::Frame(_, frame) => seen.frames.push(frame),
+                }
+            }
+        }
+    });
+    Side { node, todo, waker, seen, thread: Some(thread) }
+}
+
+fn nanos() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+impl Side {
+    fn job(&self, job: impl FnOnce(&mut Links) + Send + 'static) {
+        self.todo.send(Do::Job(Box::new(job))).unwrap();
+        self.waker.wake().unwrap();
+    }
+
+    fn address(&self) -> String {
+        self.node.address().to_owned()
+    }
+
+    fn link_log(&self) -> Vec<String> {
+        self.seen.lock().unwrap().links.clone()
+    }
+
+    fn is_up(&self) -> bool {
+        self.link_log().last().is_some_and(|l| l == "up")
+    }
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        let _ = self.todo.send(Do::Stop);
+        let _ = self.waker.wake();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[track_caller]
+fn until(what: &str, mut check: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !check() {
+        assert!(Instant::now() < end, "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn pair(root: &Path) -> (Side, Side) {
+    let a = start(&Store::new(root, "a"), "a", &[]);
+    let b = start(&Store::new(root, "b"), "b", &[&a]);
+    (a, b)
+}
+
+#[track_caller]
+fn link(a: &Side, b: &Side) {
+    let code = a.node.create_link_code().unwrap();
+    until("linking", || {
+        if b.node.is_linked(a.node.address()) {
+            return a.node.is_linked(b.node.address());
+        }
+        let _ = b.node.link_with_code(&code);
+        std::thread::sleep(Duration::from_millis(300));
+        false
+    });
+}
+
+#[track_caller]
+fn both_up(a: &Side, b: &Side) {
+    until("both links up", || a.is_up() && b.is_up());
+}
+
+#[test]
+fn linking_brings_a_link_up_and_frames_cross() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = pair(dir.path());
+    link(&a, &b);
+    both_up(&a, &b);
+    let to = b.address();
+    a.job(move |links| links.reliable(&to, &Frame::Leave { session: 4 }));
+    until("the frame", || b.seen.lock().unwrap().frames == [Frame::Leave { session: 4 }]);
+}
+
+#[test]
+fn a_dropped_link_reports_down_once_and_comes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = pair(dir.path());
+    link(&a, &b);
+    both_up(&a, &b);
+    a.job(Links::end_all);
+    until("up, down, up", || a.link_log().len() == 3 && b.link_log().len() == 3);
+    both_up(&a, &b);
+    assert_eq!(b.link_log().iter().filter(|l| l.starts_with("down")).count(), 1);
+}
+
+#[test]
+fn unlinking_ends_the_link_and_forgets_the_device_on_both_sides() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = pair(dir.path());
+    link(&a, &b);
+    both_up(&a, &b);
+    a.node.unlink(b.node.address()).unwrap();
+    until("both links down", || !a.is_up() && !b.is_up());
+    until("both forgotten", || {
+        !a.node.is_linked(b.node.address()) && !b.node.is_linked(a.node.address())
+    });
+}
+
+#[test]
+fn messages_come_only_from_linked_devices_and_no_link_opens_without_linking() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = pair(dir.path());
+    let to = b.address();
+    until("a session", || a.node.send(&to, json!({"n": 1})).is_ok());
+    // Pretend one side thinks they are linked: its offer must be declined.
+    for (side, other) in [(&a, &b), (&b, &a)] {
+        let other = other.address();
+        side.job(move |links| links.set_linked([other].into()));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(side.link_log().is_empty());
+        side.job(|links| links.set_linked(BTreeSet::new()));
+    }
+    assert!(b.seen.lock().unwrap().messages.is_empty());
+    link(&a, &b);
+    until("a message", || {
+        let _ = a.node.send(&to, json!({"n": 2}));
+        !b.seen.lock().unwrap().messages.is_empty()
+    });
+    let seen = b.seen.lock().unwrap();
+    assert_eq!(seen.messages[0], (a.address(), json!({"n": 2, "hop": 1})));
+}
+
+#[test]
+fn a_wrong_code_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = pair(dir.path());
+    assert!(b.node.link_with_code("not a code").is_err());
+    assert!(a.node.link_with_code(&a.node.create_link_code().unwrap()).is_err());
+}
+
+#[test]
+fn restarted_devices_reconnect_by_themselves() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = (Store::new(dir.path(), "a"), Store::new(dir.path(), "b"));
+    let mut addresses = Vec::new();
+    for run in 0..2 {
+        let a = start(&stores.0, "a", &[]);
+        let b = start(&stores.1, "b", &[&a]);
+        if run == 0 {
+            link(&a, &b);
+        }
+        both_up(&a, &b);
+        addresses.push((a.address(), b.address()));
+    }
+    assert_eq!(addresses[0], addresses[1]);
+}
+
+#[test]
+fn a_restarted_network_reconnects() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = pair(dir.path());
+    link(&a, &b);
+    both_up(&a, &b);
+    // Only b knows where the other is, so it is the one to restart.
+    b.node.restart_network().unwrap();
+    let to = a.address();
+    until("a message after the restart", || {
+        let _ = b.node.send(&to, json!({"n": 3}));
+        !a.seen.lock().unwrap().messages.is_empty()
+    });
+}
+
+#[test]
+fn every_key_arrives_and_the_pointer_is_quick() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = pair(dir.path());
+    link(&a, &b);
+    both_up(&a, &b);
+    let to = b.address();
+    for n in 0..500u32 {
+        let to = to.clone();
+        a.job(move |links| {
+            let reliable = n % 5 == 0;
+            let ping = Frame::Ping { echo: false, reliable, n, stamp: nanos() };
+            if reliable {
+                links.reliable(&to, &ping);
+            } else {
+                links.latest(&to, LATEST_PING, &ping);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    until("the echoes", || a.seen.lock().unwrap().trips.len() >= 480);
+    let mut trips = a.seen.lock().unwrap().trips.clone();
+    trips.sort();
+    let at = |q: usize| trips[(trips.len() - 1) * q / 100];
+    println!("{} echoes: p50 {:?} p95 {:?} p99 {:?}", trips.len(), at(50), at(95), at(99));
+    assert!(at(50) < Duration::from_millis(20));
+}

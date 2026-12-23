@@ -1,0 +1,33 @@
+[package]
+name = "hopdesk-net"
+description = "Finding, linking and reaching the user's other devices"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hopdesk-core = { workspace = true }
+log = { workspace = true }
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
+mio = { workspace = true }
+offline-protocol = { workspace = true }
+offline-protocol-core = { workspace = true }
+offline-protocol-mls = { workspace = true }
+offline-protocol-transport = { workspace = true }
+offline-protocol-webrtc-direct = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+socket2 = { version = "0.6", features = ["all"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_QoS", "Win32_Networking_WinSock", "Win32_Foundation"] }

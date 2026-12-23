@@ -1,0 +1,562 @@
+//! TCP streams to nearby devices, under the SDK's stream framing chapter
+//! (`docs/spec/stream-framing.md`): each side first proves its address, then
+//! sends length-prefixed bodies the engine sealed.
+//!
+//! One announced stream per address. When both ends open at once, both keep
+//! the one the lower address opened, and among two of that kind the newer.
+//!
+//! Lock order: the table here, then the engine. Holding the table while the
+//! engine hears of a stream keeps "up" and "down" in the order they happened.
+
+use std::collections::HashMap;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use offline_protocol_mls::verify_identity_assertion;
+use offline_protocol_transport::{frame, PeerStreamReader, StreamEvent};
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
+
+use crate::discovery::Discovery;
+use crate::node::Core;
+use crate::{lock, short};
+
+const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// For each address, when a device published several.
+const CONNECT_TIMEOUT_EACH: Duration = Duration::from_secs(3);
+const MAX_STREAMS: usize = 64;
+const MAX_STREAMS_PER_HOST: usize = 8;
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_LONGEST: Duration = Duration::from_secs(30);
+const REFUSED_LONGEST: Duration = Duration::from_secs(600);
+/// A peer that takes no byte for this long is gone.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_QUEUED: usize = 4 * 1024 * 1024;
+
+/// Somewhere to connect, and who should be there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerEntry {
+    pub at: SocketAddr,
+    pub expected: Option<String>,
+}
+
+impl PeerEntry {
+    /// `host:port`, or `off1…@host:port` when the address is known.
+    pub fn parse(text: &str) -> io::Result<PeerEntry> {
+        let text = text.trim();
+        let (expected, at) = match text.rsplit_once('@') {
+            Some((address, at)) if address.starts_with("off1") => (Some(address.to_owned()), at),
+            Some(_) => return Err(io::Error::other("the address before @ is not a device's")),
+            None => (None, text),
+        };
+        let at = std::net::ToSocketAddrs::to_socket_addrs(at)?
+            .next()
+            .ok_or_else(|| io::Error::other("no such host"))?;
+        Ok(PeerEntry { at, expected })
+    }
+}
+
+/// A device a stream reaches now, and both ends of that stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Near {
+    pub peer: String,
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
+}
+
+/// `::ffff:192.168.1.2` is 192.168.1.2 reached through an IPv6 socket.
+fn canonical(at: SocketAddr) -> SocketAddr {
+    match at.ip().to_canonical() {
+        IpAddr::V4(ip) => SocketAddr::new(ip.into(), at.port()),
+        IpAddr::V6(_) => at,
+    }
+}
+
+struct Row {
+    socket: TcpStream,
+    local: SocketAddr,
+    remote: SocketAddr,
+    outbound: bool,
+    peer: Option<String>,
+    queue: Sender<Vec<u8>>,
+    flow: Arc<Flow>,
+}
+
+#[derive(Default)]
+struct Flow {
+    queued: AtomicUsize,
+    /// The writer is waiting for the peer to take what it already has.
+    writing: AtomicBool,
+}
+
+struct Connector {
+    entries: Vec<PeerEntry>,
+    /// Its record is gone: keep the stream, but do not open another.
+    retired: bool,
+}
+
+#[derive(Default)]
+struct Table {
+    stopped: bool,
+    next: u64,
+    rows: HashMap<u64, Row>,
+    by_peer: HashMap<String, u64>,
+    connectors: HashMap<String, Connector>,
+}
+
+impl Table {
+    fn near(&self) -> Vec<Near> {
+        self.by_peer
+            .iter()
+            .filter_map(|(peer, id)| {
+                let row = self.rows.get(id)?;
+                Some(Near { peer: peer.clone(), local: row.local, remote: row.remote })
+            })
+            .collect()
+    }
+}
+
+type OnNear = Box<dyn Fn(Vec<Near>) + Send + Sync>;
+
+pub(crate) struct Inner {
+    core: Arc<Core>,
+    me: String,
+    table: Mutex<Table>,
+    changed: Condvar,
+    on_near: OnNear,
+}
+
+pub(crate) struct Lan {
+    inner: Arc<Inner>,
+    port: u16,
+    discovery: Option<Discovery>,
+}
+
+fn listen(at: SocketAddr) -> io::Result<TcpListener> {
+    // Both families on one socket where the system has both.
+    if at.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+        let both = || -> io::Result<TcpListener> {
+            let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+            socket.set_only_v6(false)?;
+            socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, at.port())).into())?;
+            socket.listen(16)?;
+            Ok(socket.into())
+        };
+        if let Ok(listener) = both() {
+            return Ok(listener);
+        }
+    }
+    TcpListener::bind(at)
+}
+
+/// Best effort: a socket that refuses an option keeps the rest.
+fn tune(socket: &TcpStream) {
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5))
+        .with_retries(3);
+    let _ = SockRef::from(socket).set_tcp_keepalive(&keepalive);
+    let _ = socket.set_nodelay(true);
+}
+
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) {
+    if let Err(error) = std::thread::Builder::new().name(name.into()).spawn(run) {
+        log::error!("no thread for {name}: {error}");
+    }
+}
+
+impl Lan {
+    pub(crate) fn start(
+        core: Arc<Core>,
+        me: String,
+        at: SocketAddr,
+        peers: &[PeerEntry],
+        discover: bool,
+        on_near: OnNear,
+    ) -> io::Result<Lan> {
+        let listener = listen(at)?;
+        let port = listener.local_addr()?.port();
+        let inner = Arc::new(Inner {
+            core,
+            me: me.clone(),
+            table: Mutex::default(),
+            changed: Condvar::new(),
+            on_near,
+        });
+        let accepting = inner.clone();
+        spawn("lan-listen", move || accepting.accept(&listener));
+        for peer in peers {
+            inner.connect_to(format!("peer:{}", peer.at), vec![peer.clone()]);
+        }
+        let discovery = if discover {
+            // Without it, configured devices still work.
+            Discovery::start(&me, port, inner.clone())
+                .inspect_err(|e| log::warn!("devices on this network cannot be found: {e}"))
+                .ok()
+        } else {
+            None
+        };
+        Ok(Lan { inner, port, discovery })
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Queues one body for the stream `peer` proved. Never waits; a body with
+    /// nowhere to go is offered again by the engine.
+    pub(crate) fn send(&self, peer: &str, body: &[u8]) {
+        let table = lock(&self.inner.table);
+        let Some(row) = table.by_peer.get(peer).and_then(|id| table.rows.get(id)) else {
+            return;
+        };
+        let Ok(framed) = frame(body) else {
+            log::error!("a body of {} bytes cannot be framed", body.len());
+            return;
+        };
+        let queued = row.flow.queued.load(Ordering::Relaxed);
+        if row.flow.writing.load(Ordering::Relaxed)
+            && queued > 0
+            && queued + framed.len() > MAX_QUEUED
+        {
+            log::warn!("{} is not taking what it has; a body waits", short(peer));
+            return;
+        }
+        row.flow.queued.fetch_add(framed.len(), Ordering::Relaxed);
+        let _ = row.queue.send(framed);
+    }
+
+    pub(crate) fn stop(self) {
+        if let Some(discovery) = self.discovery {
+            discovery.stop();
+        }
+        let ids: Vec<u64> = {
+            let mut table = lock(&self.inner.table);
+            table.stopped = true;
+            table.connectors.clear();
+            table.rows.keys().copied().collect()
+        };
+        self.inner.changed.notify_all();
+        for id in ids {
+            self.inner.end(id, "stopping");
+        }
+        // The listener wakes only for a connection.
+        for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), Ipv6Addr::LOCALHOST.into()] {
+            let _ = TcpStream::connect_timeout(
+                &SocketAddr::new(ip, self.port),
+                Duration::from_millis(200),
+            );
+        }
+    }
+}
+
+impl Inner {
+    fn stopped(&self) -> bool {
+        lock(&self.table).stopped
+    }
+
+    fn accept(self: &Arc<Self>, listener: &TcpListener) {
+        loop {
+            let accepted = listener.accept();
+            if self.stopped() {
+                return;
+            }
+            match accepted {
+                Ok((socket, remote)) => {
+                    let inner = self.clone();
+                    spawn("lan-in", move || {
+                        inner.run(socket, canonical(remote), None, false);
+                    });
+                }
+                Err(error) => {
+                    log::debug!("a connection was not accepted: {error}");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+
+    /// Keeps a connector running toward `key`. A running one uses the new
+    /// entries on its next attempt.
+    pub(crate) fn connect_to(self: &Arc<Self>, key: String, entries: Vec<PeerEntry>) {
+        if entries.first().is_none_or(|e| e.expected.as_ref() == Some(&self.me)) {
+            return;
+        }
+        let mut table = lock(&self.table);
+        if table.stopped {
+            return;
+        }
+        let connector = Connector { entries, retired: false };
+        if table.connectors.insert(key.clone(), connector).is_some() {
+            return;
+        }
+        drop(table);
+        let inner = self.clone();
+        spawn("lan-out", move || inner.keep_connected(&key));
+    }
+
+    pub(crate) fn retire(&self, key: &str) {
+        if let Some(connector) = lock(&self.table).connectors.get_mut(key) {
+            connector.retired = true;
+        }
+        self.changed.notify_all();
+    }
+
+    fn keep_connected(self: &Arc<Self>, key: &str) {
+        let mut delay = RETRY_FIRST;
+        let mut refusals = 0u32;
+        let mut reached: Option<String> = None;
+        loop {
+            // Wait while the device is reached another way.
+            let entries = {
+                let mut table = lock(&self.table);
+                loop {
+                    let Some(connector) = table.connectors.get(key) else {
+                        return;
+                    };
+                    if connector.retired {
+                        table.connectors.remove(key);
+                        return;
+                    }
+                    let entries = connector.entries.clone();
+                    let who = reached
+                        .as_ref()
+                        .or_else(|| entries.first().and_then(|e| e.expected.as_ref()));
+                    if !who.is_some_and(|peer| table.by_peer.contains_key(peer)) {
+                        break entries;
+                    }
+                    table = self.changed.wait(table).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let timeout = if entries.len() > 1 { CONNECT_TIMEOUT_EACH } else { CONNECT_TIMEOUT };
+            let opened = entries.iter().find_map(|entry| {
+                TcpStream::connect_timeout(&entry.at, timeout).ok().map(|socket| (socket, entry))
+            });
+            let mut wait = delay;
+            let mut worked = false;
+            if let Some((socket, entry)) = opened {
+                let done = self.run(socket, entry.at, entry.expected.clone(), true);
+                reached = done.learned.or(reached);
+                refusals = if done.refused { refusals + 1 } else { 0 };
+                worked = done.announced;
+                if refusals > 0 {
+                    wait = wait.max(RETRY_FIRST * 2u32.pow(refusals.min(10)));
+                }
+            }
+            if worked {
+                (wait, delay) = (RETRY_FIRST, RETRY_FIRST);
+            } else {
+                delay = (delay * 2).min(RETRY_LONGEST);
+            }
+            self.pause(key, wait.min(REFUSED_LONGEST));
+        }
+    }
+
+    /// Sleeps, unless this connector is dropped meanwhile.
+    fn pause(&self, key: &str, wait: Duration) {
+        let until = Instant::now() + wait;
+        let mut table = lock(&self.table);
+        while table.connectors.contains_key(key) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            table =
+                self.changed.wait_timeout(table, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Owns one stream from open to close.
+    fn run(
+        self: &Arc<Self>,
+        socket: TcpStream,
+        remote: SocketAddr,
+        expected: Option<String>,
+        outbound: bool,
+    ) -> Done {
+        let mut done = Done::default();
+        tune(&socket);
+        let (queue, waiting) = mpsc::channel();
+        let flow = Arc::new(Flow::default());
+        let id = {
+            let (Ok(clone), Ok(local)) = (socket.try_clone(), socket.local_addr()) else {
+                return done;
+            };
+            let mut table = lock(&self.table);
+            let from_host = |row: &&Row| !row.outbound && row.remote.ip() == remote.ip();
+            if table.stopped
+                || table.rows.len() >= MAX_STREAMS
+                || (!outbound
+                    && table.rows.values().filter(from_host).count() >= MAX_STREAMS_PER_HOST)
+            {
+                return done;
+            }
+            table.next += 1;
+            let id = table.next;
+            table.rows.insert(
+                id,
+                Row {
+                    socket: clone,
+                    local: canonical(local),
+                    remote,
+                    outbound,
+                    peer: None,
+                    queue,
+                    flow: flow.clone(),
+                },
+            );
+            id
+        };
+        let reason = self.talk(id, &socket, expected, waiting, flow, &mut done);
+        self.end(id, &reason);
+        done
+    }
+
+    fn talk(
+        self: &Arc<Self>,
+        id: u64,
+        socket: &TcpStream,
+        expected: Option<String>,
+        waiting: Receiver<Vec<u8>>,
+        flow: Arc<Flow>,
+        done: &mut Done,
+    ) -> String {
+        // Ours first, without waiting for theirs, and one deadline for both.
+        let deadline = Instant::now() + PREAMBLE_TIMEOUT;
+        let Some(preamble) = self.core.preamble().and_then(|p| frame(&p).ok()) else {
+            return "no proof of this device's address".into();
+        };
+        let _ = socket.set_write_timeout(Some(PREAMBLE_TIMEOUT));
+        let (mut reader, writer) = match (socket.try_clone(), socket.try_clone()) {
+            (Ok(r), Ok(w)) => (r, w),
+            _ => return "no more sockets".into(),
+        };
+        if let Err(error) = (&*socket).write_all(&preamble) {
+            return format!("the preamble was not sent: {error}");
+        }
+        let _ = socket.set_write_timeout(Some(WRITE_TIMEOUT));
+        let inner = self.clone();
+        spawn("lan-write", move || {
+            if let Err(error) = write(writer, &waiting, &flow) {
+                inner.end(id, &format!("write failed: {error}"));
+            }
+        });
+
+        let mut frames = PeerStreamReader::new(Box::new(|bytes| {
+            verify_identity_assertion(bytes).ok().map(|a| a.to_string())
+        }));
+        if let Some(address) = expected {
+            frames = frames.expecting(address);
+        }
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            if !done.announced {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() {
+                    return "no preamble in time".into();
+                }
+            }
+            let read = match reader.read(&mut buffer) {
+                Ok(0) => return "the peer closed it".into(),
+                Ok(read) => read,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return format!("read failed: {error}"),
+            };
+            for event in frames.feed(&buffer[..read]) {
+                match event {
+                    StreamEvent::Announced(peer) => {
+                        done.learned = Some(peer.clone());
+                        done.refused = peer == self.me;
+                        if done.refused || !self.announce(id, &peer) {
+                            return "not the stream to keep".into();
+                        }
+                        done.announced = true;
+                        let _ = socket.set_read_timeout(None);
+                    }
+                    StreamEvent::Message { from, body } => {
+                        // A newer stream may have taken over while this waited.
+                        if lock(&self.table).by_peer.get(&from) != Some(&id) {
+                            return "superseded".into();
+                        }
+                        self.core.received(&from, body);
+                    }
+                    StreamEvent::Closed(reason) => {
+                        done.refused = !done.announced;
+                        return reason.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Makes stream `id` the one for `peer`, unless another is to be kept.
+    fn announce(&self, id: u64, peer: &str) -> bool {
+        let mut table = lock(&self.table);
+        let Some(outbound) = table.rows.get(&id).map(|row| row.outbound) else {
+            return false;
+        };
+        let older = table.by_peer.get(peer).copied();
+        if older.is_some() && outbound != (self.me.as_str() < peer) {
+            return false;
+        }
+        if let Some(row) = older.and_then(|older| table.rows.remove(&older)) {
+            let _ = row.socket.shutdown(Shutdown::Both);
+        }
+        if let Some(row) = table.rows.get_mut(&id) {
+            row.peer = Some(peer.to_owned());
+        }
+        table.by_peer.insert(peer.to_owned(), id);
+        if older.is_none() {
+            log::info!("{} is nearby", short(peer));
+            self.core.stream_up(peer);
+        }
+        (self.on_near)(table.near());
+        self.changed.notify_all();
+        true
+    }
+
+    /// Closes a stream and reports its peer lost if it was the announced one.
+    fn end(&self, id: u64, reason: &str) {
+        let mut table = lock(&self.table);
+        let Some(row) = table.rows.remove(&id) else {
+            return;
+        };
+        let _ = row.socket.shutdown(Shutdown::Both);
+        match row.peer {
+            Some(peer) if table.by_peer.get(&peer) == Some(&id) => {
+                log::info!("{} is no longer nearby: {reason}", short(&peer));
+                table.by_peer.remove(&peer);
+                self.core.stream_down(&peer);
+                (self.on_near)(table.near());
+                self.changed.notify_all();
+            }
+            _ => log::debug!("a stream with {} ended: {reason}", row.remote),
+        }
+    }
+}
+
+/// How one stream went, for whoever opened it.
+#[derive(Default)]
+struct Done {
+    learned: Option<String>,
+    announced: bool,
+    /// It could not prove the address, which will not change by asking again.
+    refused: bool,
+}
+
+/// The deadline is on each partial write, so a slow peer that keeps taking
+/// bytes is never cut off.
+fn write(mut socket: TcpStream, waiting: &Receiver<Vec<u8>>, flow: &Flow) -> io::Result<()> {
+    while let Ok(framed) = waiting.recv() {
+        flow.writing.store(true, Ordering::Relaxed);
+        let sent = socket.write_all(&framed);
+        flow.writing.store(false, Ordering::Relaxed);
+        flow.queued.fetch_sub(framed.len(), Ordering::Relaxed);
+        sent?;
+    }
+    Ok(())
+}
