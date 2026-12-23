@@ -9,8 +9,8 @@ Android phone can be the trackpad and keyboard for any of them.
   devices you linked with a one-time code can send or receive it.
 - Cmd+C on a Mac is Ctrl+C on the others, and typed text is right whatever the two
   keyboard layouts are.
-- Copied text and pictures follow the pointer, up to 24 MB. Items a password
-  manager marks as secret stay.
+- Copied text and pictures follow the pointer, up to 24 MB, and files and folders
+  between computers, up to 1 GB. Items a password manager marks as secret stay.
 - Volume and play keys go where the pointer is.
 - If a connection drops, every key and button is let go on both sides, and it
   comes back by itself. **Ctrl+Alt+Shift+Esc** always brings the pointer back
@@ -114,7 +114,11 @@ and on again so that it starts this one.
 - Shortcuts go by the letter on the key when both devices have this version, and
   else by its place: then Ctrl+Z and Ctrl+Y trade places between a German and a
   US keyboard. Typed text is always right.
-- No dragging files between devices.
+- Files go by copy and paste, not by dragging. They leave when the pointer
+  crosses, and can be pasted when all of them are there: the settings page and the
+  menu say how far they are. Links inside a copied folder are left out, and so is
+  what makes a Mac app one. hopdesk keeps the last two copies it received until it
+  ends, and macOS may ask whether it may read the folder they are in.
 
 - A phone controls computers but is not controlled. It lets go when its app is
   not in front.

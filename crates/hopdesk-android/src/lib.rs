@@ -91,6 +91,7 @@ impl Clipboard for Board {
                 Clip::Text(text) => {
                     ("write", "(Ljava/lang/String;)V", env.new_string(text)?.into())
                 }
+                Clip::Files(_) => return Ok(()), // none are sent to a phone
                 Clip::Png(png) => ("writePicture", "([B)V", env.byte_array_from_slice(png)?.into()),
             };
             env.call_method(board, name, kind, &[JValue::Object(&what)])?;

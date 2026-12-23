@@ -355,6 +355,38 @@ fn pictures_and_long_texts_follow_the_pointer_and_secrets_do_not() {
 }
 
 #[test]
+fn files_follow_the_pointer_and_do_not_hold_it_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, pc) = desk(dir.path());
+    let folder = dir.path().join("copied");
+    std::fs::create_dir(&folder).unwrap();
+    let data: Vec<u8> = (0..40_000_000u32).map(|n| (n % 251) as u8).collect();
+    std::fs::write(folder.join("large.bin"), &data).unwrap();
+    std::fs::write(folder.join("small.txt"), b"small").unwrap();
+    mac.fake.board.copy(Clip::Files(vec![folder]), false);
+    let start = Instant::now();
+    cross(&mac, &pc);
+    until("the copy is shown", || mac.app.status_line().contains("Copying 2 files to"));
+    let mut slowest = Duration::ZERO;
+    let mut moves = 0;
+    while pc.fake.board.read().is_none() {
+        let (from, at) = (Instant::now(), pc.seen().pointer);
+        mac.gate.moved(0.0, 0.0, if moves % 2 == 0 { 9.0 } else { -9.0 }, 0.0);
+        until("the pointer moves", || pc.seen().pointer != at);
+        slowest = slowest.max(from.elapsed());
+        moves += 1;
+        assert!(start.elapsed() < Duration::from_secs(60));
+    }
+    let took = start.elapsed().as_secs_f64();
+    println!("40 MB in {took:.1} s, and the slowest of {moves} moves took {slowest:?}");
+    let Some(Clip::Files(files)) = pc.fake.board.read() else { panic!() };
+    assert!(files[0].ends_with("copied") && files[0].starts_with(pc.app.root().join("received")));
+    assert!(std::fs::read(files[0].join("large.bin")).unwrap() == data);
+    assert_eq!(std::fs::read(files[0].join("small.txt")).unwrap(), b"small");
+    until("nothing is left to show", || !mac.app.status_line().contains("Copying"));
+}
+
+#[test]
 fn a_locked_pointer_stays_and_settings_last() {
     let dir = tempfile::tempdir().unwrap();
     let (mac, pc) = desk(dir.path());

@@ -196,12 +196,13 @@ fn any_character_can_be_typed() {
 }
 
 #[test]
-fn copied_text_and_large_pictures_go_from_one_program_to_another() {
+fn copied_text_files_and_large_pictures_go_from_one_program_to_another() {
     let _one = lock(&ONE);
     let (Some((a, _)), Some((b, _))) = (desk(), desk()) else { return };
     let (a, b) = (a.clipboard(), b.clipboard());
     let picture = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
-    for clip in [Clip::Text("grüße\n字".into()), Clip::Png(picture)] {
+    let files = Clip::Files(vec!["/a b/ü%.txt".into(), "/c".into()]);
+    for clip in [Clip::Text("grüße\n字".into()), Clip::Png(picture), files] {
         let before = b.change();
         a.write(&clip);
         wait(|| (b.change() != before).then_some(()));

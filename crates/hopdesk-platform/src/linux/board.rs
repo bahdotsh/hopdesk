@@ -2,9 +2,12 @@
 //! session that controls the desktop, so it is there only while that is.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -22,6 +25,9 @@ use crate::{lock, Clip, Clipboard};
 
 pub const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub const PNG: &str = "image/png";
+pub const FILES: &str = "text/uri-list";
+/// The same, as GNOME's Files wants it, and others that came from it.
+pub const GNOME_FILES: &str = "x-special/gnome-copied-files";
 /// Password managers offer this next to a secret.
 pub const SECRET: &str = "x-kde-passwordManagerHint";
 /// What the app carries, and a little more so that it can see there is more.
@@ -73,14 +79,57 @@ fn names(value: &Variant) -> Vec<String> {
     }
 }
 
-/// Which of the offered kinds to take, or `None` for a secret or nothing we
-/// carry.
-pub fn choose(offered: &[String]) -> Option<&'static str> {
+/// Which of the offered kinds to take, the best first, and none for a secret
+/// or nothing we carry. A list of addresses may turn out to have no files in
+/// it, as when a browser copied a link; then the next one counts.
+pub fn choose(offered: &[String]) -> Vec<&'static str> {
     let has = |kind: &str| offered.iter().any(|o| o.eq_ignore_ascii_case(kind));
     if has(SECRET) {
-        return None;
+        return vec![];
     }
-    TEXT.into_iter().chain([PNG]).find(|kind| has(kind))
+    let files = Some(FILES).filter(|kind| has(kind));
+    files.into_iter().chain(TEXT.into_iter().chain([PNG]).find(|kind| has(kind))).collect()
+}
+
+/// What to offer a clip as.
+pub fn kinds_of(clip: &Clip) -> &'static [&'static str] {
+    match clip {
+        Clip::Text(_) => &TEXT,
+        Clip::Png(_) => &[PNG],
+        Clip::Files(_) => &[FILES, GNOME_FILES],
+    }
+}
+
+/// The files in a list of addresses, when they are all files of this computer.
+fn files_in(list: &[u8]) -> Option<Vec<PathBuf>> {
+    let lines = list.split(|b| *b == b'\n').map(<[u8]>::trim_ascii);
+    let lines = lines.filter(|line| !line.is_empty() && !line.starts_with(b"#"));
+    let file = |line: &[u8]| {
+        let path = line.strip_prefix(b"file://")?;
+        let path = path.strip_prefix(b"localhost").unwrap_or(path);
+        let mut plain = Vec::with_capacity(path.len());
+        let mut rest = path;
+        while let [first, more @ ..] = rest {
+            let code = more.get(..2).filter(|_| *first == b'%');
+            let byte = code.and_then(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok());
+            plain.push(byte.unwrap_or(*first));
+            rest = if byte.is_some() { &more[2..] } else { more };
+        }
+        (plain.starts_with(b"/")).then(|| PathBuf::from(OsString::from_vec(plain)))
+    };
+    lines.map(file).collect::<Option<Vec<_>>>().filter(|files| !files.is_empty())
+}
+
+fn address_of(file: &Path) -> String {
+    let mut address = String::from("file://");
+    for byte in file.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(byte) {
+            address.push(char::from(*byte));
+        } else {
+            address.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    address
 }
 
 pub fn clip_of(kind: &str, data: Vec<u8>) -> Option<Clip> {
@@ -90,14 +139,28 @@ pub fn clip_of(kind: &str, data: Vec<u8>) -> Option<Clip> {
     if kind == PNG {
         return Some(Clip::Png(data));
     }
+    if kind == FILES {
+        return files_in(&data).map(Clip::Files);
+    }
     let text = String::from_utf8_lossy(&data).replace("\r\n", "\n");
     Some(Clip::Text(text))
 }
 
 pub fn bytes_of(clip: &Clip, kind: &str) -> Option<Vec<u8>> {
     match clip {
-        Clip::Text(text) if kind != PNG => Some(text.clone().into_bytes()),
+        Clip::Text(text) if TEXT.contains(&kind) => Some(text.clone().into_bytes()),
         Clip::Png(png) if kind == PNG => Some(png.clone()),
+        Clip::Files(files) => {
+            let addresses = files.iter().map(|file| address_of(file));
+            match kind {
+                FILES => Some(addresses.map(|a| a + "\r\n").collect::<String>().into_bytes()),
+                GNOME_FILES => {
+                    let lines: Vec<String> = ["copy".into()].into_iter().chain(addresses).collect();
+                    Some(lines.join("\n").into_bytes())
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -108,16 +171,18 @@ impl Clipboard for Board {
     }
 
     fn read(&self) -> Option<Clip> {
-        let kind = {
+        let kinds = {
             let state = lock(&self.state);
             if state.ours.is_some() {
                 return state.ours.clone();
             }
-            choose(&state.offered)?
+            choose(&state.offered)
         };
-        let (done, wait) = sync_channel(1);
-        self.asks.send(Do::Read(kind, done)).ok()?;
-        clip_of(kind, wait.recv_timeout(PATIENCE).ok()?)
+        kinds.into_iter().find_map(|kind| {
+            let (done, wait) = sync_channel(1);
+            self.asks.send(Do::Read(kind, done)).ok()?;
+            clip_of(kind, wait.recv_timeout(PATIENCE).ok()?)
+        })
     }
 
     fn write(&self, clip: &Clip) {
@@ -194,11 +259,7 @@ pub async fn serve(
                     }
                 }
                 (Some(Do::Write(clip)), Some(portal)) => {
-                    let kinds: &[&str] = match &clip {
-                        Clip::Text(_) => &TEXT,
-                        Clip::Png(_) => &[PNG],
-                    };
-                    let options = SetSelectionOptions::default().set_mime_types(kinds);
+                    let options = SetSelectionOptions::default().set_mime_types(kinds_of(&clip));
                     if let Err(error) = portal.set_selection(session, options).await {
                         log::info!("the clipboard was not written: {error}");
                     }
@@ -245,11 +306,37 @@ mod tests {
 
     #[test]
     fn a_secret_is_left_where_it_is() {
-        assert_eq!(choose(&offered(&["text/plain", SECRET])), None);
-        assert_eq!(choose(&offered(&["text/html", "text/plain"])), Some("text/plain"));
-        assert_eq!(choose(&offered(&["TEXT/PLAIN;charset=UTF-8"])), Some(TEXT[0]));
-        assert_eq!(choose(&offered(&["image/jpeg", "image/png"])), Some(PNG));
-        assert_eq!(choose(&offered(&["application/x-thing"])), None);
+        assert!(choose(&offered(&["text/plain", SECRET])).is_empty());
+        assert!(choose(&offered(&[FILES, SECRET])).is_empty());
+        assert_eq!(choose(&offered(&["text/html", "text/plain"])), ["text/plain"]);
+        assert_eq!(choose(&offered(&["TEXT/PLAIN;charset=UTF-8"])), [TEXT[0]]);
+        assert_eq!(choose(&offered(&["image/jpeg", "image/png"])), [PNG]);
+        assert_eq!(choose(&offered(&["text/plain", FILES])), [FILES, "text/plain"]);
+        assert!(choose(&offered(&["application/x-thing"])).is_empty());
+    }
+
+    #[test]
+    fn files_are_named_by_their_addresses() {
+        let files = Clip::Files(vec!["/a b/ü%.txt".into(), "/c".into()]);
+        let list = bytes_of(&files, FILES).unwrap();
+        assert_eq!(list, b"file:///a%20b/%C3%BC%25.txt\r\nfile:///c\r\n");
+        assert_eq!(clip_of(FILES, list), Some(files.clone()));
+        assert_eq!(
+            bytes_of(&files, GNOME_FILES).unwrap(),
+            b"copy\nfile:///a%20b/%C3%BC%25.txt\nfile:///c"
+        );
+        assert_eq!(bytes_of(&files, TEXT[0]), None);
+        let read = |list: &str| clip_of(FILES, list.into());
+        assert_eq!(read("# from here\nfile://localhost/c\n"), Some(Clip::Files(vec!["/c".into()])));
+        for other in
+            ["https://example.org/\n", "file://nas/share\n", "file:///a\nhttp://b/\n", "#\n"]
+        {
+            assert_eq!(read(other), None, "{other}");
+        }
+        assert_eq!(
+            read("file:///100%\nfile:///%zz"),
+            Some(Clip::Files(vec!["/100%".into(), "/%zz".into()]))
+        );
     }
 
     #[test]
