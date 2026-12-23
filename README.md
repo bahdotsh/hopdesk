@@ -98,5 +98,3 @@ messages, the clipboard, the disk or the settings page.
 `cargo test --workspace` runs everything, with real SDK engines and sockets on
 this computer and a pretend keyboard, mouse and screen.
 `scripts/check-windows.sh` type-checks the Windows code on a Mac.
-
-The Python version it replaces is still in `hopdesk/` and `tests/`.

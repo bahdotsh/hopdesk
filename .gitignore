@@ -1,9 +1,2 @@
-__pycache__/
-*.egg-info/
-.venv/
-.pytest_cache/
-vendor/
-build/
-dist/
 .DS_Store
 target/
