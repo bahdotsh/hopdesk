@@ -203,6 +203,7 @@ class _Api:
         self.kernel32 = k = load("kernel32", use_last_error=True)
         self.shell32 = s = load("shell32", use_last_error=True)
         self.shcore = load("shcore")
+        self.advapi32 = a = load("advapi32", use_last_error=True)
         p, i, d, w = c_void_p, ctypes.c_int, c_uint32, c_wchar_p
         for dll, name, result, args in (
             (u, "SetWindowsHookExW", p, [i, HOOKPROC, p, d]),
@@ -264,11 +265,31 @@ class _Api:
             (k, "OpenProcess", p, [d, i, d]),
             (k, "CloseHandle", i, [p]),
             (k, "QueryFullProcessImageNameW", i, [p, d, p, POINTER(d)]),
+            (k, "GetCurrentProcess", p, []),
+            (a, "OpenProcessToken", i, [p, d, POINTER(p)]),
+            (a, "GetTokenInformation", i, [p, i, p, d, POINTER(d)]),
             (s, "Shell_NotifyIconW", i, [d, POINTER(NOTIFYICONDATAW)]),
         ):
             function = getattr(dll, name)
             function.restype, function.argtypes = result, args
         self.shcore.GetDpiForMonitor.argtypes = [p, i, POINTER(d), POINTER(d)]
+
+    def elevated(self, process: Any) -> bool:
+        """Whether a program runs as administrator. False if it cannot be told."""
+        token, value, size = c_void_p(), c_uint32(), c_uint32()
+        if not self.advapi32.OpenProcessToken(process, 0x0008, byref(token)):
+            return False
+        try:
+            self.advapi32.GetTokenInformation(token, 20, byref(value), 4, byref(size))
+            return bool(value.value)
+        finally:
+            self.kernel32.CloseHandle(token)
+
+    def front_process(self) -> Any:
+        """A handle to the program in front, to close, or None."""
+        pid = c_uint32()
+        self.user32.GetWindowThreadProcessId(self.user32.GetForegroundWindow(), byref(pid))
+        return self.kernel32.OpenProcess(0x1000, 0, pid.value)
 
 
 class Keys:
@@ -564,10 +585,7 @@ class WindowsInject:
         return self._keys.typed(usage, shift)
 
     def front_app(self) -> str:
-        u, k = self._api.user32, self._api.kernel32
-        pid = c_uint32()
-        u.GetWindowThreadProcessId(u.GetForegroundWindow(), byref(pid))
-        process = k.OpenProcess(0x1000, 0, pid.value)
+        k, process = self._api.kernel32, self._api.front_process()
         if not process:
             return ""
         try:
@@ -657,6 +675,7 @@ class WindowsPlatform:
         self.clipboard = WindowsClipboard(self._api)
         self._tray: _Tray | None = None
         self._quit = False
+        self._elevated = self._api.elevated(self._api.kernel32.GetCurrentProcess())
 
     def monitors(self) -> tuple[Monitor, ...]:
         found: list[Monitor] = []
@@ -681,7 +700,23 @@ class WindowsPlatform:
     def ask_permission(self) -> None: ...
 
     def blocked(self) -> str | None:
-        return None
+        """Windows keeps the input of a program run as administrator from the
+        hooks of one that is not, and refuses the input it sends."""
+        if self._elevated:
+            return None
+        process = self._api.front_process()
+        if not process:
+            return None
+        try:
+            if not self._api.elevated(process):
+                return None
+        finally:
+            self._api.kernel32.CloseHandle(process)
+        app = self.inject.front_app().removesuffix(".exe") or "The program in front"
+        return (
+            f"{app} runs as administrator on this PC, so Windows keeps other devices "
+            "out while it is in front. Click another window there."
+        )
 
     def run(self, app: Any) -> None:
         self._tray = _Tray(self._api, app)

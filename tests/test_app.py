@@ -105,6 +105,22 @@ async def test_a_dead_link_lets_go_of_everything_on_both_sides(desk) -> None:
     await until(lambda: mac.links.up() and pc.links.up())  # and it comes back
 
 
+async def test_the_other_device_hears_why_nothing_happens(desk) -> None:
+    mac, pc = desk
+    why = "terminal runs as administrator"
+    pc.platform.blocked = lambda: why
+    polls = [asyncio.create_task(app._poll()) for app in desk]
+    try:
+        mac.gate.move(1499, 500, 20, 0)
+        await until(lambda: why in mac.status_line() and mac.status_line().startswith("windows"))
+        assert why in pc.status_line()
+        pc.platform.blocked = lambda: None
+        await until(lambda: mac.status_line() == "Controlling windows")
+    finally:
+        for poll in polls:
+            poll.cancel()
+
+
 async def test_a_secret_and_a_huge_text_stay_and_a_big_one_goes(desk) -> None:
     mac, pc = desk
     clip = mac.platform.clipboard

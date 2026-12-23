@@ -55,6 +55,8 @@ Link the two as above. What you do to the pretend PC shows on its page.
 
 - Windows programs running as administrator, the sign-in screen and UAC
   prompts cannot be controlled.
+  While such a program is in front, the pointer cannot leave that PC either.
+  The app says so on both computers; click another window there to go on.
 - While a Mac has secure input on (a password field, or a terminal's Secure
   Keyboard Entry), its keyboard and mouse stay on it. The app says why.
 - A lost connection is noticed after 3 seconds. The hotkey does not wait.

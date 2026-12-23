@@ -62,6 +62,9 @@ class App:
         self.url = ""
         self.hellos: dict[str, wire.Hello] = {}
         self.permission: str | None = None
+        #: Why input cannot come or go right now, here and on other devices.
+        self.blocked: str | None = None
+        self.blocked_there: dict[str, str] = {}
         self.code: tuple[str, float] | None = None
         self.link_result: dict[str, str] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -204,6 +207,10 @@ class App:
         if self.permission:
             return "Needs permission: open Settings"
         role, peer = self.session.role, self.session.peer
+        if role == CONTROLLING and peer in self.blocked_there:
+            return f"{self.device_name(peer)}: {self.blocked_there[peer]}"[:240]
+        if self.blocked:
+            return self.blocked
         if role == CONTROLLING and peer:
             return f"Controlling {self.device_name(peer)}"
         if role == CONTROLLED and peer:
@@ -226,6 +233,11 @@ class App:
                 self._wake()
             last = now
             self.session.check_blocked()
+            why = self.platform.blocked()
+            if why != self.blocked:
+                self.blocked = why
+                for peer in self.links.up():
+                    self._send_blocked(peer)
             count += 1
             if count % 4:
                 continue
@@ -305,6 +317,14 @@ class App:
         self._say_hello(peer)
         self.session.on_up(peer)
         self._send_places(peer)
+        if self.blocked:
+            self._send_blocked(peer)
+
+    def _send_blocked(self, peer: str) -> None:
+        try:
+            self.engine.send(peer, {"t": "blocked", "why": self.blocked or ""})
+        except Exception as exc:
+            logger.info("the reason was not sent: %s", type(exc).__name__)
 
     def _say_hello(self, peer: str) -> None:
         monitors = tuple((m.x, m.y, m.w, m.h, m.scale) for m in self.gate.monitors[:16])
@@ -316,6 +336,7 @@ class App:
     def _on_down(self, peer: str, reason: str) -> None:
         self.session.on_down(peer)
         self.hellos.pop(peer, None)
+        self.blocked_there.pop(peer, None)
         self._rebuild()
 
     def _on_frame(self, peer: str, frame: wire.Frame) -> None:
@@ -337,6 +358,12 @@ class App:
             self._spawn(self._on_clip(peer, body.get("text")))
         elif body.get("t") == "desk":
             self._on_places(body)
+        elif body.get("t") == "blocked":
+            why = body.get("why")
+            if isinstance(why, str) and why:
+                self.blocked_there[peer] = why[:240]
+            else:
+                self.blocked_there.pop(peer, None)
 
     async def _on_clip(self, peer: str, text: Any) -> None:
         await self.clipboard.receive(peer, text)
