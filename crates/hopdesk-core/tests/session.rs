@@ -906,6 +906,29 @@ fn files_go_on_and_back_as_long_as_they_are_carried() {
 }
 
 #[test]
+fn files_do_not_go_on_after_escape() {
+    for begun in [false, true] {
+        let mut net = Net::new(3);
+        net.carry();
+        if begun {
+            net.files(B, A, 1);
+            net.started(B);
+        }
+        net.key(A, "Esc", true, 0);
+        net.key(A, "Esc", false, 0);
+        net.push(A, 999., 400., -200., 0.);
+        net.settle();
+        assert!(net.drag(A).is_empty(), "begun: {begun}");
+        // Once the button is let go, the pointer crosses as ever.
+        net.button(A, false, 0);
+        net.push(A, 999., 400., -200., 0.);
+        net.settle();
+        assert_eq!((net.role(A), net.held(B)), (Idle, 0));
+        assert!(net.drag(A).is_empty());
+    }
+}
+
+#[test]
 fn files_go_nowhere_once_they_are_not_carried_any_more() {
     let haul = |session| Frame::Drag { session, step: DragStep::Haul, device: "c".into() };
     let mut net = fetched();

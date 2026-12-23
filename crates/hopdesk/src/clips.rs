@@ -440,11 +440,7 @@ impl Clips {
                 *lock(&self.moving) = (taken < of).then_some(moving);
             }
             if taken >= of {
-                let dragged = self.leaving.take().is_some_and(|l| l.drag.is_some());
-                // What was copied had to wait for it, or was stopped by it.
-                if let Some(on) = (self.controlling)().filter(|_| dragged) {
-                    self.offer(&on);
-                }
+                self.leaving = None;
                 return;
             }
             if next >= of || next - taken >= window {
@@ -954,18 +950,6 @@ mod tests {
             let last = lock(&to_b).pop().unwrap();
             assert_eq!((&*last.0, &last.1["text"]), ("c", &"copied".into()), "case {how}");
         }
-    }
-
-    #[test]
-    fn what_was_copied_goes_once_dragged_files_have_gone() {
-        let (_place, clip, [(mut a, copied, to_b), (mut b, pasted, to_a)]) = with_files();
-        let Clip::Files(files) = clip else { panic!() };
-        a.controlling = Box::new(|| Some("b".into()));
-        copied.copy(png(400_000), false);
-        a.offer("b");
-        a.act(Job::Haul("b".into(), 7, files));
-        talk((&mut a, &to_b), (&mut b, &to_a));
-        assert!(pasted.read() == Some(png(400_000)));
     }
 
     #[test]

@@ -433,6 +433,10 @@ impl Session {
                 host.reliable(&self.peer, &Frame::Button { session, x, y, button, down, mods });
             }
             Event::Key(mut key) => {
+                // It ends the drag there, so the files must not go on from it.
+                if key.down && key.usage == ESCAPE {
+                    (self.carry, self.want) = (None, None);
+                }
                 // What a shortcut's key has printed on it, so that it is found
                 // on a keyboard with another layout.
                 let shortcut = key.mods & (CTRL | ALT | GUI) != 0 && PRINTED.contains(&key.usage);
