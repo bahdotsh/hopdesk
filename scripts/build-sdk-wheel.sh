@@ -4,7 +4,7 @@
 # The SDK's own scripts edit files in place, so this works in a throwaway copy
 # made with `git archive` and never writes to the checkout.
 #
-#   scripts/build-sdk-wheel.sh [sdk-checkout] [commit]
+#   scripts/build-sdk-wheel.sh [sdk-checkout or .tar] [commit]
 #
 # The wheel lands in vendor/. Windows: run this from Git Bash on the PC.
 set -euo pipefail
@@ -22,7 +22,11 @@ case "$(uname -s)-$(uname -m)" in
   *) echo "no wheel recipe for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 
-git -C "$SDK" archive --format=tar "$COMMIT" | tar -xf - -C "$WORK"
+if [ -f "$SDK" ]; then  # an archive made elsewhere, for a PC with no checkout
+  tar -xf "$SDK" -C "$WORK"
+else
+  git -C "$SDK" archive --format=tar "$COMMIT" | tar -xf - -C "$WORK"
+fi
 
 # build-wheel.sh calls `python`, and needs build and wheel.
 python3 -m venv "$WORK/.venv" 2>/dev/null || python -m venv "$WORK/.venv"
@@ -30,7 +34,15 @@ if [ -d "$WORK/.venv/Scripts" ]; then PATH="$WORK/.venv/Scripts:$PATH"; else PAT
 export PATH
 python -m pip install -q build wheel "setuptools>=77"
 
-bash "$WORK/bindings/python/scripts/build-desktop.sh" --target "$TARGET"
+if [ "$PLATFORM" = windows-x86_64 ]; then
+  # The generated bindings are in the SDK's repository and are the same on
+  # every system, so Windows needs only the library, and none of the binding
+  # generators that build-desktop.sh asks for.
+  (cd "$WORK" && cargo build --release --locked --target "$TARGET" \
+    --package offline-protocol-uniffi --features webrtc-direct)
+else
+  bash "$WORK/bindings/python/scripts/build-desktop.sh" --target "$TARGET"
+fi
 bash "$WORK/bindings/python/scripts/build-wheel.sh" "$PLATFORM" \
   "$WORK/target/$TARGET/release/$LIB" "$VERSION"
 
