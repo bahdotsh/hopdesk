@@ -710,8 +710,8 @@ mod tests {
         assert_eq!(moving(&a), Some(Moving::Failed));
 
         // The other cannot write them.
-        let (_place, _, [(mut a, _, to_b), (mut b, pasted, to_a)]) = with_files();
-        b.folder = "/dev/null/no".into();
+        let (place, _, [(mut a, _, to_b), (mut b, pasted, to_a)]) = with_files();
+        b.folder = place.path().join("a.bin").join("inside a file");
         a.offer("b");
         talk((&mut a, &to_b), (&mut b, &to_a));
         assert_eq!(moving(&a), Some(Moving::Failed));
