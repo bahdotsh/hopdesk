@@ -39,6 +39,7 @@ const ICON: f64 = 48.0;
 const SOON: Duration = Duration::from_millis(200);
 /// How long a drag may take to enter the panel.
 const ENTER: Duration = Duration::from_millis(400);
+/// How often the pointer is moved a little until it does.
 const NUDGE: Duration = Duration::from_millis(30);
 /// How long the window server and the app that drags need to follow.
 const NOTICE: Duration = Duration::from_millis(50);
@@ -342,14 +343,16 @@ impl Drags {
             if !yes || !held || changes() != count {
                 return done(None);
             }
+            // Whatever comes of it, this drag is not looked at again: one that
+            // is over is not found twice, and one that does not come over the
+            // panel would hold the pointer at the edge again and again.
+            before.store(count, Ordering::SeqCst);
             let at = pointer();
             if !refused(at, SOON) {
                 hide();
                 log::info!("a drag was left alone: it did not come over the panel");
                 return done(None);
             }
-            // The drag is over, so the same files are not found again.
-            before.store(count, Ordering::SeqCst);
             let_go(at);
             hide();
             done(Some(files));
