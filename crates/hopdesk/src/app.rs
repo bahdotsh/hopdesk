@@ -25,7 +25,7 @@ use hopdesk_platform::{Clip, Clipboard, Platform, Shell};
 use qrcode::{Color, EcLevel, QrCode};
 use serde_json::{json, Value};
 
-use crate::clips::{self, Clips, Job, Moving};
+use crate::clips::{self, Able, Clips, Job, Moving};
 use crate::config::{make_private_dir, valid_places, Config};
 use crate::input::{Do, Input, Keys, Live, Note, Seat, Start, LOCKED};
 use crate::{lock, os};
@@ -151,6 +151,7 @@ impl App {
             link_result: None,
         };
         let notes = todo.clone();
+        let able = Able::default();
         let input = Input::start(
             seat,
             Start {
@@ -159,6 +160,7 @@ impl App {
                 name: name.clone(),
                 monitors: state.monitors.clone(),
                 keys: keys(&state.config),
+                able: able.clone(),
                 gate,
                 platform: platform.clone(),
                 signals: node.signaller(),
@@ -194,8 +196,11 @@ impl App {
             app.root.join("received"),
         );
         sync.moving = app.moving.clone();
+        sync.able = able;
         let told = app.clone();
-        sync.dropped = Box::new(move |session, files| told.input.ask(Do::Files(session, files)));
+        sync.dropped = Box::new(move |peer, session, files| {
+            told.input.ask(Do::Files(peer.to_owned(), session, files));
+        });
         let working = app.clone();
         let spawn = |name: &str, work: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new().name(name.into()).spawn(work)
@@ -461,6 +466,7 @@ impl App {
             Note::Keep(files) => {
                 let _ = self.clips.send(Job::Keep(files));
             }
+            Note::Stays(why) => *lock(&self.moving) = Some(why),
             Note::Failed => {
                 let _ = self.failed.set(());
                 self.platform.quit();
@@ -582,6 +588,7 @@ impl App {
         let config = &mut state.config;
         for (name, setting) in [
             ("clipboard", &mut config.clipboard),
+            ("drag", &mut config.drag),
             ("shortcuts", &mut config.shortcuts),
             ("locked", &mut config.locked),
         ] {
@@ -710,6 +717,7 @@ impl App {
             "desk": screens,
             "settings": {
                 "clipboard": state.config.clipboard,
+                "drag": state.config.drag,
                 "shortcuts": state.config.shortcuts,
                 "locked": state.config.locked,
                 "terminals": state.config.terminals,
@@ -762,7 +770,7 @@ fn keys(config: &Config) -> Keys {
         shortcuts: config.shortcuts,
         terminals: config.terminals.clone(),
         locked: config.locked,
-        files: config.clipboard,
+        files: config.clipboard && config.drag,
     }
 }
 

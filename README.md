@@ -11,7 +11,8 @@ Android phone can be the trackpad and keyboard for any of them.
   keyboard layouts are.
 - Copied text and pictures follow the pointer, up to 24 MB, and files and folders
   between computers, up to 1 GB. Items a password manager marks as secret stay.
-- Files can be dragged from a Mac or a Windows PC to the other, and back.
+- Files can be dragged from a Mac or a Windows PC to the other, and back, once you
+  turn that on in the settings of both.
 - Volume and play keys go where the pointer is.
 - If a connection drops, every key and button is let go on both sides, and it
   comes back by itself. **Ctrl+Alt+Shift+Esc** always brings the pointer back
@@ -127,6 +128,9 @@ and on again so that it starts this one.
   keeps the last two copies it received until it ends. If macOS does not let
   hopdesk read the folder you copied from, the settings page says so and links
   to the setting.
+- Dragging files is new and off at first. A computer where it is off gives none
+  away, and puts those that come on its clipboard. Files that are too much, or that
+  hopdesk may not read, stay on the pointer where they are.
 - Dragged files leave when the pointer crosses with them, after a short stop at
   the edge, and hang on it again once all of them are there. Let go sooner and
   they drop where you did, unless you have moved away or clicked by then: then

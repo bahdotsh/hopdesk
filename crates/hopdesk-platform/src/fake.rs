@@ -11,7 +11,7 @@ use hopdesk_core::keymap::{is_modifier, name_of, named};
 use hopdesk_core::layout::Monitor;
 use hopdesk_core::wire::Os;
 
-use crate::{lock, Clip, Clipboard, Dragging, Inject, Platform, Shell, Step, Taken};
+use crate::{lock, Clip, Clipboard, Dragging, Inject, May, Platform, Shell, Step, Taken};
 
 const KEEP: usize = 400;
 
@@ -279,9 +279,18 @@ impl Platform for Fake {
         true
     }
 
-    fn take_drag(&self, done: Taken) {
-        let files = std::mem::take(&mut lock(&self.state.0).seen.dragged);
-        done(Some(files).filter(|files| !files.is_empty()));
+    fn take_drag(&self, may: May, done: Taken) {
+        let files = lock(&self.state.0).seen.dragged.clone();
+        if files.is_empty() || !may(&files) {
+            return done(None);
+        }
+        lock(&self.state.0).seen.dragged.clear();
+        done(Some(files));
+    }
+
+    fn cancel_drag(&self, done: Box<dyn FnOnce() + Send>) {
+        lock(&self.state.0).seen.dragged.clear();
+        done();
     }
 
     fn start_drag(&self, files: Vec<PathBuf>, _at: (i32, i32), _own: bool, step: Step) {

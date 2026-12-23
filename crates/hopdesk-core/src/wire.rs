@@ -168,22 +168,27 @@ pub enum Frame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum DragStep {
-    /// The pointer pushes against an edge with the button held: is it
-    /// dragging files?
-    Ask,
+    /// The pointer pushes against the edge to `device` with the button held: is
+    /// it dragging files that can go there?
+    Ask = 0,
     /// It was, and that drag has ended without a drop.
-    Found,
+    Found = 1,
     /// Send what was dragged to `device`.
-    Haul,
+    Haul = 2,
     /// The pointer that entered carries files, which come from `device`.
-    Carry,
+    Carry = 3,
     /// The files went on to another device.
-    Forget,
+    Forget = 4,
 }
 
-const DRAG_STEPS: [DragStep; 5] =
-    [DragStep::Ask, DragStep::Found, DragStep::Haul, DragStep::Carry, DragStep::Forget];
+impl DragStep {
+    fn read(byte: u8) -> Option<DragStep> {
+        use DragStep::*;
+        [Ask, Found, Haul, Carry, Forget].into_iter().find(|step| *step as u8 == byte)
+    }
+}
 
 const POINTER: u8 = 1;
 const SCROLL: u8 = 2;
@@ -299,7 +304,7 @@ impl Frame {
             DRAG => {
                 let session = r.u32()?;
                 let [step] = r.take()?;
-                let step = *DRAG_STEPS.get(usize::from(step))?;
+                let step = DragStep::read(step)?;
                 Frame::Drag { session, step, device: r.text()? }
             }
             _ => return None,

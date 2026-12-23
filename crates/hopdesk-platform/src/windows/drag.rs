@@ -7,11 +7,15 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use windows_sys::core::{w, GUID, HRESULT};
-use windows_sys::Win32::Foundation::{E_NOINTERFACE, HWND, LPARAM, LRESULT, POINT, POINTL, WPARAM};
+use windows_sys::Win32::Foundation::{
+    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_NOINTERFACE, HWND, LPARAM,
+    LRESULT, POINT, POINTL, WPARAM,
+};
 use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -20,7 +24,7 @@ use windows_sys::Win32::System::Ole::{
     DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, VK_ESCAPE,
+    GetAsyncKeyState, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
 };
 use windows_sys::Win32::UI::Shell::{
     BHID_DataObject, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
@@ -28,7 +32,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::inject::{mouse, press_and_release};
-use crate::{drop_list, Dragging, Step, Taken};
+use crate::{drop_list, Dragging, May, Step, Taken};
 
 const SIZE: i32 = 160;
 const CF_HDROP: u16 = 15;
@@ -42,6 +46,14 @@ const GIVE_UP: Duration = Duration::from_millis(1500);
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
 const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
 const IID_IDROPTARGET: GUID = GUID::from_u128(0x00000122_0000_0000_c000_000000000046);
+const IID_IDROPSOURCE: GUID = GUID::from_u128(0x00000121_0000_0000_c000_000000000046);
+
+/// The bit of the main button in the state that a drag is told.
+const MAIN_BUTTON: u32 = 1;
+
+/// The drags begun here are counted. Those up to `CANCELLED` drop nothing.
+static BEGUN: AtomicU64 = AtomicU64::new(0);
+static CANCELLED: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static PRESSED: Cell<bool> = const { Cell::new(false) };
@@ -143,12 +155,26 @@ unsafe extern "system" fn query(
     out: *mut *mut c_void,
 ) -> HRESULT {
     // SAFETY: the arguments are the ones COM gives.
+    unsafe { answer(this, id, out, &IID_IDROPTARGET) }
+}
+
+/// Answers `QueryInterface` for an object that is `kind` and nothing else.
+///
+/// # Safety
+/// The arguments are the ones COM gives.
+unsafe fn answer(
+    this: *mut c_void,
+    id: *const GUID,
+    out: *mut *mut c_void,
+    kind: &GUID,
+) -> HRESULT {
+    // SAFETY: as above.
     unsafe {
         let same = |of: &GUID| {
             let id = &*id;
             (id.data1, id.data2, id.data3, id.data4) == (of.data1, of.data2, of.data3, of.data4)
         };
-        let known = same(&IID_IUNKNOWN) || same(&IID_IDROPTARGET);
+        let known = same(&IID_IUNKNOWN) || same(kind);
         *out = if known { this } else { std::ptr::null_mut() };
         if known {
             0
@@ -190,6 +216,56 @@ unsafe extern "system" fn over(_: *mut c_void, _: u32, _: POINTL, effect: *mut u
 
 unsafe extern "system" fn leave(_: *mut c_void) -> HRESULT {
     0
+}
+
+/// An `IDropSource` for a drag begun here, which can end it without a drop. It
+/// lives on the stack of the thread that drags, so it counts nothing.
+#[repr(C)]
+struct Source {
+    table: &'static SourceTable,
+    number: u64,
+}
+
+#[repr(C)]
+struct SourceTable {
+    query: Query,
+    add_ref: Count,
+    release: Count,
+    go_on: unsafe extern "system" fn(*mut c_void, i32, u32) -> HRESULT,
+    feedback: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+}
+
+static SOURCE: SourceTable = SourceTable { query: query_source, add_ref, release, go_on, feedback };
+
+unsafe extern "system" fn query_source(
+    this: *mut c_void,
+    id: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    // SAFETY: the arguments are the ones COM gives.
+    unsafe { answer(this, id, out, &IID_IDROPSOURCE) }
+}
+
+/// Asked whenever a button or a key changes, so also when the button is let go.
+unsafe extern "system" fn go_on(this: *mut c_void, escape: i32, held: u32) -> HRESULT {
+    // SAFETY: `this` is a `Source`.
+    let number = unsafe { (*this.cast::<Source>()).number };
+    if escape != 0 || number <= CANCELLED.load(Ordering::SeqCst) {
+        DRAGDROP_S_CANCEL
+    } else if held & MAIN_BUTTON == 0 {
+        DRAGDROP_S_DROP
+    } else {
+        0
+    }
+}
+
+unsafe extern "system" fn feedback(_: *mut c_void, _: u32) -> HRESULT {
+    DRAGDROP_S_USEDEFAULTCURSORS
+}
+
+/// The drags begun here so far drop nothing when the button is let go.
+pub fn cancel() {
+    CANCELLED.store(BEGUN.load(Ordering::SeqCst), Ordering::SeqCst);
 }
 
 unsafe extern "system" fn on_message(
@@ -292,6 +368,41 @@ pub fn pointer() -> (i32, i32) {
     (at.x, at.y)
 }
 
+/// The thread of the window under the pointer.
+pub fn thread_under_pointer() -> u32 {
+    let (x, y) = pointer();
+    // SAFETY: plain calls. No window has no thread.
+    unsafe { GetWindowThreadProcessId(WindowFromPoint(POINT { x, y }), std::ptr::null_mut()) }
+}
+
+/// Whether the thread whose window was pressed plainly does something else than
+/// drag files: moves a window, shows a menu, selects text or scrolls. A window
+/// that can be seen has the mouse then, while a drag gives it to a hidden one.
+pub fn busy_otherwise(thread: u32) -> bool {
+    if thread == 0 {
+        return false;
+    }
+    // SAFETY: the struct outlives the call, and has its size as it must.
+    unsafe {
+        let mut about: GUITHREADINFO = std::mem::zeroed();
+        about.cbSize = size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(thread, &mut about) == 0 {
+            return false;
+        }
+        about.flags & (GUI_INMOVESIZE | GUI_INMENUMODE) != 0
+            || (!about.hwndCapture.is_null() && IsWindowVisible(about.hwndCapture) != 0)
+    }
+}
+
+/// Whether the main button is down, which may be the right one.
+fn held() -> bool {
+    // SAFETY: plain calls.
+    unsafe {
+        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        GetAsyncKeyState(i32::from(if swapped { VK_RBUTTON } else { VK_LBUTTON })) < 0
+    }
+}
+
 /// A thread of its own, on which OLE works.
 fn spawn(work: impl FnOnce() + Send + 'static) {
     let run = move || {
@@ -308,23 +419,56 @@ fn spawn(work: impl FnOnce() + Send + 'static) {
     }
 }
 
-pub fn take(done: Taken) {
-    spawn(move || done(taken()));
+pub fn take(may: May, done: Taken) {
+    spawn(move || done(taken(may)));
 }
 
-fn taken() -> Option<Vec<PathBuf>> {
+/// Puts the window under the pointer until the drag there has noticed it.
+fn look(handle: &Handle, target: &Target) -> Option<Vec<PathBuf>> {
+    target.seen.replace(None);
+    handle.show(pointer());
+    // A drag looks at what is under it only when the pointer moves.
+    mouse(MOUSEEVENTF_MOVE, 0, 1, 0);
+    mouse(MOUSEEVENTF_MOVE, 0, -1, 0);
+    pump(NOTICE, || target.seen.borrow().is_some());
+    target.seen.take().filter(|files| !files.is_empty())
+}
+
+/// Asks on another thread, for the drag needs this one's answers meanwhile.
+fn ask(may: May, files: Vec<PathBuf>) -> bool {
+    let (tell, told) = mpsc::channel();
+    let asking = std::thread::Builder::new().name("drag files".into()).spawn(move || {
+        let _ = tell.send(may(&files));
+    });
+    if asking.is_err() {
+        return false;
+    }
+    loop {
+        match told.try_recv() {
+            Ok(yes) => return yes,
+            Err(mpsc::TryRecvError::Disconnected) => return false,
+            Err(mpsc::TryRecvError::Empty) => {
+                pump(Duration::from_millis(5), || false);
+            }
+        }
+    }
+}
+
+fn taken(may: May) -> Option<Vec<PathBuf>> {
     let target = Target { table: &TARGET, seen: RefCell::new(None) };
     let handle = Handle::new();
     // SAFETY: the target outlives its registration, which ends below.
     if unsafe { RegisterDragDrop(handle.0, (&raw const target).cast_mut().cast()) } < 0 {
         return None;
     }
-    handle.show(pointer());
-    // A drag looks at what is under it only when the pointer moves.
-    mouse(MOUSEEVENTF_MOVE, 0, 1, 0);
-    mouse(MOUSEEVENTF_MOVE, 0, -1, 0);
-    pump(NOTICE, || target.seen.borrow().is_some());
-    let files = target.seen.take().filter(|files| !files.is_empty());
+    let mut files = look(&handle, &target);
+    if let Some(found) = files.take() {
+        // Out of the way, for the user may let go before the answer.
+        handle.hide();
+        if ask(may, found) && held() {
+            files = look(&handle, &target);
+        }
+    }
     if files.is_some() {
         press_and_release(VK_ESCAPE);
         pump(END, || false);
@@ -367,6 +511,7 @@ fn data_of(files: &[PathBuf]) -> Option<*mut c_void> {
 }
 
 pub fn start(files: Vec<PathBuf>, at: (i32, i32), own: bool, step: Step) {
+    let number = BEGUN.fetch_add(1, Ordering::SeqCst) + 1;
     spawn(move || {
         let Some(data) = data_of(&files) else {
             log::info!("Windows does not know the files to drag");
@@ -389,9 +534,10 @@ pub fn start(files: Vec<PathBuf>, at: (i32, i32), own: bool, step: Step) {
                 false => DROPEFFECT_COPY,
             };
             let mut effect = 0;
-            // SAFETY: the window and the data live until it returns.
-            let done =
-                unsafe { SHDoDragDrop(handle.0, data, std::ptr::null_mut(), effects, &mut effect) };
+            let source = Source { table: &SOURCE, number };
+            let source = (&raw const source).cast_mut().cast();
+            // SAFETY: the window, the data and the source live until it returns.
+            let done = unsafe { SHDoDragDrop(handle.0, data, source, effects, &mut effect) };
             let _ = ended.send(done >= 0);
             let _ = teller.join();
         } else {

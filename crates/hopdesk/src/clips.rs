@@ -74,7 +74,11 @@ fn guarded(path: &Path) -> Option<&'static str> {
     ["Desktop", "Documents", "Downloads"].into_iter().find(|name| path.starts_with(home.join(name)))
 }
 
-fn trouble(error: &io::Error, folder: Option<&'static str>) -> Moving {
+pub fn trouble(error: &io::Error, paths: &[PathBuf]) -> Moving {
+    trouble_in(error, paths.first().and_then(|path| guarded(path)))
+}
+
+fn trouble_in(error: &io::Error, folder: Option<&'static str>) -> Moving {
     // Never which file: a name says a lot.
     log::info!("the files were not sent: {}", error.kind());
     match error.kind() {
@@ -84,6 +88,10 @@ fn trouble(error: &io::Error, folder: Option<&'static str>) -> Moving {
     }
 }
 
+/// Who takes parts, and whether files too.
+pub type Able = Arc<Mutex<HashMap<String, bool>>>;
+
+type Dropped = Box<dyn Fn(&str, u32, Vec<PathBuf>) + std::marker::Send>;
 type Send = Box<dyn Fn(&str, Value) -> Result<(), String> + std::marker::Send>;
 
 pub struct Clips {
@@ -95,8 +103,7 @@ pub struct Clips {
     seen: Option<i64>,
     version: u64,
     sent: HashMap<String, u64>,
-    /// Who takes parts, and whether files too.
-    able: HashMap<String, bool>,
+    pub able: Able,
     leaving: Option<Leaving>,
     coming: HashMap<String, Coming>,
     next_id: u32,
@@ -105,8 +112,9 @@ pub struct Clips {
     /// The folders in there that a paste may still need.
     kept: Vec<PathBuf>,
     pub moving: Arc<Mutex<Option<Moving>>>,
-    /// Told of files that were dragged to this device, by their session.
-    pub dropped: Box<dyn Fn(u32, Vec<PathBuf>) + std::marker::Send>,
+    /// Told of files that were dragged to this device: from which, and in which
+    /// session.
+    pub dropped: Dropped,
 }
 
 enum Out {
@@ -197,14 +205,14 @@ impl Clips {
             seen: None,
             version: 0,
             sent: HashMap::new(),
-            able: HashMap::new(),
+            able: Able::default(),
             leaving: None,
             coming: HashMap::new(),
             next_id: 0,
             folder,
             kept: Vec::new(),
             moving: Arc::default(),
-            dropped: Box::new(|_, _| ()),
+            dropped: Box::new(|_, _, _| ()),
         }
     }
 
@@ -228,7 +236,7 @@ impl Clips {
                 // For a paste here. The others have them, or did not ask.
                 self.seen = Some(self.board.change());
                 self.version += 1;
-                self.sent = self.able.keys().map(|p| (p.clone(), self.version)).collect();
+                self.sent = lock(&self.able).keys().map(|p| (p.clone(), self.version)).collect();
                 self.show(Some(Moving::Kept));
             }
             Job::Text(peer, text) => {
@@ -239,12 +247,12 @@ impl Clips {
             Job::Part(peer, body) => self.on_part(peer, &body),
             Job::Got(peer, body) => self.on_got(&peer, &body),
             Job::Able(peer, files) => {
-                self.able.insert(peer, files);
+                lock(&self.able).insert(peer, files);
             }
             Job::GaveUp(peer, body) => self.on_gave_up(&peer, &body),
             Job::Forget(peer) => {
                 self.sent.remove(&peer);
-                self.able.remove(&peer);
+                lock(&self.able).remove(&peer);
                 let came = self.coming.remove(&peer).is_some();
                 let left = self.leaving.take_if(|l| l.peer == peer).is_some();
                 if came || left {
@@ -309,7 +317,7 @@ impl Clips {
         let Some(clip) = self.board.read() else {
             return;
         };
-        let able = self.able.get(peer).copied();
+        let able = lock(&self.able).get(peer).copied();
         let (kind, data) = match clip {
             Clip::Files(paths) if able == Some(true) => return self.offer_files(peer, &paths),
             Clip::Files(_) => return,
@@ -338,7 +346,7 @@ impl Clips {
                 self.begin(peer, Out::Files(packer), None, folder);
             }
             Err(error) => {
-                let trouble = trouble(&error, folder);
+                let trouble = trouble_in(&error, folder);
                 if matches!(trouble, Moving::Barred(_)) {
                     self.sent.remove(peer); // the user may allow it meanwhile
                 }
@@ -353,7 +361,7 @@ impl Clips {
         }
         self.give_up();
         self.show(None);
-        if self.able.get(peer) != Some(&true) {
+        if lock(&self.able).get(peer) != Some(&true) {
             return self.show(Some(Moving::Failed));
         }
         let folder = paths.first().and_then(|path| guarded(path));
@@ -362,7 +370,7 @@ impl Clips {
                 self.begin(peer, Out::Files(packer), Some(session), folder);
             }
             Err(error) => {
-                self.show(Some(trouble(&error, folder)));
+                self.show(Some(trouble_in(&error, folder)));
             }
         }
     }
@@ -402,7 +410,7 @@ impl Clips {
             match leaving.part() {
                 Ok(body) => self.post(&peer, body),
                 Err(error) => {
-                    let trouble = trouble(&error, leaving.folder);
+                    let trouble = trouble_in(&error, leaving.folder);
                     self.give_up();
                     self.show(Some(trouble));
                 }
@@ -521,7 +529,7 @@ impl Clips {
                     Ok(paths) => {
                         self.kept.push(folder);
                         if let Some(session) = drag {
-                            (self.dropped)(session, paths);
+                            (self.dropped)(peer, session, paths);
                             return self.tidy();
                         }
                         Clip::Files(paths)
@@ -802,7 +810,10 @@ mod tests {
         let Clip::Files(files) = clip else { panic!() };
         let got = Arc::new(Mutex::new(Vec::new()));
         let all = got.clone();
-        b.dropped = Box::new(move |session, files| lock(&all).push((session, files)));
+        b.dropped = Box::new(move |from, session, files| {
+            assert_eq!(from, "a");
+            lock(&all).push((session, files));
+        });
         a.act(Job::Haul("b".into(), 7, files));
         copied.copy(Clip::Text("copied meanwhile".into()), false);
         a.offer("b");

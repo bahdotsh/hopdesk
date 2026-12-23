@@ -35,7 +35,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSActivityOptions, NSPoint, NSProcessInfo, NSString};
 
-use crate::{Clipboard, Inject, Platform, Shell, Step, Taken};
+use crate::{Clipboard, Inject, May, Platform, Shell, Step, Taken};
 use ffi::*;
 
 /// The device bit of each modifier key in an event's flags, and the general
@@ -237,8 +237,12 @@ impl Platform for Mac {
         self.drags.note_press();
     }
 
-    fn take_drag(&self, done: Taken) {
-        self.drags.take(done);
+    fn take_drag(&self, may: May, done: Taken) {
+        self.drags.take(may, done);
+    }
+
+    fn cancel_drag(&self, done: Box<dyn FnOnce() + Send>) {
+        self.drags.cancel(done);
     }
 
     fn start_drag(&self, files: Vec<PathBuf>, at: (i32, i32), own: bool, step: Step) {

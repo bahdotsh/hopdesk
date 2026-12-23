@@ -393,7 +393,29 @@ fn dragged_files_cross_with_the_pointer_and_back() {
     let file = dir.path().join("picture.png");
     std::fs::write(&file, vec![7; 3_000_000]).unwrap();
     let before = pc.fake.board.change();
+    mac.gate.button(1, true, 0);
+    mac.fake.drag(vec![file.clone()]);
+    mac.gate.moved(1499.0, 500.0, 20.0, 0.0);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(mac.role() == Role::Idle && !mac.seen().dragged.is_empty(), "it is off at first");
+    mac.gate.button(1, false, 0);
+    for side in [&mac, &pc] {
+        side.app.change_settings(&json!({ "drag": true }));
+    }
+    // Too much to go: the drag stays the user's.
+    let big = dir.path().join("big.bin");
+    std::fs::File::create(&big).unwrap().set_len(2 << 30).unwrap();
+    mac.fake.drag(vec![big.clone()]);
+    until("a drag is noticed", || {
+        mac.gate.button(1, true, 0);
+        mac.gate.moved(1499.0, 500.0, 20.0, 0.0);
+        std::thread::sleep(Duration::from_millis(50));
+        mac.gate.button(1, false, 0);
+        mac.app.status_line().contains("more than 1 GB")
+    });
+    assert!(mac.role() == Role::Idle && mac.seen().dragged == [big], "the drag was ended");
 
+    std::thread::sleep(Duration::from_millis(300)); // it asks only so often
     mac.gate.button(1, true, 0);
     mac.fake.drag(vec![file.clone()]);
     cross(&mac, &pc);

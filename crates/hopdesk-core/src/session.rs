@@ -68,17 +68,17 @@ pub trait Host: Here {
 
     /// The main button went down here, which may begin a drag.
     fn pressed(&mut self);
-    /// Finds out whether files are being dragged here. If so it ends that drag
-    /// without a drop and keeps them for [`Host::haul`]. The answer comes by
-    /// [`Session::on_drag_taken`].
-    fn take_drag(&mut self);
+    /// Finds out whether files are being dragged here that can go to a device.
+    /// If so it ends that drag without a drop and keeps them for
+    /// [`Host::haul`]. The answer comes by [`Session::on_drag_taken`].
+    fn take_drag(&mut self, to: &str);
     /// The main button, held here, is now held on another device.
     fn button_away(&mut self);
     /// Sends what [`Host::take_drag`] took to a device, which knows it by the
     /// session.
     fn haul(&mut self, to: &str, session: u32);
-    /// Whether what a session carries has come.
-    fn has_files(&self, session: u32) -> bool;
+    /// Whether what a session carries has come from a device.
+    fn has_files(&self, from: &str, session: u32) -> bool;
     /// Begins a drag here, with the button held, of the files that came or,
     /// when they are its `own`, of those it took. The answer comes by
     /// [`Session::on_drag_started`].
@@ -156,8 +156,10 @@ pub struct Session {
     asked: Option<Instant>,
     /// Controlling, with files from this device in hand.
     carry: Option<String>,
-    /// Who may say where the files that were dragged here go.
-    giving: Option<String>,
+    /// Who may say where the files that were dragged here go, and in which
+    /// sessions: the one that took them, and the next. Each time they go on the
+    /// session after that is the only one, so this ends with the drag.
+    giving: Option<(String, [u32; 2])>,
     /// The device in control asked what is dragged here.
     asked_by: Option<String>,
     drop: Option<Drop>,
@@ -254,9 +256,10 @@ impl Session {
             }
             (Event::Drag { x, y, dx, dy }, Role::Idle) if self.held && self.may_ask(now) => {
                 if let Some(to) = self.over_edge(x, y, dx, dy, host) {
+                    let device = to.device.clone();
                     self.asked = Some(now);
                     self.want = Some(to);
-                    host.take_drag();
+                    host.take_drag(&device);
                 }
             }
             (Event::Click { button: 1, down: false, .. }, Role::Idle) => {
@@ -393,8 +396,8 @@ impl Session {
                     let there = &past.device;
                     if *there != self.peer && (*there == self.me || host.is_up(there)) {
                         self.asked = Some(now);
+                        let (step, device) = (DragStep::Ask, there.clone());
                         self.want = Some(past);
-                        let (step, device) = (DragStep::Ask, String::new());
                         host.reliable(&self.peer, &Frame::Drag { session, step, device });
                     }
                 }
@@ -507,6 +510,7 @@ impl Session {
     // -- the other devices --------------------------------------------------
 
     pub fn on_down(&mut self, peer: &str, host: &mut dyn Host) {
+        self.giving.take_if(|(to, _)| to == peer);
         if self.peer != peer {
             return;
         }
@@ -573,6 +577,7 @@ impl Session {
         if self.role == Role::Controlled {
             self.let_go(host); // it entered twice: start clean
         }
+        self.spoil(host); // what was carried here before is not for this pointer
         self.want = None;
         self.role = Role::Controlled;
         self.peer = peer.to_owned();
@@ -639,7 +644,10 @@ impl Session {
             }
             Frame::Button { session, x, y, button, down, mods } if session == current => {
                 self.point(x, y, host);
-                if button == 1 && !down && self.drop.as_ref().is_some_and(|d| d.up.is_none()) {
+                // Not the end of a click, nor of a drag whose files never came.
+                let holds = |d: &Drop| d.session == current && !d.spoiled && d.up.is_none();
+                let click = self.pressed.contains(&1);
+                if button == 1 && !down && !click && self.drop.as_ref().is_some_and(holds) {
                     return self.let_drop(self.last, host);
                 }
                 if down {
@@ -741,7 +749,10 @@ impl Session {
     ) {
         // It comes after control has left here, for whoever got the files.
         if step == DragStep::Haul {
-            if self.giving.as_deref() == Some(peer) && device != self.me {
+            let may = |(to, when): &mut (String, [u32; 2])| to == peer && when.contains(&session);
+            let current = session == self.claim.0 && peer == self.claim.1;
+            if current && device != self.me && self.giving.take_if(may).is_some() {
+                self.giving = Some((peer.to_owned(), [session.wrapping_add(1); 2]));
                 host.haul(&device, session);
             }
             return;
@@ -752,7 +763,7 @@ impl Session {
         match (step, self.role) {
             (DragStep::Ask, Role::Controlled) if self.pressed.iter().eq(&[1]) => {
                 self.asked_by = Some(peer.to_owned());
-                host.take_drag();
+                host.take_drag(&device);
             }
             (DragStep::Found, Role::Controlling) if self.buttons.contains(&1) => {
                 if let Some(to) = self.want.take() {
@@ -760,7 +771,17 @@ impl Session {
                     self.go_on(to, host);
                 }
             }
-            (DragStep::Carry, Role::Controlled) => self.expect(session, device, self.last, host),
+            (DragStep::Carry, Role::Controlled) => {
+                // Files of this device's own, which may leave it again.
+                if self
+                    .giving
+                    .as_ref()
+                    .is_some_and(|(to, when)| to == peer && when.contains(&session))
+                {
+                    self.giving = Some((peer.to_owned(), [session, session.wrapping_add(1)]));
+                }
+                self.expect(session, device, self.last, host);
+            }
             (DragStep::Forget, Role::Controlled) => {
                 let live = self.drop.take().filter(|d| d.stage == Stage::Live);
                 live.into_iter().for_each(|_| host.cancel_drag());
@@ -779,8 +800,8 @@ impl Session {
         match self.role {
             Role::Controlled if asked_by.as_deref() == Some(&*self.peer) => {
                 self.pressed.remove(&1); // the drag that it held is over
-                self.giving = asked_by;
                 let (session, device) = (self.claim.0, String::new());
+                self.giving = asked_by.map(|to| (to, [session, session.wrapping_add(1)]));
                 let step = DragStep::Found;
                 host.reliable(&self.peer, &Frame::Drag { session, step, device });
             }
@@ -798,7 +819,7 @@ impl Session {
     /// Files are carried to this device, with the pointer at `at`.
     fn expect(&mut self, session: u32, from: String, at: (i32, i32), host: &mut dyn Host) {
         self.spoil(host);
-        let here = from == self.me || host.has_files(session);
+        let here = from == self.me || host.has_files(&from, session);
         let (stage, up, spoiled, late) = (Stage::Coming, None, false, None);
         self.drop = Some(Drop { session, from, stage, up, spoiled, late });
         if here {
@@ -806,9 +827,10 @@ impl Session {
         }
     }
 
-    /// The files that a session carried are here.
-    pub fn on_files(&mut self, session: u32, host: &mut dyn Host) {
-        if self.drop.as_ref().is_some_and(|d| d.session == session && d.stage == Stage::Coming) {
+    /// The files that a session carried are here, from a device.
+    pub fn on_files(&mut self, from: &str, session: u32, host: &mut dyn Host) {
+        let waits = |d: &Drop| d.session == session && d.from == from && d.stage == Stage::Coming;
+        if self.drop.as_ref().is_some_and(waits) {
             let at = if self.role == Role::Controlled { self.last } else { host.pointer() };
             self.begin_drag(at, host);
         }

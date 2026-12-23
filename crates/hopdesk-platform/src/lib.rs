@@ -65,10 +65,16 @@ pub trait Platform: Send + Sync {
     /// later began after this.
     fn note_press(&self) {}
     /// Finds the files that are being dragged here, if any, and ends that drag
-    /// so that nothing is dropped. Does not wait: `done` is called later, on
-    /// any thread.
-    fn take_drag(&self, done: Taken) {
+    /// so that nothing is dropped. The user's drag goes on as it was when
+    /// `may`, which can take its time, says no to them, and when it cannot be
+    /// ended safely. Does not wait: `done` is called later, on any thread.
+    fn take_drag(&self, _may: May, done: Taken) {
         done(None);
+    }
+    /// Ends the drag that [`Platform::start_drag`] began, so that nothing is
+    /// dropped when the button is let go after `done` was called.
+    fn cancel_drag(&self, done: Box<dyn FnOnce() + Send>) {
+        done();
     }
     /// Drags files from `at`, as if the user had begun it there. They may be
     /// moved, and not only copied, when they are the user's `own`. Does not
@@ -103,6 +109,8 @@ pub trait Platform: Send + Sync {
     }
 }
 
+/// Whether these files may be taken from their drag.
+pub type May = Box<dyn FnOnce(&[PathBuf]) -> bool + Send>;
 pub type Taken = Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>;
 pub type Step = Arc<dyn Fn(Dragging) + Send + Sync>;
 

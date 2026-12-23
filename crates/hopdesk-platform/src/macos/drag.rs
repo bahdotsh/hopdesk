@@ -6,8 +6,9 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use objc2::rc::{autoreleasepool, Retained};
@@ -22,23 +23,30 @@ use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSStr
 
 use super::clipboard::files_on;
 use super::ffi::*;
-use crate::{Dragging, Step, Taken, MARK};
+use crate::{Dragging, May, Step, Taken, MARK};
 
 /// Wide enough that a hand does not leave it before macOS notices it.
 const SIZE: f64 = 160.0;
 /// Above everything, the menus and the Dock too.
 const LEVEL: isize = 1000;
 const ICON: f64 = 48.0;
+/// How long the panel may take to be there. A drag of the user's that waits
+/// longer is left alone.
+const SOON: Duration = Duration::from_millis(200);
 /// How long the window server and the app that drags need to follow.
 const NOTICE: Duration = Duration::from_millis(50);
 /// How long what is under the pointer needs to learn of a new drag.
 const SETTLE: Duration = Duration::from_millis(120);
 const GIVE_UP: Duration = Duration::from_millis(1500);
 
+/// The drags begun here are counted. Those up to `CANCELLED` drop nothing.
+static BEGUN: AtomicU64 = AtomicU64::new(0);
+static CANCELLED: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 pub struct Drags {
     /// What the drag pasteboard was when the button last went down.
-    before: AtomicI64,
+    before: Arc<AtomicI64>,
 }
 
 fn board() -> Retained<NSPasteboard> {
@@ -89,6 +97,7 @@ fn post(kind: u32, at: Point) {
 pub struct Parts {
     files: Vec<PathBuf>,
     own: bool,
+    number: u64,
     /// Told once, when the drag has begun.
     began: SyncSender<()>,
 }
@@ -118,6 +127,9 @@ define_class!(
     unsafe impl NSDraggingSource for Handle {
         #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
         fn operations(&self, _: &NSDraggingSession, _: NSDraggingContext) -> NSDragOperation {
+            if self.ivars().number <= CANCELLED.load(Ordering::SeqCst) {
+                return NSDragOperation::None;
+            }
             if self.ivars().own { NSDragOperation::Every } else { NSDragOperation::Copy }
         }
     }
@@ -215,49 +227,93 @@ fn hide() {
     });
 }
 
+/// Shows a panel, and says whether it is there. Without it a button that is
+/// pressed or let go would do so on whatever else is under the pointer.
+fn shown(most: Duration, make: impl FnOnce(MainThreadMarker) + Send + 'static) -> bool {
+    let (tell, told) = mpsc::sync_channel(1);
+    on_main(move |main| {
+        make(main);
+        let _ = tell.try_send(());
+    });
+    let there = told.recv_timeout(most).is_ok();
+    if there {
+        std::thread::sleep(NOTICE);
+    }
+    there
+}
+
+fn changes() -> i64 {
+    autoreleasepool(|_| board().changeCount()) as i64
+}
+
+/// Lets go of the button over the panel around a point.
+fn let_go(at: Point) {
+    post(LEFT_DRAGGED, at);
+    std::thread::sleep(NOTICE);
+    post(LEFT_UP, at);
+    std::thread::sleep(NOTICE);
+}
+
 impl Drags {
     pub fn note_press(&self) {
-        let count = autoreleasepool(|_| board().changeCount());
-        self.before.store(count as i64, Ordering::SeqCst);
+        self.before.store(changes(), Ordering::SeqCst);
     }
 
-    /// The files of the drag that began after the button went down.
-    fn dragged(&self) -> Vec<PathBuf> {
-        autoreleasepool(|_| {
-            let board = board();
-            if board.changeCount() as i64 == self.before.load(Ordering::SeqCst) {
-                return Vec::new();
-            }
-            files_on(&board)
-        })
-    }
-
-    pub fn take(&self, done: Taken) {
-        let files = self.dragged();
+    pub fn take(&self, may: May, done: Taken) {
+        let count = changes();
+        // Only a drag that began after the button went down changes it.
+        if count == self.before.load(Ordering::SeqCst) {
+            return done(None);
+        }
+        let files = autoreleasepool(|_| files_on(&board()));
         if files.is_empty() {
             return done(None);
         }
-        // The drag is over, so the same files are not found again.
-        self.note_press();
+        let before = self.before.clone();
         spawn(move || {
-            on_main(|main| show(panel(pointer(), main)));
-            std::thread::sleep(NOTICE);
-            post(LEFT_DRAGGED, pointer());
-            std::thread::sleep(NOTICE);
-            post(LEFT_UP, pointer());
-            std::thread::sleep(NOTICE);
+            let yes = may(&files);
+            // It may have taken a while, as when macOS asked the user first.
+            // SAFETY: a plain call.
+            let held = unsafe { CGEventSourceButtonState(SESSION_STATE, 0) };
+            if !yes || !held || changes() != count {
+                return done(None);
+            }
+            let at = pointer();
+            if !shown(SOON, move |main| show(panel(at, main))) {
+                hide();
+                log::info!("a drag was left alone: macOS was busy");
+                return done(None);
+            }
+            // The drag is over, so the same files are not found again.
+            before.store(count, Ordering::SeqCst);
+            let_go(at);
             hide();
             done(Some(files));
+        });
+    }
+
+    pub fn cancel(&self, done: Box<dyn FnOnce() + Send>) {
+        // Its own view refuses the drop from now on, also without the panel.
+        CANCELLED.store(BEGUN.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.note_press();
+        spawn(move || {
+            let at = pointer();
+            if shown(GIVE_UP, move |main| show(panel(at, main))) {
+                let_go(at);
+            }
+            hide();
+            done();
         });
     }
 }
 
 pub fn start(files: Vec<PathBuf>, at: (i32, i32), own: bool, step: Step) {
+    let number = BEGUN.fetch_add(1, Ordering::SeqCst) + 1;
     spawn(move || {
         let (began, told) = mpsc::sync_channel(1);
-        on_main(move |main| {
+        let there = shown(GIVE_UP, move |main| {
             let panel = panel(Point { x: at.0.into(), y: at.1.into() }, main);
-            let handle = Handle::alloc(main).set_ivars(Parts { files, own, began });
+            let handle = Handle::alloc(main).set_ivars(Parts { files, own, number, began });
             let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(SIZE, SIZE));
             // SAFETY: NSView's own way to be made.
             let handle: Retained<Handle> =
@@ -265,9 +321,10 @@ pub fn start(files: Vec<PathBuf>, at: (i32, i32), own: bool, step: Step) {
             panel.setContentView(Some(&handle));
             show(panel);
         });
-        std::thread::sleep(NOTICE);
-        step(Dragging::Press);
-        if told.recv_timeout(GIVE_UP).is_err() {
+        if there {
+            step(Dragging::Press);
+        }
+        if !there || told.recv_timeout(GIVE_UP).is_err() {
             hide();
             log::info!("macOS did not begin a drag");
             return step(Dragging::Failed);

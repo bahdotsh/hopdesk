@@ -21,6 +21,8 @@ use hopdesk_net::{LinkEvent, Links, RealtimeSignal};
 use hopdesk_platform::{Dragging, Inject, Platform};
 use mio::{Events, Poll, Token, Waker};
 
+use crate::clips::{trouble, Able, Moving};
+use crate::files::Packer;
 use crate::lock;
 use crate::speedtest::{on_ping, Answer, SpeedTest};
 
@@ -48,7 +50,9 @@ pub enum Do {
     /// This computer now has these addresses, and no others.
     Moved(BTreeSet<IpAddr>),
     /// Files that were dragged on another device have come from it.
-    Files(u32, Vec<PathBuf>),
+    Files(String, u32, Vec<PathBuf>),
+    /// Files are dragged here that cannot go, for this reason.
+    DragStays(Moving),
     /// What was dragged here, which is no longer.
     DragTaken(Option<Vec<PathBuf>>),
     DragCancelled,
@@ -65,7 +69,7 @@ pub struct Keys {
     pub shortcuts: bool,
     pub terminals: Vec<String>,
     pub locked: bool,
-    /// Copied and dragged files may go to other devices.
+    /// Files can be dragged to other devices, and from them.
     pub files: bool,
 }
 
@@ -79,6 +83,8 @@ pub enum Note {
     Haul(String, u32, Vec<PathBuf>),
     /// These came, but could not be dropped.
     Keep(Vec<PathBuf>),
+    /// Files are dragged here that cannot go, for this reason.
+    Stays(Moving),
     /// The thread is gone, and input is this device's again.
     Failed,
 }
@@ -136,6 +142,7 @@ pub struct Start {
     pub monitors: Vec<Monitor>,
     pub desk: Desk,
     pub keys: Keys,
+    pub able: Able,
     pub gate: Arc<Gate>,
     pub platform: Arc<dyn Platform>,
     pub signals: hopdesk_net::node::Signaller,
@@ -159,8 +166,11 @@ struct Hands {
     asker: Asker,
     /// The files last dragged from here.
     taken: Vec<PathBuf>,
-    /// Files that a session carried here.
-    arrived: Option<(u32, Vec<PathBuf>)>,
+    /// Files that a session carried here, and the device they came from.
+    arrived: Option<(String, u32, Vec<PathBuf>)>,
+    able: Able,
+    /// The system was asked what is dragged, and has not answered.
+    asking: bool,
     drag_from: (i32, i32),
 }
 
@@ -216,7 +226,7 @@ impl Host for Hands {
 
     fn button(&mut self, button: u8, down: bool) {
         if down {
-            if button == 1 {
+            if button == 1 && self.keys.files {
                 self.platform.note_press();
             }
             self.pressed.insert(button);
@@ -247,12 +257,26 @@ impl Host for Hands {
         self.platform.note_press();
     }
 
-    fn take_drag(&mut self) {
+    fn take_drag(&mut self, to: &str) {
+        if self.asking {
+            return; // that answer does for this too
+        }
         let asker = self.asker.clone();
-        if !self.keys.files {
+        // Before the user's drag is ended, for it cannot be given back.
+        if !self.keys.files || lock(&self.able).get(to) != Some(&true) {
             return asker.ask(Do::DragTaken(None));
         }
-        self.platform.take_drag(Box::new(move |files| asker.ask(Do::DragTaken(files))));
+        self.asking = true;
+        let stays = asker.clone();
+        let may = move |files: &[PathBuf]| match Packer::new(files) {
+            Ok(_) => true,
+            Err(error) => {
+                stays.ask(Do::DragStays(trouble(&error, files)));
+                false
+            }
+        };
+        let done = move |files| asker.ask(Do::DragTaken(files));
+        self.platform.take_drag(Box::new(may), Box::new(done));
     }
 
     fn button_away(&mut self) {
@@ -263,29 +287,34 @@ impl Host for Hands {
         (self.notes)(Note::Haul(to.to_owned(), session, self.taken.clone()));
     }
 
-    fn has_files(&self, session: u32) -> bool {
-        self.arrived.as_ref().is_some_and(|(of, _)| *of == session)
+    fn has_files(&self, from: &str, session: u32) -> bool {
+        self.arrived.as_ref().is_some_and(|(peer, of, _)| peer == from && *of == session)
     }
 
     fn start_drag(&mut self, at: (i32, i32), own: bool) {
+        let asker = self.asker.clone();
         let files = match &self.arrived {
-            _ if own => self.taken.clone(),
-            Some((_, files)) => files.clone(),
-            None => return,
+            _ if !self.keys.files => None,
+            _ if own => Some(self.taken.clone()),
+            Some((_, _, files)) => Some(files.clone()),
+            None => None,
+        };
+        // The session waits for an answer, with the pointer held still.
+        let Some(files) = files else {
+            return asker.ask(Do::DragStep(Dragging::Failed));
         };
         self.drag_from = at;
-        let asker = self.asker.clone();
         let step = move |step| asker.ask(Do::DragStep(step));
         self.platform.start_drag(files, at, own, Arc::new(step));
     }
 
     fn cancel_drag(&mut self) {
         let asker = self.asker.clone();
-        self.platform.take_drag(Box::new(move |_| asker.ask(Do::DragCancelled)));
+        self.platform.cancel_drag(Box::new(move || asker.ask(Do::DragCancelled)));
     }
 
     fn keep_files(&mut self) {
-        if let Some((_, files)) = self.arrived.take() {
+        if let Some((_, _, files)) = self.arrived.take() {
             (self.notes)(Note::Keep(files));
         }
     }
@@ -352,7 +381,7 @@ impl Input {
         let (platform, back) = (Arc::downgrade(&start.platform), home.clone());
         let waker = asker.1.clone();
         let asks = asker.clone();
-        start.gate.set_drags(start.platform.can_drag());
+        start.gate.set_drags(start.keys.files && start.platform.can_drag());
         start.gate.set_monitors(start.monitors.clone());
         start.gate.connect(
             move || {
@@ -389,6 +418,8 @@ impl Input {
                     asker: asks,
                     taken: Vec::new(),
                     arrived: None,
+                    able: start.able,
+                    asking: false,
                     drag_from: (0, 0),
                 },
                 name: start.name,
@@ -509,6 +540,7 @@ impl Worker {
                 }
             }
             Do::Keys(keys) => {
+                hands.gate.set_drags(keys.files && hands.platform.can_drag());
                 hands.keys = keys;
                 self.session.check_blocked(hands);
             }
@@ -523,11 +555,13 @@ impl Worker {
                 self.session.end(hands);
                 hands.links.end_all();
             }
-            Do::Files(session, files) => {
-                hands.arrived = Some((session, files));
-                self.session.on_files(session, hands);
+            Do::Files(peer, session, files) => {
+                hands.arrived = Some((peer.clone(), session, files));
+                self.session.on_files(&peer, session, hands);
             }
+            Do::DragStays(why) => (hands.notes)(Note::Stays(why)),
             Do::DragTaken(files) => {
+                hands.asking = false;
                 let found = files.is_some();
                 if let Some(files) = files {
                     hands.taken = files;
