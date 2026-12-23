@@ -1,6 +1,7 @@
 //! Windows: low-level hooks to capture, SendInput to inject.
 
 mod clipboard;
+mod drag;
 mod front;
 pub use front::{may_elevate, this_is_elevated};
 mod hooks;
@@ -8,6 +9,7 @@ mod inject;
 mod keys;
 mod tray;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 
@@ -28,7 +30,7 @@ use windows_sys::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 
-use crate::{Clipboard, Inject, Platform, Shell};
+use crate::{Clipboard, Inject, Platform, Shell, Step, Taken};
 
 pub struct Windows {
     hooks: hooks::Hooks,
@@ -171,6 +173,22 @@ impl Platform for Windows {
 
     fn clipboard(&self) -> Arc<dyn Clipboard> {
         self.clipboard.clone()
+    }
+
+    fn can_drag(&self) -> bool {
+        true
+    }
+
+    fn take_drag(&self, done: Taken) {
+        drag::take(done);
+    }
+
+    fn start_drag(&self, files: Vec<PathBuf>, at: (i32, i32), own: bool, step: Step) {
+        drag::start(files, at, own, step);
+    }
+
+    fn pointer(&self) -> (i32, i32) {
+        drag::pointer()
     }
 
     fn hurry(&self) {

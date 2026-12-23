@@ -5,6 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -17,7 +18,7 @@ use hopdesk_core::session::{Host, Role, Session};
 use hopdesk_core::wire::{Frame, Hello, Os};
 use hopdesk_net::lan::Near;
 use hopdesk_net::{LinkEvent, Links, RealtimeSignal};
-use hopdesk_platform::{Inject, Platform};
+use hopdesk_platform::{Dragging, Inject, Platform};
 use mio::{Events, Poll, Token, Waker};
 
 use crate::lock;
@@ -46,6 +47,12 @@ pub enum Do {
     EndLinks,
     /// This computer now has these addresses, and no others.
     Moved(BTreeSet<IpAddr>),
+    /// Files that were dragged on another device have come from it.
+    Files(u32, Vec<PathBuf>),
+    /// What was dragged here, which is no longer.
+    DragTaken(Option<Vec<PathBuf>>),
+    DragCancelled,
+    DragStep(Dragging),
     Speed(String, Duration, SyncSender<Answer>),
     #[doc(hidden)]
     Mute,
@@ -58,6 +65,8 @@ pub struct Keys {
     pub shortcuts: bool,
     pub terminals: Vec<String>,
     pub locked: bool,
+    /// Copied and dragged files may go to other devices.
+    pub files: bool,
 }
 
 /// What the thread tells the rest of the app.
@@ -66,6 +75,10 @@ pub enum Note {
     Down(String),
     Hello(String, Hello),
     Crossed(String),
+    /// Send these files, which were dragged here, for a session.
+    Haul(String, u32, Vec<PathBuf>),
+    /// These came, but could not be dropped.
+    Keep(Vec<PathBuf>),
     /// The thread is gone, and input is this device's again.
     Failed,
 }
@@ -143,6 +156,12 @@ struct Hands {
     pressed: BTreeSet<u8>,
     notes: Box<dyn Fn(Note) + Send>,
     changed: bool,
+    asker: Asker,
+    /// The files last dragged from here.
+    taken: Vec<PathBuf>,
+    /// Files that a session carried here.
+    arrived: Option<(u32, Vec<PathBuf>)>,
+    drag_from: (i32, i32),
 }
 
 impl Here for Hands {
@@ -197,6 +216,9 @@ impl Host for Hands {
 
     fn button(&mut self, button: u8, down: bool) {
         if down {
+            if button == 1 {
+                self.platform.note_press();
+            }
             self.pressed.insert(button);
         } else {
             self.pressed.remove(&button);
@@ -221,6 +243,57 @@ impl Host for Hands {
         self.inject.text(text);
     }
 
+    fn pressed(&mut self) {
+        self.platform.note_press();
+    }
+
+    fn take_drag(&mut self) {
+        let asker = self.asker.clone();
+        if !self.keys.files {
+            return asker.ask(Do::DragTaken(None));
+        }
+        self.platform.take_drag(Box::new(move |files| asker.ask(Do::DragTaken(files))));
+    }
+
+    fn button_away(&mut self) {
+        self.gate.send_button_away();
+    }
+
+    fn haul(&mut self, to: &str, session: u32) {
+        (self.notes)(Note::Haul(to.to_owned(), session, self.taken.clone()));
+    }
+
+    fn has_files(&self, session: u32) -> bool {
+        self.arrived.as_ref().is_some_and(|(of, _)| *of == session)
+    }
+
+    fn start_drag(&mut self, at: (i32, i32), own: bool) {
+        let files = match &self.arrived {
+            _ if own => self.taken.clone(),
+            Some((_, files)) => files.clone(),
+            None => return,
+        };
+        self.drag_from = at;
+        let asker = self.asker.clone();
+        let step = move |step| asker.ask(Do::DragStep(step));
+        self.platform.start_drag(files, at, own, Arc::new(step));
+    }
+
+    fn cancel_drag(&mut self) {
+        let asker = self.asker.clone();
+        self.platform.take_drag(Box::new(move |_| asker.ask(Do::DragCancelled)));
+    }
+
+    fn keep_files(&mut self) {
+        if let Some((_, files)) = self.arrived.take() {
+            (self.notes)(Note::Keep(files));
+        }
+    }
+
+    fn pointer(&self) -> (i32, i32) {
+        self.platform.pointer()
+    }
+
     fn blocked(&self) -> Option<String> {
         if self.keys.locked {
             return Some(LOCKED.into());
@@ -240,6 +313,15 @@ impl Host for Hands {
 
     fn changed(&mut self) {
         self.changed = true;
+    }
+}
+
+impl Hands {
+    /// Lets go of the main button if this thread holds it.
+    fn lift_main(&mut self) {
+        if self.pressed.contains(&1) {
+            self.button(1, false);
+        }
     }
 }
 
@@ -269,6 +351,8 @@ impl Input {
         // The platform holds the gate, so the gate must not hold the platform.
         let (platform, back) = (Arc::downgrade(&start.platform), home.clone());
         let waker = asker.1.clone();
+        let asks = asker.clone();
+        start.gate.set_drags(start.platform.can_drag());
         start.gate.set_monitors(start.monitors.clone());
         start.gate.connect(
             move || {
@@ -302,6 +386,10 @@ impl Input {
                     pressed: BTreeSet::new(),
                     notes: start.notes,
                     changed: false,
+                    asker: asks,
+                    taken: Vec::new(),
+                    arrived: None,
+                    drag_from: (0, 0),
                 },
                 name: start.name,
                 monitors: start.monitors,
@@ -434,6 +522,31 @@ impl Worker {
             Do::EndLinks => {
                 self.session.end(hands);
                 hands.links.end_all();
+            }
+            Do::Files(session, files) => {
+                hands.arrived = Some((session, files));
+                self.session.on_files(session, hands);
+            }
+            Do::DragTaken(files) => {
+                let found = files.is_some();
+                if let Some(files) = files {
+                    hands.taken = files;
+                    hands.lift_main();
+                }
+                self.session.on_drag_taken(found, hands);
+            }
+            Do::DragCancelled => hands.lift_main(),
+            Do::DragStep(Dragging::Press) => {
+                let (x, y) = hands.drag_from;
+                hands.move_to(x, y);
+                hands.button(1, true);
+            }
+            Do::DragStep(step) => {
+                let began = step == Dragging::Began;
+                if !began {
+                    hands.lift_main();
+                }
+                self.session.on_drag_started(began, hands);
             }
             Do::Moved(held) => hands.links.end_gone(&held),
             Do::Speed(peer, length, done) => {

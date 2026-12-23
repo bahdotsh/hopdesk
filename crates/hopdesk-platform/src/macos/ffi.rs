@@ -105,6 +105,7 @@ unsafe extern "C-unwind" {
         length: *mut c_ulong,
         text: *mut u16,
     );
+    pub fn CGEventCreate(source: Ref) -> Ref;
     pub fn CGEventPost(tap: u32, event: Ref);
     pub fn CGEventSourceCreate(state: i32) -> Ref;
     pub fn CGEventSourceSetUserData(source: Ref, data: i64);

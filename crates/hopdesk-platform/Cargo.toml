@@ -38,9 +38,11 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -49,11 +51,16 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ]
 
 [[test]]
 name = "main_thread"
+harness = false
+
+[[test]]
+name = "drag"
 harness = false
 
 [lints]

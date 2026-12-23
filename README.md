@@ -11,6 +11,7 @@ Android phone can be the trackpad and keyboard for any of them.
   keyboard layouts are.
 - Copied text and pictures follow the pointer, up to 24 MB, and files and folders
   between computers, up to 1 GB. Items a password manager marks as secret stay.
+- Files can be dragged from a Mac or a Windows PC to the other, and back.
 - Volume and play keys go where the pointer is.
 - If a connection drops, every key and button is let go on both sides, and it
   comes back by itself. **Ctrl+Alt+Shift+Esc** always brings the pointer back
@@ -28,8 +29,14 @@ scripts/build-mac-app.sh      # makes target/hopdesk.app
 ```
 
 Move it to Applications and open it. macOS asks for Accessibility permission,
-to which the settings page links, and to use the local network. The permission
-belongs to one build unless it is signed; the script says how to sign it.
+to which the settings page links, and to use the local network. The first time
+you copy or drag a file from the Desktop, Documents or Downloads, it asks for
+that folder too. All of these belong to hopdesk itself, also when you start the
+app from a terminal. They last from one build to the next if the app is signed,
+which the script does when it finds a certificate of yours.
+
+`target/release/hopdesk` by itself is not an app: it has the permissions of the
+terminal it was started from.
 
 **Windows** (also the Visual Studio C++ build tools and CMake)
 
@@ -114,11 +121,19 @@ and on again so that it starts this one.
 - Shortcuts go by the letter on the key when both devices have this version, and
   else by its place: then Ctrl+Z and Ctrl+Y trade places between a German and a
   US keyboard. Typed text is always right.
-- Files go by copy and paste, not by dragging. They leave when the pointer
-  crosses, and can be pasted when all of them are there: the settings page and the
-  menu say how far they are. Links inside a copied folder are left out, so a
-  copied Mac app may not open. hopdesk keeps the last two copies it received until
-  it ends. macOS may ask whether hopdesk may read the folder you copied from.
+- Copied files leave when the pointer crosses, and can be pasted when all of
+  them are there: the settings page and the menu say how far they are. Links
+  inside a copied folder are left out, so a copied Mac app may not open. hopdesk
+  keeps the last two copies it received until it ends. If macOS does not let
+  hopdesk read the folder you copied from, the settings page says so and links
+  to the setting.
+- Dragged files leave when the pointer crosses with them, after a short stop at
+  the edge, and hang on it again once all of them are there. Let go sooner and
+  they drop where you did, unless you have moved away or clicked by then: then
+  they are on the clipboard. That is also where they go on Linux. Only files
+  that are on the disk can be dragged, not a picture out of a web page. On a PC
+  where hopdesk may control programs that run as administrator, Windows does not
+  let it see what is dragged, so files cannot be dragged off that one.
 
 - A phone controls computers but is not controlled. It lets go when its app is
   not in front.

@@ -14,6 +14,11 @@
     <button data-do="permission">Open System Settings</button>
   </section>
 
+  <section id="files-barred" class="alert" hidden>
+    <p></p>
+    <button data-do="files">Open System Settings</button>
+  </section>
+
   <section id="virtual" hidden>
     <h2>Pretend screen</h2>
     <p class="hint">This device is made up. What other devices do to it shows here and is not kept.</p>
@@ -56,7 +61,7 @@
 
   <section>
     <h2>Settings</h2>
-    <label><input type="checkbox" data-set="clipboard"> Copied text, pictures and files follow the pointer</label>
+    <label><input type="checkbox" data-set="clipboard"> Copied text, pictures and files follow the pointer, and files can be dragged across</label>
     <label><input type="checkbox" data-set="shortcuts"> Translate shortcuts between a Mac and other systems</label>
     <label><input type="checkbox" data-set="locked"> Keep the pointer on this device, as for a game</label>
     <label><input type="checkbox" id="autostart"> Start at login</label>

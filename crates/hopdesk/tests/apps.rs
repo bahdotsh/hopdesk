@@ -387,6 +387,38 @@ fn files_follow_the_pointer_and_do_not_hold_it_up() {
 }
 
 #[test]
+fn dragged_files_cross_with_the_pointer_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, pc) = desk(dir.path());
+    let file = dir.path().join("picture.png");
+    std::fs::write(&file, vec![7; 3_000_000]).unwrap();
+    let before = pc.fake.board.change();
+
+    mac.gate.button(1, true, 0);
+    mac.fake.drag(vec![file.clone()]);
+    cross(&mac, &pc);
+    until("the files hang on the pointer there", || !pc.seen().dragged.is_empty());
+    assert!(pc.seen().buttons.contains(&1) && mac.seen().dropped.is_empty());
+    assert!(mac.gate.button(1, false, 0), "the release belongs there");
+    until("they are dropped", || !pc.seen().dropped.is_empty());
+    let got = pc.seen().dropped;
+    assert!(got[0].ends_with("picture.png") && got[0].starts_with(pc.app.root()));
+    assert_eq!(std::fs::read(&got[0]).unwrap(), vec![7; 3_000_000]);
+    assert_eq!(pc.fake.board.change(), before, "a drag is not a copy");
+
+    // From the PC, with the Mac's mouse.
+    mac.gate.button(1, true, 0);
+    until("the button is down", || pc.seen().buttons.contains(&1));
+    pc.fake.drag(vec![file]);
+    mac.gate.moved(0.0, 0.0, -4000.0, 0.0);
+    until("they come here", || !mac.seen().dragged.is_empty());
+    assert_eq!((mac.role(), pc.seen().buttons.len()), (Role::Idle, 0));
+    mac.gate.button(1, false, 0);
+    until("they are dropped here", || !mac.seen().dropped.is_empty());
+    assert!(mac.seen().dropped[0].starts_with(mac.app.root()));
+}
+
+#[test]
 fn a_locked_pointer_stays_and_settings_last() {
     let dir = tempfile::tempdir().unwrap();
     let (mac, pc) = desk(dir.path());

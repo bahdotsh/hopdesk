@@ -1,4 +1,4 @@
-use hopdesk_core::wire::{Frame, Hello, Key, Os, Screen, ALT, SHIFT};
+use hopdesk_core::wire::{DragStep, Frame, Hello, Key, Os, Screen, ALT, SHIFT};
 
 fn key(char: &str) -> Key {
     Key { usage: 4, down: true, repeat: true, dead: false, mods: SHIFT, char: char.into() }
@@ -51,6 +51,18 @@ fn the_bytes_are_the_ones_version_one_has_always_had() {
             .collect()
     };
     assert_eq!(Frame::decode(&hello).as_ref(), Some(&all[8]));
+}
+
+#[test]
+fn what_is_said_about_a_drag_reads_as_it_was_written() {
+    for step in [DragStep::Ask, DragStep::Found, DragStep::Haul, DragStep::Carry, DragStep::Forget]
+    {
+        let frame = Frame::Drag { session: 7, step, device: "off1abc".into() };
+        let bytes = frame.encode().unwrap();
+        assert_eq!(Frame::decode(&bytes), Some(frame));
+        assert_eq!(Frame::decode(&bytes[..6]), None);
+    }
+    assert_eq!(Frame::decode(&[1, 10, 0, 0, 0, 7, 5]), None);
 }
 
 #[test]

@@ -158,7 +158,32 @@ pub enum Frame {
         n: u32,
         stamp: u64,
     },
+    /// About files dragged from one device to another. Older versions drop it.
+    Drag {
+        session: u32,
+        step: DragStep,
+        /// The device the step is about, where it is about one.
+        device: String,
+    },
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragStep {
+    /// The pointer pushes against an edge with the button held: is it
+    /// dragging files?
+    Ask,
+    /// It was, and that drag has ended without a drop.
+    Found,
+    /// Send what was dragged to `device`.
+    Haul,
+    /// The pointer that entered carries files, which come from `device`.
+    Carry,
+    /// The files went on to another device.
+    Forget,
+}
+
+const DRAG_STEPS: [DragStep; 5] =
+    [DragStep::Ask, DragStep::Found, DragStep::Haul, DragStep::Carry, DragStep::Forget];
 
 const POINTER: u8 = 1;
 const SCROLL: u8 = 2;
@@ -169,6 +194,7 @@ const LEAVE: u8 = 6;
 const CLAIM: u8 = 7;
 const HELLO: u8 = 8;
 const PING: u8 = 9;
+const DRAG: u8 = 10;
 
 impl Frame {
     /// The bytes to send, or `None` for a frame too large to be one.
@@ -218,6 +244,12 @@ impl Frame {
                 out.extend(n.to_be_bytes());
                 out.extend(stamp.to_be_bytes());
             }
+            Frame::Drag { session, step, device } => {
+                out.push(DRAG);
+                out.extend(session.to_be_bytes());
+                out.push(*step as u8);
+                out.extend(device.as_bytes());
+            }
         }
         (out.len() <= MAX_FRAME).then_some(out)
     }
@@ -263,6 +295,12 @@ impl Frame {
                     n: r.u32()?,
                     stamp: u64::from_be_bytes(r.take()?),
                 }
+            }
+            DRAG => {
+                let session = r.u32()?;
+                let [step] = r.take()?;
+                let step = *DRAG_STEPS.get(usize::from(step))?;
+                Frame::Drag { session, step, device: r.text()? }
             }
             _ => return None,
         };

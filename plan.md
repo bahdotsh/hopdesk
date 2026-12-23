@@ -203,7 +203,12 @@ Android, not for Mac or Windows. Research first.
 GNOME 48 and Xvfb in containers with made-up input, not yet on a real computer,
 nor on KDE.
 
-Not planned: file drag and drop, the Windows login and UAC screens.
+**10. Dragging files.** Built for macOS and Windows: the drag is ended where it
+began, the files are sent as copied ones are, and the other computer begins a
+drag of its own. Tried by a program on build machines, not yet by hand between
+two real computers. Linux can only take them, onto its clipboard.
+
+Not planned: the Windows login and UAC screens.
 
 ## Ask the user before starting
 

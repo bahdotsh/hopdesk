@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -36,6 +36,10 @@ pub const MOST: usize = 24 * 1024 * 1024;
 pub enum Job {
     /// The pointer went to this device: send it what it has not had.
     Offer(String),
+    /// Files that were dragged here go to this device, for a session.
+    Haul(String, u32, Vec<PathBuf>),
+    /// Files dragged from another device that found no place to drop.
+    Keep(Vec<PathBuf>),
     /// A whole text.
     Text(String, String),
     Part(String, Value),
@@ -57,6 +61,27 @@ pub enum Moving {
     From(String, usize, u64),
     TooMuch,
     Failed,
+    /// The system does not let this app read them, in this folder of the
+    /// user's if it is one that the system guards.
+    Barred(Option<&'static str>),
+    /// They were dragged here, and are on the clipboard instead.
+    Kept,
+}
+
+/// Which of the folders that macOS guards by themselves a file is in.
+fn guarded(path: &Path) -> Option<&'static str> {
+    let home = std::env::home_dir()?;
+    ["Desktop", "Documents", "Downloads"].into_iter().find(|name| path.starts_with(home.join(name)))
+}
+
+fn trouble(error: &io::Error, folder: Option<&'static str>) -> Moving {
+    // Never which file: a name says a lot.
+    log::info!("the files were not sent: {}", error.kind());
+    match error.kind() {
+        io::ErrorKind::FileTooLarge => Moving::TooMuch,
+        io::ErrorKind::PermissionDenied => Moving::Barred(folder),
+        _ => Moving::Failed,
+    }
 }
 
 type Send = Box<dyn Fn(&str, Value) -> Result<(), String> + std::marker::Send>;
@@ -80,6 +105,8 @@ pub struct Clips {
     /// The folders in there that a paste may still need.
     kept: Vec<PathBuf>,
     pub moving: Arc<Mutex<Option<Moving>>>,
+    /// Told of files that were dragged to this device, by their session.
+    pub dropped: Box<dyn Fn(u32, Vec<PathBuf>) + std::marker::Send>,
 }
 
 enum Out {
@@ -94,6 +121,9 @@ struct Leaving {
     of: usize,
     next: usize,
     taken: usize,
+    /// The session that dragged these, if nobody copied them.
+    drag: Option<u32>,
+    folder: Option<&'static str>,
 }
 
 enum In {
@@ -109,6 +139,7 @@ struct Coming {
     /// What the clipboard was when it began. When the user copies something
     /// here meanwhile, that is what they want.
     change: i64,
+    drag: Option<u32>,
 }
 
 impl Leaving {
@@ -117,7 +148,7 @@ impl Leaving {
             Out::Bytes(_, data) => data.len().div_ceil(PART),
             Out::Files(packer) => packer.length.div_ceil(FILE_PART as u64) as usize,
         };
-        Leaving { peer: peer.to_owned(), id, out, of, next: 0, taken: 0 }
+        Leaving { peer: peer.to_owned(), id, out, of, next: 0, taken: 0, drag: None, folder: None }
     }
 
     /// The next part, as the message it goes in.
@@ -132,6 +163,9 @@ impl Leaving {
             Out::Files(packer) => {
                 body["kind"] = "files".into();
                 body["count"] = packer.count.into();
+                if let Some(session) = self.drag {
+                    body["drag"] = session.into();
+                }
                 BASE64_STANDARD.encode(packer.next(FILE_PART)?)
             }
         };
@@ -170,6 +204,7 @@ impl Clips {
             folder,
             kept: Vec::new(),
             moving: Arc::default(),
+            dropped: Box::new(|_, _| ()),
         }
     }
 
@@ -187,6 +222,15 @@ impl Clips {
     fn act(&mut self, job: Job) {
         match job {
             Job::Offer(peer) => self.offer(&peer),
+            Job::Haul(peer, session, files) => self.haul(&peer, session, &files),
+            Job::Keep(files) => {
+                self.board.write(&Clip::Files(files));
+                // For a paste here. The others have them, or did not ask.
+                self.seen = Some(self.board.change());
+                self.version += 1;
+                self.sent = self.able.keys().map(|p| (p.clone(), self.version)).collect();
+                self.show(Some(Moving::Kept));
+            }
             Job::Text(peer, text) => {
                 if !text.is_empty() && text.len() <= MOST {
                     self.receive(&peer, &Clip::Text(text));
@@ -253,7 +297,9 @@ impl Clips {
             self.seen = Some(change);
             self.version += 1;
         }
-        if self.sent.get(peer) == Some(&self.version) {
+        // What was dragged is on its way, and somebody waits to drop it.
+        let hauling = self.leaving.as_ref().is_some_and(|l| l.drag.is_some());
+        if hauling || self.sent.get(peer) == Some(&self.version) {
             return;
         }
         // It is about to be replaced, wherever it goes.
@@ -281,27 +327,50 @@ impl Clips {
             log::info!("the clipboard is too much to send: {} bytes", data.len());
             return;
         }
-        self.begin(peer, Out::Bytes(kind, data));
+        self.begin(peer, Out::Bytes(kind, data), None, None);
     }
 
     fn offer_files(&mut self, peer: &str, paths: &[PathBuf]) {
+        let folder = paths.first().and_then(|path| guarded(path));
         match Packer::new(paths) {
             Ok(packer) if packer.length == 0 => {}
-            Ok(packer) => self.begin(peer, Out::Files(packer)),
+            Ok(packer) => {
+                self.begin(peer, Out::Files(packer), None, folder);
+            }
             Err(error) => {
-                // Never which: a name says a lot.
-                log::info!("the copied files were not sent: {}", error.kind());
-                self.show(Some(match error.kind() {
-                    io::ErrorKind::FileTooLarge => Moving::TooMuch,
-                    _ => Moving::Failed,
-                }));
+                let trouble = trouble(&error, folder);
+                if matches!(trouble, Moving::Barred(_)) {
+                    self.sent.remove(peer); // the user may allow it meanwhile
+                }
+                self.show(Some(trouble));
             }
         }
     }
 
-    fn begin(&mut self, peer: &str, out: Out) {
+    fn haul(&mut self, peer: &str, session: u32, paths: &[PathBuf]) {
+        if !self.enabled {
+            return;
+        }
+        self.give_up();
+        self.show(None);
+        if self.able.get(peer) != Some(&true) {
+            return self.show(Some(Moving::Failed));
+        }
+        let folder = paths.first().and_then(|path| guarded(path));
+        match Packer::new(paths) {
+            Ok(packer) => {
+                self.begin(peer, Out::Files(packer), Some(session), folder);
+            }
+            Err(error) => {
+                self.show(Some(trouble(&error, folder)));
+            }
+        }
+    }
+
+    fn begin(&mut self, peer: &str, out: Out, drag: Option<u32>, folder: Option<&'static str>) {
         self.next_id = self.next_id.wrapping_add(1);
-        self.leaving = Some(Leaving::new(peer, self.next_id, out));
+        let leaving = Leaving::new(peer, self.next_id, out);
+        self.leaving = Some(Leaving { drag, folder, ..leaving });
         self.send_parts();
     }
 
@@ -333,9 +402,9 @@ impl Clips {
             match leaving.part() {
                 Ok(body) => self.post(&peer, body),
                 Err(error) => {
-                    log::info!("the copied files were not sent: {}", error.kind());
+                    let trouble = trouble(&error, leaving.folder);
                     self.give_up();
-                    self.show(Some(Moving::Failed));
+                    self.show(Some(trouble));
                 }
             }
         }
@@ -384,7 +453,8 @@ impl Clips {
                 In::Bytes(Vec::new())
             };
             let (of, change) = (of as usize, self.board.change());
-            self.coming.insert(peer.clone(), Coming { id, of, parts: 0, into, change });
+            let drag = number("drag").and_then(|n| u32::try_from(n).ok());
+            self.coming.insert(peer.clone(), Coming { id, of, parts: 0, into, change, drag });
         }
         let Some(coming) = self.coming.get_mut(&peer).filter(|c| c.id == id) else {
             return;
@@ -437,19 +507,23 @@ impl Clips {
     }
 
     fn on_whole(&mut self, peer: &str, kind: Option<&str>) {
-        let Some(Coming { into, change, .. }) = self.coming.remove(peer) else {
+        let Some(Coming { into, change, drag, .. }) = self.coming.remove(peer) else {
             return;
         };
         let newer = change != self.board.change();
         let clip = match (into, kind) {
             (In::Files(unpacker, folder, _), _) => {
                 self.show(None);
-                if newer {
+                if newer && drag.is_none() {
                     return;
                 }
                 match unpacker.finish() {
                     Ok(paths) => {
                         self.kept.push(folder);
+                        if let Some(session) = drag {
+                            (self.dropped)(session, paths);
+                            return self.tidy();
+                        }
                         Clip::Files(paths)
                     }
                     Err(_) => return self.show(Some(Moving::Failed)),
@@ -466,6 +540,10 @@ impl Clips {
             _ => return,
         };
         self.receive(peer, &clip);
+        self.tidy();
+    }
+
+    fn tidy(&mut self) {
         // The one before may still be being pasted.
         while self.kept.len() > 2 {
             let _ = std::fs::remove_dir_all(self.kept.remove(0));
@@ -716,6 +794,60 @@ mod tests {
         talk((&mut a, &to_b), (&mut b, &to_a));
         assert_eq!(moving(&a), Some(Moving::Failed));
         assert!(a.leaving.is_none() && b.coming.is_empty() && pasted.read().is_none());
+    }
+
+    #[test]
+    fn dragged_files_go_past_the_clipboard_and_a_copy_does_not_stop_them() {
+        let (place, clip, [(mut a, copied, to_b), (mut b, pasted, to_a)]) = with_files();
+        let Clip::Files(files) = clip else { panic!() };
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let all = got.clone();
+        b.dropped = Box::new(move |session, files| lock(&all).push((session, files)));
+        a.act(Job::Haul("b".into(), 7, files));
+        copied.copy(Clip::Text("copied meanwhile".into()), false);
+        a.offer("b");
+        pasted.copy(Clip::Text("mine".into()), false);
+        talk((&mut a, &to_b), (&mut b, &to_a));
+        assert!(pasted.read() == Some(Clip::Text("mine".into())));
+        let (session, files) = lock(&got).pop().unwrap();
+        assert!(session == 7 && files[0].ends_with("a.bin") && files[0].exists());
+        a.offer("b");
+        assert_eq!(to_b.lock().unwrap().len(), 1, "the copy goes the next time");
+        b.act(Job::Keep(files.clone()));
+        assert!(pasted.read() == Some(Clip::Files(files)));
+        assert_eq!(moving(&b), Some(Moving::Kept));
+        b.act(Job::Able("a".into(), true));
+        b.act(Job::Keep(vec![place.path().join("a.bin")]));
+        to_a.lock().unwrap().clear();
+        b.offer("a");
+        assert!(to_a.lock().unwrap().is_empty(), "they were sent back");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_may_not_be_read_is_named_and_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let may = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let (place, _, [(mut a, copied, to_b), _]) = with_files();
+        let shut = place.path().join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::write(shut.join("a.txt"), b"a").unwrap();
+        copied.copy(Clip::Files(vec![shut.join("a.txt")]), false);
+        may(&shut, 0o000);
+        if std::fs::metadata(shut.join("a.txt")).is_ok() {
+            return may(&shut, 0o700); // root may read everything
+        }
+        a.offer("b");
+        assert_eq!(moving(&a), Some(Moving::Barred(None)));
+        may(&shut, 0o700);
+        a.offer("b");
+        assert!(!to_b.lock().unwrap().is_empty(), "the user allowed it since");
+
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(guarded(&home.join("Desktop/a b/c.png")), Some("Desktop"));
+        assert_eq!(guarded(&home.join("Desktops/c.png")), None);
     }
 
     #[test]

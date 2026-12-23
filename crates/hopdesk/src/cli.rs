@@ -201,6 +201,8 @@ fn native(gate: Arc<Gate>, root: &Path) -> Result<Arc<dyn Platform>, String> {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    hopdesk_platform::macos::stand_alone();
     let text = |e: std::io::Error| e.to_string();
     let profile = match args.profile.as_str() {
         "default" if args.pretend => "virtual".to_owned(),

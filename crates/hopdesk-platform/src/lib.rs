@@ -56,6 +56,39 @@ pub trait Platform: Send + Sync {
     fn front_app(&self) -> String;
     fn clipboard(&self) -> Arc<dyn Clipboard>;
 
+    /// Whether files can be dragged from here to another device. Without it
+    /// those from another go on the clipboard.
+    fn can_drag(&self) -> bool {
+        false
+    }
+    /// The main button is about to go down, or just did. A drag that is there
+    /// later began after this.
+    fn note_press(&self) {}
+    /// Finds the files that are being dragged here, if any, and ends that drag
+    /// so that nothing is dropped. Does not wait: `done` is called later, on
+    /// any thread.
+    fn take_drag(&self, done: Taken) {
+        done(None);
+    }
+    /// Drags files from `at`, as if the user had begun it there. They may be
+    /// moved, and not only copied, when they are the user's `own`. Does not
+    /// wait: `step` is called as it goes, on any thread, and last with
+    /// [`Dragging::Began`] or [`Dragging::Failed`].
+    fn start_drag(&self, _files: Vec<PathBuf>, _at: (i32, i32), _own: bool, step: Step) {
+        step(Dragging::Failed);
+    }
+    /// Where the pointer is.
+    fn pointer(&self) -> (i32, i32) {
+        (0, 0)
+    }
+    /// The app that the system asks about when this one reads the user's
+    /// folders, or `None` where it does not ask.
+    fn files_app(&self) -> Option<String> {
+        None
+    }
+    /// Opens the system's settings for that.
+    fn ask_files_permission(&self) {}
+
     /// Gives the calling thread, which moves input, what the system has for
     /// work that must not wait.
     fn hurry(&self);
@@ -68,6 +101,19 @@ pub trait Platform: Send + Sync {
     fn fake(&self) -> Option<&fake::Fake> {
         None
     }
+}
+
+pub type Taken = Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>;
+pub type Step = Arc<dyn Fn(Dragging) + Send + Sync>;
+
+/// How the start of a drag goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dragging {
+    /// Press the main button now, where the drag is to start.
+    Press,
+    /// Files hang on the pointer until the button is let go.
+    Began,
+    Failed,
 }
 
 pub trait Inject: Send {

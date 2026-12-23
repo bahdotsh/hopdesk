@@ -210,6 +210,10 @@ impl Desk {
                 app.bring_back();
                 Ok(())
             }
+            "files" => {
+                app.ask_files_permission();
+                Ok(())
+            }
             "permission" => {
                 app.ask_permission();
                 Ok(())
