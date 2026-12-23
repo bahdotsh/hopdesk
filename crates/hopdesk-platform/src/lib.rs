@@ -1,0 +1,111 @@
+//! This computer's keyboard, mouse, screens and clipboard.
+
+pub mod fake;
+pub mod image;
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use hopdesk_core::layout::Monitor;
+use hopdesk_core::wire::Os;
+
+/// Marks the events this app sends, so its own hooks let them by.
+pub const MARK: i64 = 0x486F_7064;
+
+/// A computer. Everything may be called from any thread except where it says.
+pub trait Platform: Send + Sync {
+    fn os(&self) -> Os;
+    fn monitors(&self) -> Vec<Monitor>;
+
+    /// What the user must allow first, or `None`.
+    fn permission(&self) -> Option<String>;
+    fn ask_permission(&self);
+    /// Why input must not leave this device right now, or `None`.
+    fn blocked(&self) -> Option<String>;
+
+    /// Hooks the keyboard and mouse. The hook has a thread of its own and asks
+    /// the gate about each event. Does nothing when it already runs.
+    fn start_capture(&self) -> Result<(), String>;
+    fn stop_capture(&self);
+    /// Holds the pointer still and hides it.
+    fn grab(&self);
+    /// Shows the pointer again, here.
+    fn ungrab(&self, x: i32, y: i32);
+
+    /// Acts as this device's keyboard and mouse, for one thread. Everything it
+    /// sends is marked, so the hook ignores it.
+    fn injector(&self) -> Box<dyn Inject>;
+    /// What this key types on the layout in use, or an empty string.
+    fn typed(&self, usage: u16, shift: bool) -> String;
+    /// The app in front, as it is named in the list of terminals.
+    fn front_app(&self) -> String;
+    fn clipboard(&self) -> Arc<dyn Clipboard>;
+
+    /// Gives the calling thread, which moves input, what the system has for
+    /// work that must not wait.
+    fn hurry(&self);
+    /// Runs the main thread, and must be called on it, until
+    /// [`Platform::quit`].
+    fn run(&self, app: Arc<dyn Shell>);
+    fn quit(&self);
+
+    /// The pretend screen, when this is a pretend computer.
+    fn fake(&self) -> Option<&fake::Fake> {
+        None
+    }
+}
+
+pub trait Inject: Send {
+    fn move_to(&mut self, x: i32, y: i32);
+    fn button(&mut self, button: u8, down: bool);
+    /// 120 to a notch.
+    fn scroll(&mut self, dx: i32, dy: i32);
+    fn key(&mut self, usage: u16, down: bool, repeat: bool);
+    fn text(&mut self, text: &str);
+}
+
+/// What the menu by the clock shows and does.
+pub trait Shell: Send + Sync {
+    fn status_line(&self) -> String;
+    fn bring_back(&self);
+    fn open_settings(&self);
+    fn quit(&self);
+    fn on_sleep(&self);
+    fn on_wake(&self);
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Clip {
+    Text(String),
+    Png(Vec<u8>),
+}
+
+/// Never lets the clipboard reach a log.
+impl std::fmt::Debug for Clip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Clip::Text(_) => "Clip::Text(...)",
+            Clip::Png(_) => "Clip::Png(...)",
+        })
+    }
+}
+
+pub trait Clipboard: Send + Sync {
+    /// A number that changes whenever the clipboard does.
+    fn change(&self) -> i64;
+    /// What it holds, or `None` when that is nothing this app carries, or it
+    /// is marked secret. May wait for the user, whom macOS may ask first.
+    fn read(&self) -> Option<Clip>;
+    fn write(&self, clip: &Clip);
+}
+
+/// This computer, reporting to `gate`.
+#[cfg(target_os = "macos")]
+pub fn native(gate: Arc<hopdesk_core::gate::Gate>) -> Arc<dyn Platform> {
+    Arc::new(macos::Mac::new(gate))
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
