@@ -274,6 +274,8 @@ fn a_locked_pointer_stays_and_settings_last() {
 fn unlinking_ends_control_and_forgets_the_device() {
     let dir = tempfile::tempdir().unwrap();
     let (mac, pc) = desk(dir.path());
+    let code = mac.app.new_code().unwrap();
+    assert!(pc.app.use_code(&code).unwrap_err().contains("already linked"));
     cross(&mac, &pc);
     mac.key("A", true, 0, "a");
     until("a key is held", || !pc.seen().keys.is_empty());
@@ -283,6 +285,14 @@ fn unlinking_ends_control_and_forgets_the_device() {
     until("both forget", || {
         [&mac, &pc].iter().all(|s| s.app.state()["desk"].as_object().unwrap().len() == 1)
     });
+    // Either may invite the other again, also when both made a code.
+    for (from, to) in [(&mac, &pc), (&pc, &mac)] {
+        let (code, _) = (from.app.new_code().unwrap(), to.app.new_code().unwrap());
+        within(SETUP, "the code is taken", || to.app.use_code(&code).is_ok());
+        within(SETUP, "both connect again", || mac.is_up() && pc.is_up());
+        to.app.unlink(from.app.address()).unwrap();
+        until("both forget again", || !mac.is_up() && !pc.is_up());
+    }
 }
 
 #[test]

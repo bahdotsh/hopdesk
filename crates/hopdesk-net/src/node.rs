@@ -27,6 +27,8 @@ use crate::{lock, short};
 const APP_LABEL: &str = "hopdesk";
 const LINK_CODE_SECONDS: u32 = 600;
 const PROCESS_EVERY: Duration = Duration::from_millis(100);
+const LINKED_ALREADY: &str = "This device is already linked. To add another, make a code \
+    on a computer that is linked and use it on the new device.";
 /// What one message may carry, wrapping included.
 pub const MAX_MESSAGE: usize = 256 * 1024;
 
@@ -449,9 +451,16 @@ impl Node {
     /// Asks the device that made `code` to let this one in. The answer is an
     /// [`Event::Linked`] or an [`Event::Refused`].
     pub fn link_with_code(&self, code: &str) -> Result<String, String> {
-        lock(&self.shared.core.protocol)
-            .link_device_with_code(code.trim())
-            .map_err(|e| e.to_string())
+        let mut protocol = lock(&self.shared.core.protocol);
+        // Making a code, or unlinking the last other device, leaves this one
+        // in a group of its own, and the engine joins no second one.
+        let devices = protocol.linked_devices().map_err(|e| e.to_string())?;
+        if let [only] = devices.as_slice() {
+            protocol.unlink_device(&only.address).map_err(|e| e.to_string())?;
+        } else if !devices.is_empty() {
+            return Err(LINKED_ALREADY.into());
+        }
+        protocol.link_device_with_code(code.trim()).map_err(|e| e.to_string())
     }
 
     pub fn unlink(&self, address: &str) -> Result<(), String> {
