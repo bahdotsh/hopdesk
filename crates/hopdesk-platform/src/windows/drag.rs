@@ -130,6 +130,8 @@ unsafe fn files_in(data: *mut c_void) -> Vec<PathBuf> {
 struct Target {
     table: &'static TargetTable,
     seen: RefCell<Option<Vec<PathBuf>>>,
+    /// Whether the drag has told of itself since this was last cleared.
+    noticed: Cell<bool>,
 }
 
 type Over = unsafe extern "system" fn(*mut c_void, u32, POINTL, *mut u32) -> HRESULT;
@@ -203,14 +205,19 @@ unsafe extern "system" fn enter(
     unsafe {
         *effect = DROPEFFECT_NONE;
         let files = files_in(data);
-        (*this.cast::<Target>()).seen.replace(Some(files));
+        let target = &*this.cast::<Target>();
+        target.seen.replace(Some(files));
+        target.noticed.set(true);
     }
     0
 }
 
-unsafe extern "system" fn over(_: *mut c_void, _: u32, _: POINTL, effect: *mut u32) -> HRESULT {
-    // SAFETY: what COM gives.
-    unsafe { *effect = DROPEFFECT_NONE };
+unsafe extern "system" fn over(this: *mut c_void, _: u32, _: POINTL, effect: *mut u32) -> HRESULT {
+    // SAFETY: `this` is a `Target`, and the rest is what COM gives.
+    unsafe {
+        *effect = DROPEFFECT_NONE;
+        (*this.cast::<Target>()).noticed.set(true);
+    }
     0
 }
 
@@ -423,15 +430,16 @@ pub fn take(may: May, done: Taken) {
     spawn(move || done(taken(may)));
 }
 
-/// Puts the window under the pointer until the drag there has noticed it.
-fn look(handle: &Handle, target: &Target) -> Option<Vec<PathBuf>> {
-    target.seen.replace(None);
+/// Puts the window under the pointer until the drag there has noticed it, and
+/// says whether it did. A drag that has not noticed that the window was gone
+/// does not enter it again, but only goes on over it.
+fn look(handle: &Handle, target: &Target) -> bool {
+    target.noticed.set(false);
     handle.show(pointer());
     // A drag looks at what is under it only when the pointer moves.
     mouse(MOUSEEVENTF_MOVE, 0, 1, 0);
     mouse(MOUSEEVENTF_MOVE, 0, -1, 0);
-    pump(NOTICE, || target.seen.borrow().is_some());
-    target.seen.take().filter(|files| !files.is_empty())
+    pump(NOTICE, || target.noticed.get())
 }
 
 /// Asks on another thread, for the drag needs this one's answers meanwhile.
@@ -455,18 +463,19 @@ fn ask(may: May, files: Vec<PathBuf>) -> bool {
 }
 
 fn taken(may: May) -> Option<Vec<PathBuf>> {
-    let target = Target { table: &TARGET, seen: RefCell::new(None) };
+    let target = Target { table: &TARGET, seen: RefCell::new(None), noticed: Cell::new(false) };
     let handle = Handle::new();
     // SAFETY: the target outlives its registration, which ends below.
     if unsafe { RegisterDragDrop(handle.0, (&raw const target).cast_mut().cast()) } < 0 {
         return None;
     }
-    let mut files = look(&handle, &target);
-    if let Some(found) = files.take() {
+    look(&handle, &target);
+    let mut files = target.seen.take().filter(|files| !files.is_empty());
+    if let Some(found) = &files {
         // Out of the way, for the user may let go before the answer.
         handle.hide();
-        if ask(may, found) && held() {
-            files = look(&handle, &target);
+        if !(ask(may, found.clone()) && held() && look(&handle, &target)) {
+            files = None;
         }
     }
     if files.is_some() {
