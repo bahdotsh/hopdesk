@@ -247,7 +247,8 @@ struct Capture<'a> {
 /// GNOME 45 to 48 lose the devices that input comes from when a capture is
 /// disabled, and nothing brings them back but a new session, for which they
 /// ask the user again. A capture there watches every side it may ever need,
-/// and gives back at once what it need not have taken.
+/// also for devices that are put elsewhere later, and gives back at once what
+/// it need not have taken.
 async fn only_once() -> bool {
     let version = async {
         let bus = zbus::Connection::session().await?;
@@ -415,6 +416,39 @@ pub async fn connect(
     context.handshake_tokio("hopdesk", kind).await.map_err(|e| e.to_string())
 }
 
+/// How much of a side that leads nowhere is left alone at each end, for what
+/// GNOME does when the pointer is pushed into a corner.
+const CORNER: i32 = 100;
+
+/// The sides of the screens with no other screen of this computer past them.
+fn outer(monitors: &[Monitor]) -> Vec<(Monitor, Side)> {
+    let sides = [Side::Left, Side::Right, Side::Top, Side::Bottom];
+    let all = monitors.iter().flat_map(|m| sides.map(|side| (*m, side)));
+    let alone = |(m, side): &(Monitor, Side)| {
+        let (x1, y1, x2, y2) = barrier(m, *side);
+        let meets = |o: &Monitor| {
+            let (across, along) = match side {
+                Side::Left | Side::Right => {
+                    (x1 == o.x || x1 == o.x + o.w, y1 < o.y + o.h && o.y <= y2)
+                }
+                Side::Top | Side::Bottom => {
+                    (y1 == o.y || y1 == o.y + o.h, x1 < o.x + o.w && o.x <= x2)
+                }
+            };
+            across && along
+        };
+        !monitors.iter().any(|o| o != m && meets(o))
+    };
+    all.filter(alone).collect()
+}
+
+/// A side's line without its ends.
+fn middle((x1, y1, x2, y2): (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let cut = |from: i32, to: i32| CORNER.min((to - from) / 3);
+    let (x, y) = (cut(x1, x2), cut(y1, y2));
+    (x1 + x, y1 + y, x2 - x, y2 - y)
+}
+
 /// The line the portal wants for a side: along the outside of the monitor.
 pub fn barrier(monitor: &Monitor, side: Side) -> (i32, i32, i32, i32) {
     let Monitor { x, y, w, h, .. } = *monitor;
@@ -458,7 +492,14 @@ impl Capture<'_> {
             })
             .collect();
         let wanted = if self.once { &sides.maybe } else { &sides.open };
-        let wanted: Vec<_> = wanted.iter().copied().filter(|(m, _)| monitors.contains(m)).collect();
+        let mut wanted: Vec<_> =
+            wanted.iter().copied().filter(|(m, _)| monitors.contains(m)).collect();
+        let used = wanted.len();
+        if self.once && used > 0 {
+            let more: Vec<_> =
+                outer(&monitors).into_iter().filter(|s| !wanted.contains(s)).collect();
+            wanted.extend(more);
+        }
         self.shared.hands.set_desk(&monitors, &sides.open);
         let known = std::mem::replace(&mut lock(&self.shared.state).monitors, monitors.clone());
         if let Some(armed) = self.armed.as_ref().filter(|_| stuck) {
@@ -471,7 +512,12 @@ impl Capture<'_> {
         let lines: Vec<Barrier> = self
             .barriers
             .iter()
-            .map(|(id, (m, side))| Barrier::new(*id, BarrierPosition::from(barrier(m, *side))))
+            .map(|(id, (m, side))| {
+                let line = barrier(m, *side);
+                let known = wanted[..used].contains(&(*m, *side));
+                let line = if known { line } else { middle(line) };
+                Barrier::new(*id, BarrierPosition::from(line))
+            })
             .collect();
         let set = self
             .portal
@@ -727,6 +773,19 @@ mod tests {
         assert_eq!(barrier(&SCREEN, Side::Bottom), (1920, 1080, 3839, 1080));
         assert_eq!(barrier(&SCREEN, Side::Right), (3840, 0, 3840, 1079));
         assert_eq!(barrier(&SCREEN, Side::Left), (1920, 0, 1920, 1079));
+    }
+
+    #[test]
+    fn every_side_with_nothing_past_it_is_an_outer_one() {
+        use Side::{Bottom, Left, Right, Top};
+        assert_eq!(outer(&[SCREEN]).len(), 4);
+        let left = Monitor::new(0, 200, 1920, 1080, 1.0);
+        let sides = [(SCREEN, Right), (SCREEN, Top), (SCREEN, Bottom)];
+        let sides = sides.into_iter().chain([(left, Left), (left, Top), (left, Bottom)]);
+        assert_eq!(outer(&[SCREEN, left]), sides.collect::<Vec<_>>());
+        assert!(outer(&[]).is_empty());
+        assert_eq!(middle(barrier(&SCREEN, Left)), (1920, 100, 1920, 979));
+        assert_eq!(middle((0, 0, 29, 0)), (9, 0, 20, 0));
     }
 
     #[test]
