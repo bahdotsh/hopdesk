@@ -765,7 +765,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
 dependencies = [
  "dispatch2",
- "nix",
+ "nix 0.32.0",
  "windows-sys 0.61.2",
 ]
 
@@ -2625,6 +2625,18 @@ dependencies = [
 
 [[package]]
 name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
+name = "nix"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
@@ -2902,7 +2914,7 @@ dependencies = [
 [[package]]
 name = "offline-protocol"
 version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=47ef133f#47ef133f15965f3e199c975e2448cbfb745e1291"
+source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -2910,6 +2922,7 @@ dependencies = [
  "hex",
  "hkdf 0.12.4",
  "hmac 0.12.1",
+ "nix 0.31.4",
  "offline-protocol-core",
  "offline-protocol-data",
  "offline-protocol-mls",
@@ -2932,7 +2945,7 @@ dependencies = [
 [[package]]
 name = "offline-protocol-core"
 version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=47ef133f#47ef133f15965f3e199c975e2448cbfb745e1291"
+source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
 dependencies = [
  "base64 0.22.1",
  "bech32",
@@ -2949,7 +2962,7 @@ dependencies = [
 [[package]]
 name = "offline-protocol-data"
 version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=47ef133f#47ef133f15965f3e199c975e2448cbfb745e1291"
+source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
 dependencies = [
  "loro",
  "serde",
@@ -2961,7 +2974,7 @@ dependencies = [
 [[package]]
 name = "offline-protocol-mls"
 version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=47ef133f#47ef133f15965f3e199c975e2448cbfb745e1291"
+source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2985,7 +2998,7 @@ dependencies = [
 [[package]]
 name = "offline-protocol-reliability"
 version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=47ef133f#47ef133f15965f3e199c975e2448cbfb745e1291"
+source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
 dependencies = [
  "chrono",
  "offline-protocol-core",
@@ -2996,7 +3009,7 @@ dependencies = [
 [[package]]
 name = "offline-protocol-router"
 version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=47ef133f#47ef133f15965f3e199c975e2448cbfb745e1291"
+source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
 dependencies = [
  "chrono",
  "offline-protocol-core",
@@ -3009,7 +3022,7 @@ dependencies = [
 [[package]]
 name = "offline-protocol-sealed"
 version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=47ef133f#47ef133f15965f3e199c975e2448cbfb745e1291"
+source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
 dependencies = [
  "base64 0.22.1",
  "offline-protocol-core",
@@ -3022,7 +3035,7 @@ dependencies = [
 [[package]]
 name = "offline-protocol-services"
 version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=47ef133f#47ef133f15965f3e199c975e2448cbfb745e1291"
+source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
 dependencies = [
  "offline-protocol-core",
  "serde",
@@ -3035,7 +3048,7 @@ dependencies = [
 [[package]]
 name = "offline-protocol-transport"
 version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=47ef133f#47ef133f15965f3e199c975e2448cbfb745e1291"
+source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
 dependencies = [
  "base64 0.22.1",
  "chacha20 0.9.1",
@@ -3058,7 +3071,7 @@ dependencies = [
 [[package]]
 name = "offline-protocol-webrtc-direct"
 version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=47ef133f#47ef133f15965f3e199c975e2448cbfb745e1291"
+source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
