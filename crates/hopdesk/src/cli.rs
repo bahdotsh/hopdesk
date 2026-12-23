@@ -62,6 +62,8 @@ struct Args {
     pretend_os: Os,
     verbose: bool,
     background: bool,
+    /// Started by the task that runs it as administrator.
+    by_task: bool,
     seconds: f64,
 }
 
@@ -78,6 +80,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Args>, String> {
         pretend_os: Os::Windows,
         verbose: false,
         background: false,
+        by_task: false,
         seconds: 10.0,
     };
     let mut parser = lexopt::Parser::from_iter(args);
@@ -120,6 +123,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Args>, String> {
             }
             Long("verbose") => out.verbose = true,
             Long("background") => out.background = true,
+            Long("by-task") => out.by_task = true,
             Long("seconds") => {
                 out.seconds =
                     value(&mut parser)?.parse().map_err(|_| "--seconds takes a number")?;
@@ -140,6 +144,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(2);
         }
         Ok(Some(args)) if matches!(args.command.as_str(), "" | "run") => run(args),
+        // What the settings page starts with an administrator's rights.
+        Ok(Some(Args { command, word: Some(user), .. })) if command == "as-admin" => {
+            os::admin::install_for(&user).map_err(|e| e.to_string())
+        }
         Ok(Some(args)) => ask(&args),
     };
     match done {
@@ -207,6 +215,13 @@ fn run(args: Args) -> Result<(), String> {
     logfile::start(&root, args.verbose);
     let first = !root.join("config.json").exists();
 
+    // The task starts it with no options of the user's.
+    let plain = args.name.is_none() && args.peers.is_empty() && args.port == 0;
+    let plain = plain && !args.pretend && !args.verbose;
+    if plain && profile == "default" && !args.by_task && os::admin::hand_over() {
+        return Ok(());
+    }
+
     let gate = Arc::new(Gate::default());
     let platform: Arc<dyn Platform> = if args.pretend {
         Arc::new(Fake::new(args.pretend_os, vec![Monitor::new(0, 0, 1920, 1080, 1.0)]))
@@ -248,6 +263,9 @@ fn run(args: Args) -> Result<(), String> {
     platform.run(app.clone());
     app.stop();
     web.stop();
+    if app.again() {
+        return os::admin::start_again().map_err(text);
+    }
     if app.failed() {
         return Err("hopdesk stopped because something in it broke".into());
     }

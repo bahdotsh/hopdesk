@@ -55,6 +55,8 @@ function show(next) {
     tell(next.link_result.ok ? "Linked." : next.link_result.reason, !next.link_result.ok);
   for (const box of document.querySelectorAll("[data-set]")) box.checked = next.settings[box.dataset.set];
   $("#autostart").checked = next.autostart;
+  $("#admin").hidden = next.admin == null;
+  if (!$("#admin input").disabled) $("#admin input").checked = !!next.admin;
   if (document.activeElement !== $("#terminals")) $("#terminals").value = next.settings.terminals.join(", ");
   drawVirtual(next.virtual);
 }
@@ -198,6 +200,12 @@ $("#copy").onclick = async () => {
 for (const input of document.querySelectorAll("[data-set]"))
   input.onchange = () => act("settings", { [input.dataset.set]: input.checked });
 $("#autostart").onchange = (e) => act("autostart", { on: e.target.checked });
+$("#admin input").onchange = async (e) => {
+  const box = e.target;
+  box.disabled = true;
+  if (await act("admin", { on: box.checked })) tell("hopdesk is starting again. Open this page from its icon by the clock.");
+  box.disabled = false;
+};
 $("#terminals").onchange = (e) => act("settings", { terminals: e.target.value.split(",") });
 addEventListener("resize", () => state && !drag && drawDesk());
 

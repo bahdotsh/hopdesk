@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod front;
+pub use front::{may_elevate, this_is_elevated};
 mod hooks;
 mod inject;
 mod keys;
@@ -135,7 +136,8 @@ impl Platform for Windows {
         };
         Some(format!(
             "{name} runs as administrator on this PC, so Windows keeps other devices out while \
-             it is in front. Click another window there."
+             it is in front. Click another window there, or let hopdesk control such programs \
+             in its settings on that PC."
         ))
     }
 
