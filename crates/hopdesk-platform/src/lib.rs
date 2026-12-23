@@ -4,6 +4,10 @@ pub mod fake;
 pub mod image;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(any(windows, test))]
+mod scan;
+#[cfg(windows)]
+pub mod windows;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -104,6 +108,12 @@ pub trait Clipboard: Send + Sync {
 #[cfg(target_os = "macos")]
 pub fn native(gate: Arc<hopdesk_core::gate::Gate>) -> Arc<dyn Platform> {
     Arc::new(macos::Mac::new(gate))
+}
+
+/// This computer, reporting to `gate`.
+#[cfg(windows)]
+pub fn native(gate: Arc<hopdesk_core::gate::Gate>) -> Arc<dyn Platform> {
+    Arc::new(windows::Windows::new(gate))
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
