@@ -110,3 +110,15 @@ fn caps_lock_stays_with_its_keyboard() {
     assert!(!g.key(key("CapsLock", true, false, 0)));
     assert!(g.drain().is_empty());
 }
+
+#[test]
+fn a_system_that_takes_the_input_back_ends_control_once() {
+    let gate = Gate::default();
+    gate.taken_back();
+    assert!(gate.drain().is_empty());
+    gate.set_remote(true);
+    gate.taken_back();
+    gate.taken_back();
+    assert!(!gate.remote());
+    assert_eq!(gate.drain(), [Event::Hotkey]);
+}

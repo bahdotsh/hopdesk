@@ -1,4 +1,4 @@
-use hopdesk_core::layout::{nearest, Desk, Monitor, Places, Spot};
+use hopdesk_core::layout::{nearest, Desk, Monitor, Places, Side, Spot};
 
 fn m(x: i32, y: i32, w: i32, h: i32, scale: f64) -> Monitor {
     Monitor::new(x, y, w, h, scale)
@@ -127,6 +127,26 @@ fn nothing_ever_lands_outside_a_monitor() {
         seen.insert(spot.device.clone());
     }
     assert_eq!(seen.len(), 3);
+}
+
+#[test]
+fn only_sides_with_a_device_past_them_are_open() {
+    for (place, sides) in [
+        ((1500., 0.), vec![Side::Right]),
+        ((1503., 900.), vec![Side::Right]), // only part of it, and a small gap
+        ((-1920., 0.), vec![Side::Left]),
+        ((0., -1080.), vec![Side::Top]),
+        ((0., 1000.), vec![Side::Bottom]),
+        ((1600., 0.), vec![]),
+        ((1500., 1000.), vec![]), // corner to corner
+    ] {
+        let open = desk(Some(place)).open_sides("mac");
+        assert_eq!(open.iter().map(|(_, side)| *side).collect::<Vec<_>>(), sides, "{place:?}");
+    }
+    let d = make(vec![("mac", two(), Some((0., 0.))), ("pc", pc(), Some((-1920., 0.)))]);
+    assert_eq!(d.open_sides("mac"), [(two()[1], Side::Left)]);
+    assert_eq!(d.open_sides("pc"), [(pc()[0], Side::Right)]);
+    assert_eq!(d.open_sides("nobody"), []);
 }
 
 #[test]

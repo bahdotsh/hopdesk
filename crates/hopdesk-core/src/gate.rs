@@ -137,6 +137,20 @@ impl Gate {
         self.state().remote = remote;
     }
 
+    /// The system gave the keyboard and mouse back by itself, as if the return
+    /// hotkey had been pressed.
+    pub fn taken_back(&self) {
+        let mut state = self.state();
+        if !std::mem::replace(&mut state.remote, false) {
+            return;
+        }
+        drop(state);
+        if let Some(call) = self.on_hotkey.get() {
+            call();
+        }
+        self.put(self.state(), Event::Hotkey);
+    }
+
     /// Whether another device controls this one, so any local use matters.
     pub fn watching(&self) -> bool {
         self.state().watching

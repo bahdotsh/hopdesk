@@ -2,6 +2,8 @@
 
 pub mod fake;
 pub mod image;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(any(windows, test))]
@@ -11,7 +13,7 @@ pub mod windows;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use hopdesk_core::layout::Monitor;
+use hopdesk_core::layout::{Monitor, Side};
 use hopdesk_core::wire::Os;
 
 /// Marks the events this app sends, so its own hooks let them by.
@@ -32,6 +34,10 @@ pub trait Platform: Send + Sync {
     /// the gate about each event. Does nothing when it already runs.
     fn start_capture(&self) -> Result<(), String>;
     fn stop_capture(&self);
+    /// Which sides of the monitors lead to another device. Only a system that
+    /// watches those and nothing else needs to know.
+    /// `maybe` has those too that lead to a device which is not connected.
+    fn set_open_sides(&self, _open: Vec<(Monitor, Side)>, _maybe: Vec<(Monitor, Side)>) {}
     /// Holds the pointer still and hides it.
     fn grab(&self);
     /// Shows the pointer again, here.
@@ -61,6 +67,8 @@ pub trait Platform: Send + Sync {
 }
 
 pub trait Inject: Send {
+    /// Another device takes control of this one, or lets it go.
+    fn watched(&mut self, _watched: bool) {}
     fn move_to(&mut self, x: i32, y: i32);
     fn button(&mut self, button: u8, down: bool);
     /// 120 to a notch.
@@ -114,6 +122,16 @@ pub fn native(gate: Arc<hopdesk_core::gate::Gate>) -> Arc<dyn Platform> {
 #[cfg(windows)]
 pub fn native(gate: Arc<hopdesk_core::gate::Gate>) -> Arc<dyn Platform> {
     Arc::new(windows::Windows::new(gate))
+}
+
+/// This computer, reporting to `gate`. `state` is a folder for what the
+/// desktop gives this app to be let in again.
+#[cfg(target_os = "linux")]
+pub fn native(
+    gate: Arc<hopdesk_core::gate::Gate>,
+    state: &std::path::Path,
+) -> Result<Arc<dyn Platform>, String> {
+    linux::native(gate, state)
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

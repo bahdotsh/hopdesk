@@ -140,7 +140,7 @@ impl App {
         let input = Input::start(
             seat,
             Start {
-                desk: live_desk(&me, &state, &node.devices()),
+                desk: placed_desk(&me, &state, &node.devices(), false),
                 me,
                 name: name.clone(),
                 monitors: state.monitors.clone(),
@@ -316,6 +316,7 @@ impl App {
         }
         state.monitors.clone_from(&monitors);
         self.input.ask(Do::Screens(monitors));
+        self.place_new(&mut state);
         self.rebuild(&state);
     }
 
@@ -427,13 +428,18 @@ impl App {
     }
 
     fn rebuild(&self, state: &State) {
-        let desk = live_desk(self.node.address(), state, &self.node.devices());
-        self.input.ask(Do::Desk(desk));
+        let (me, linked) = (self.node.address(), self.node.devices());
+        let maybe = placed_desk(me, state, &linked, true).open_sides(me);
+        self.input.ask(Do::Desk(placed_desk(me, state, &linked, false), maybe));
     }
 
     /// Places a device nobody has placed. Of two devices, the one with the
-    /// lower address does it, or each would put the other on its right.
+    /// lower address does it, or each would put the other on its right. It has
+    /// to know how wide its own screens are.
     fn place_new(&self, state: &mut State) {
+        if state.monitors.is_empty() {
+            return;
+        }
         let (me, places) = (self.node.address(), &state.config.places);
         let new = |p: &String| (!places.contains_key(p) || !places.contains_key(me)) && *me < **p;
         if state.hellos.keys().any(new) {
@@ -641,12 +647,15 @@ impl App {
     }
 }
 
-/// What the pointer can reach: devices that are connected and placed.
-fn live_desk(me: &str, state: &State, linked: &[Device]) -> Desk {
+/// What the pointer can reach: devices that are connected and placed. With
+/// `away`, also what it could if the others came back.
+fn placed_desk(me: &str, state: &State, linked: &[Device], away: bool) -> Desk {
     let mut places = state.config.places.clone();
     places.entry(me.to_owned()).or_insert((0.0, 0.0));
     let mut screens = screens(me, state, linked);
-    screens.retain(|(d, _)| d == me || (state.hellos.contains_key(d) && places.contains_key(d)));
+    screens.retain(|(d, _)| {
+        d == me || ((away || state.hellos.contains_key(d)) && places.contains_key(d))
+    });
     Desk::new(&screens, &places)
 }
 

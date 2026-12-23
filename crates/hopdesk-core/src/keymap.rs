@@ -136,6 +136,33 @@ const WINDOWS: &[(u16, &str)] = &[
     (0xE05B, "LGui"), (0xE05C, "RGui"), (0xE05D, "Menu"),
 ];
 
+/// Linux key codes, from linux/input-event-codes.h. X11 adds 8 to each.
+#[rustfmt::skip]
+const LINUX: &[(u16, &str)] = &[
+    (1, "Esc"), (2, "1"), (3, "2"), (4, "3"), (5, "4"), (6, "5"), (7, "6"), (8, "7"),
+    (9, "8"), (10, "9"), (11, "0"), (12, "-"), (13, "="), (14, "Backspace"), (15, "Tab"),
+    (16, "Q"), (17, "W"), (18, "E"), (19, "R"), (20, "T"), (21, "Y"), (22, "U"), (23, "I"),
+    (24, "O"), (25, "P"), (26, "["), (27, "]"), (28, "Enter"), (29, "LCtrl"),
+    (30, "A"), (31, "S"), (32, "D"), (33, "F"), (34, "G"), (35, "H"), (36, "J"), (37, "K"),
+    (38, "L"), (39, ";"), (40, "'"), (41, "`"), (42, "LShift"), (43, "\\"),
+    (44, "Z"), (45, "X"), (46, "C"), (47, "V"), (48, "B"), (49, "N"), (50, "M"),
+    (51, ","), (52, "."), (53, "/"), (54, "RShift"), (55, "KP*"), (56, "LAlt"),
+    (57, "Space"), (58, "CapsLock"), (59, "F1"), (60, "F2"), (61, "F3"), (62, "F4"),
+    (63, "F5"), (64, "F6"), (65, "F7"), (66, "F8"), (67, "F9"), (68, "F10"),
+    (69, "NumLock"), (70, "ScrollLock"), (71, "KP7"), (72, "KP8"), (73, "KP9"), (74, "KP-"),
+    (75, "KP4"), (76, "KP5"), (77, "KP6"), (78, "KP+"), (79, "KP1"), (80, "KP2"),
+    (81, "KP3"), (82, "KP0"), (83, "KP."), (86, "NonUS\\"), (87, "F11"), (88, "F12"),
+    (89, "Ro"), (92, "Henkan"), (93, "Kana"), (94, "Muhenkan"), (96, "KPEnter"),
+    (97, "RCtrl"), (98, "KP/"), (99, "PrintScreen"), (100, "RAlt"), (102, "Home"),
+    (103, "Up"), (104, "PageUp"), (105, "Left"), (106, "Right"), (107, "End"),
+    (108, "Down"), (109, "PageDown"), (110, "Insert"), (111, "Delete"), (113, "Mute"),
+    (114, "VolumeDown"), (115, "VolumeUp"), (117, "KP="), (119, "Pause"), (122, "Lang1"),
+    (123, "Lang2"), (124, "Yen"), (125, "LGui"), (126, "RGui"), (127, "Menu"),
+    (163, "Next"), (164, "Play"), (165, "Previous"), (166, "Stop"),
+    (183, "F13"), (184, "F14"), (185, "F15"), (186, "F16"), (187, "F17"), (188, "F18"),
+    (189, "F19"), (190, "F20"), (191, "F21"), (192, "F22"), (193, "F23"), (194, "F24"),
+];
+
 /// One system's key codes and the usages they stand for, both ways.
 pub struct Codes {
     usages: HashMap<u16, u16>,
@@ -160,6 +187,13 @@ impl Codes {
         self.codes.get(&usage).copied()
     }
 
+    /// Every code, lowest first.
+    pub fn all(&self) -> Vec<u16> {
+        let mut codes: Vec<u16> = self.usages.keys().copied().collect();
+        codes.sort_unstable();
+        codes
+    }
+
     /// How many codes and how many usages: equal when neither side repeats.
     pub fn sizes(&self) -> (usize, usize) {
         (self.usages.len(), self.codes.len())
@@ -168,6 +202,7 @@ impl Codes {
 
 pub static MAC_CODES: LazyLock<Codes> = LazyLock::new(|| Codes::new(MAC));
 pub static WINDOWS_CODES: LazyLock<Codes> = LazyLock::new(|| Codes::new(WINDOWS));
+pub static LINUX_CODES: LazyLock<Codes> = LazyLock::new(|| Codes::new(LINUX));
 
 pub fn is_modifier(usage: u16) -> bool {
     (0xE0..=0xE7).contains(&usage)
@@ -205,9 +240,11 @@ fn table(rows: &[&[(&str, &str)]]) -> Table {
     rows.iter().copied().flatten().filter_map(|(a, b)| Some((combo(a)?, combo(b)?))).collect()
 }
 
+// Linux and Windows are both a PC here: they share their shortcuts.
+//
 // A shortcut not listed only has its modifiers changed. Shift is carried over
 // unless the row names it.
-const WINDOWS_TO_MAC: &[(&str, &str)] = &[
+const PC_TO_MAC: &[(&str, &str)] = &[
     ("alt+Tab", "cmd+Tab"),
     ("ctrl+Tab", "ctrl+Tab"),
     ("alt+F4", "cmd+Q"),
@@ -224,13 +261,13 @@ const WINDOWS_TO_MAC: &[(&str, &str)] = &[
     ("alt+Left", "cmd+Left"),
     ("alt+Right", "cmd+Right"),
 ];
-const WINDOWS_TO_MAC_TERMINAL: &[(&str, &str)] = &[
+const PC_TO_MAC_TERMINAL: &[(&str, &str)] = &[
     ("alt+Tab", "cmd+Tab"),
     ("alt+F4", "cmd+Q"),
     ("ctrl+shift+C", "cmd+C"),
     ("ctrl+shift+V", "cmd+V"),
 ];
-const MAC_TO_WINDOWS: &[(&str, &str)] = &[
+const MAC_TO_PC: &[(&str, &str)] = &[
     ("cmd+Tab", "alt+Tab"),
     ("cmd+Q", "alt+F4"),
     ("cmd+Space", "LGui"),
@@ -244,21 +281,27 @@ const MAC_TO_WINDOWS: &[(&str, &str)] = &[
     ("alt+Backspace", "ctrl+Backspace"),
     ("alt+Delete", "ctrl+Delete"),
 ];
-const MAC_TO_WINDOWS_TERMINAL: &[(&str, &str)] =
-    &[("cmd+C", "ctrl+shift+C"), ("cmd+V", "ctrl+shift+V")];
+const MAC_TO_PC_TERMINAL: &[(&str, &str)] = &[("cmd+C", "ctrl+shift+C"), ("cmd+V", "ctrl+shift+V")];
+
+/// Where Linux differs. A later row wins.
+const MAC_TO_LINUX: &[(&str, &str)] = &[("cmd+shift+Z", "ctrl+shift+Z")];
 
 struct Tables {
     to_mac: Table,
     to_mac_terminal: Table,
-    to_windows: Table,
-    to_windows_terminal: Table,
+    to_pc: Table,
+    to_pc_terminal: Table,
+    to_linux: Table,
+    to_linux_terminal: Table,
 }
 
 static TABLES: LazyLock<Tables> = LazyLock::new(|| Tables {
-    to_mac: table(&[WINDOWS_TO_MAC]),
-    to_mac_terminal: table(&[WINDOWS_TO_MAC_TERMINAL]),
-    to_windows: table(&[MAC_TO_WINDOWS]),
-    to_windows_terminal: table(&[MAC_TO_WINDOWS, MAC_TO_WINDOWS_TERMINAL]),
+    to_mac: table(&[PC_TO_MAC]),
+    to_mac_terminal: table(&[PC_TO_MAC_TERMINAL]),
+    to_pc: table(&[MAC_TO_PC]),
+    to_pc_terminal: table(&[MAC_TO_PC, MAC_TO_PC_TERMINAL]),
+    to_linux: table(&[MAC_TO_PC, MAC_TO_LINUX]),
+    to_linux_terminal: table(&[MAC_TO_PC, MAC_TO_LINUX, MAC_TO_PC_TERMINAL]),
 });
 
 /// The number pad with Num Lock off. A Mac's pad has no such state.
@@ -278,7 +321,8 @@ fn pad_move(usage: u16) -> u16 {
     }
 }
 
-/// Apps where Ctrl+C is not a copy: macOS bundle ids and Windows programs.
+/// Apps where Ctrl+C is not a copy: macOS bundle ids, Windows programs, and
+/// Linux app ids or window classes.
 const TERMINALS: &[&str] = &[
     "com.apple.terminal",
     "com.googlecode.iterm2",
@@ -298,6 +342,26 @@ const TERMINALS: &[&str] = &[
     "alacritty.exe",
     "mintty.exe",
     "putty.exe",
+    "org.gnome.terminal",
+    "gnome-terminal-server",
+    "org.gnome.console",
+    "org.gnome.ptyxis",
+    "org.kde.konsole",
+    "konsole",
+    "kitty",
+    "alacritty",
+    "foot",
+    "xterm",
+    "uxterm",
+    "urxvt",
+    "xfce4-terminal",
+    "mate-terminal",
+    "lxterminal",
+    "qterminal",
+    "tilix",
+    "com.gexperts.tilix",
+    "terminator",
+    "org.wezfurlong.wezterm",
 ];
 
 pub fn is_terminal(app: &str, more: &[String]) -> bool {
@@ -449,10 +513,10 @@ impl Translator {
         if let Some((_, instead)) = self.instead.iter().find(|(b, _)| *b == bit) {
             return *instead;
         }
-        match (self.pair, bit) {
-            (Some((Os::Windows, Os::Macos)), CTRL) if !here.in_terminal() => GUI,
-            (Some((Os::Windows, Os::Macos)), GUI) => CTRL,
-            (Some((Os::Macos, Os::Windows)), GUI) => CTRL,
+        match (self.pair.map(|(from, to)| (from.uses_cmd(), to.uses_cmd())), bit) {
+            (Some((false, true)), CTRL) if !here.in_terminal() => GUI,
+            (Some((false, true)), GUI) => CTRL,
+            (Some((true, false)), GUI) => CTRL,
             _ => bit,
         }
     }
@@ -462,7 +526,7 @@ impl Translator {
             .iter()
             .map(|usage| {
                 let mut side = usage & 4;
-                if self.target == Os::Windows && self.pair.is_some() && kind(*usage) == ALT {
+                if !self.target.uses_cmd() && self.pair.is_some() && kind(*usage) == ALT {
                     side = 0; // a right Alt can be AltGr there
                 }
                 let bit = self.map(kind(*usage), here);
@@ -472,7 +536,8 @@ impl Translator {
     }
 
     /// Changes what is held here into `want`. Presses go first: Windows opens
-    /// a menu when Alt goes up with nothing pressed since it went down. When
+    /// a menu when Alt goes up with nothing pressed since it went down, and
+    /// GNOME its overview for Super. When
     /// we let go of Alt or Win and the user did not (`asked`), a tap of Ctrl
     /// does that job.
     fn hold(&mut self, want: BTreeSet<u16>, asked: bool) -> Vec<Out> {
@@ -480,7 +545,7 @@ impl Translator {
         let mut out: Vec<Out> = want.difference(have).map(|u| press(*u, true)).collect();
         let up: Vec<u16> = have.difference(&want).copied().collect();
         let opens_a_menu = up.iter().any(|u| kind(*u) & (ALT | GUI) != 0);
-        if self.target == Os::Windows
+        if !self.target.uses_cmd()
             && !asked
             && out.is_empty()
             && opens_a_menu
@@ -525,7 +590,9 @@ impl Translator {
             }
             return;
         }
-        if self.pair == Some((Os::Windows, Os::Macos)) && key.char.is_empty() {
+        if self.pair.is_some_and(|(from, to)| !from.uses_cmd() && to.uses_cmd())
+            && key.char.is_empty()
+        {
             usage = pad_move(usage);
         }
         let held = mods & (CTRL | SHIFT | ALT | GUI);
@@ -552,10 +619,12 @@ impl Translator {
 
     fn shortcut(&self, mods: u8, usage: u16, here: &dyn Here) -> Option<Combo> {
         let table = match (self.pair?, here.in_terminal()) {
-            ((Os::Windows, Os::Macos), false) => &TABLES.to_mac,
-            ((Os::Windows, Os::Macos), true) => &TABLES.to_mac_terminal,
-            ((Os::Macos, Os::Windows), false) => &TABLES.to_windows,
-            ((Os::Macos, Os::Windows), true) => &TABLES.to_windows_terminal,
+            ((Os::Windows | Os::Linux, Os::Macos), false) => &TABLES.to_mac,
+            ((Os::Windows | Os::Linux, Os::Macos), true) => &TABLES.to_mac_terminal,
+            ((Os::Macos, Os::Windows), false) => &TABLES.to_pc,
+            ((Os::Macos, Os::Windows), true) => &TABLES.to_pc_terminal,
+            ((Os::Macos, Os::Linux), false) => &TABLES.to_linux,
+            ((Os::Macos, Os::Linux), true) => &TABLES.to_linux_terminal,
             _ => return None,
         };
         if let Some(found) = table.get(&(mods, usage)) {

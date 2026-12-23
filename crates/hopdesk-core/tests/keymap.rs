@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 
 use hopdesk_core::keymap::{
-    is_modifier, kind, name_of, named, Here, Out, Translator, MAC_CODES, WINDOWS_CODES,
+    is_modifier, kind, name_of, named, Here, Out, Translator, LINUX_CODES, MAC_CODES, WINDOWS_CODES,
 };
-use hopdesk_core::wire::Os::{Macos, Windows};
+use hopdesk_core::wire::Os::{Linux, Macos, Windows};
 use hopdesk_core::wire::{Key, Os, ALT, ALTGR, CTRL, GUI, SHIFT};
 
 const GERMAN: &[(&str, &str)] = &[
@@ -238,6 +238,37 @@ fn mac_shortcuts_on_windows() {
 }
 
 #[test]
+fn linux_shares_its_shortcuts_with_windows() {
+    for (source, target, sent, arrives) in [
+        (Linux, Macos, "ctrl+C", "gui+C"),
+        (Linux, Macos, "alt+Tab", "gui+Tab"),
+        (Linux, Macos, "Home", "gui+Left"),
+        (Macos, Linux, "cmd+C", "ctrl+C"),
+        (Macos, Linux, "cmd+Q", "alt+F4"),
+        (Macos, Linux, "alt+Left", "ctrl+Left"),
+        (Macos, Linux, "cmd+shift+Z", "ctrl+shift+Z"),
+        (Linux, Windows, "ctrl+C", "ctrl+C"),
+        (Linux, Windows, "win+Left", "gui+Left"),
+        (Windows, Linux, "ctrl+Y", "ctrl+Y"),
+        (Windows, Linux, "alt+Tab", "alt+Tab"),
+        (Linux, Linux, "Home", "Home"),
+    ] {
+        assert_eq!(Typist::new(source, target).chord(sent), arrives, "{sent} to {target:?}");
+    }
+    let mut typist = Typist::with(Macos, Linux, &[], &[], true, true);
+    assert_eq!(typist.chord("cmd+V"), "ctrl+shift+V");
+}
+
+#[test]
+fn letting_go_of_super_for_text_does_not_open_the_linux_overview() {
+    let mut typist = Typist::new(Windows, Linux);
+    typist.press("LGui");
+    typist.mods = 0;
+    typist.press("A");
+    assert_eq!(typist.events, ["+LGui", "+LCtrl", "-LCtrl", "-LGui", "+A"]);
+}
+
+#[test]
 fn terminals_are_the_exception() {
     for (source, target, sent, arrives) in [
         (Windows, Macos, "ctrl+C", "ctrl+C"),
@@ -433,8 +464,25 @@ fn the_number_pad_without_num_lock_moves_on_a_mac() {
 fn the_key_tables_agree() {
     assert_eq!(MAC_CODES.sizes(), (115, 115));
     assert_eq!(WINDOWS_CODES.sizes(), (129, 129));
+    let (codes, usages) = LINUX_CODES.sizes();
+    assert_eq!(codes, usages);
     for name in "A B C X Y Z 0 1 8 9 - = [ ] ; ' , . / ` \\ Enter Tab Left F12 RAlt".split(' ') {
         let usage = named(name).unwrap();
-        assert!(MAC_CODES.code(usage).is_some() && WINDOWS_CODES.code(usage).is_some(), "{name}");
+        for codes in [&MAC_CODES, &WINDOWS_CODES, &LINUX_CODES] {
+            assert!(codes.code(usage).is_some(), "{name}");
+        }
+    }
+}
+
+/// Linux took the numbers of its first 83 keys from the scan codes.
+#[test]
+fn linux_and_windows_name_the_same_places() {
+    for code in (1..=83).filter(|c| *c != 69) {
+        assert_eq!(LINUX_CODES.usage(code), WINDOWS_CODES.usage(code), "{code}");
+    }
+    for usage in 0..0x200 {
+        if WINDOWS_CODES.code(usage).is_some() {
+            assert!(LINUX_CODES.code(usage).is_some(), "{}", name(usage));
+        }
     }
 }

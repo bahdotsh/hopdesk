@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use hopdesk_core::gate::Gate;
 use hopdesk_core::keymap::{is_terminal, Here, Translator};
-use hopdesk_core::layout::{Desk, Monitor};
+use hopdesk_core::layout::{Desk, Monitor, Side};
 use hopdesk_core::session::{Host, Role, Session};
 use hopdesk_core::wire::{Frame, Hello, Os};
 use hopdesk_net::lan::Near;
@@ -31,7 +31,9 @@ pub enum Do {
     Signal(RealtimeSignal),
     SignalFailed(String),
     Linked(BTreeSet<String>),
-    Desk(Desk),
+    /// The devices that are connected, and the sides of this one's screens
+    /// that would lead to a device if all were.
+    Desk(Desk, Vec<(Monitor, Side)>),
     /// This device's monitors changed: tell the others.
     Screens(Vec<Monitor>),
     Keys(Keys),
@@ -182,6 +184,7 @@ impl Host for Hands {
 
     fn watch(&mut self, watching: bool) {
         self.gate.set_watching(watching);
+        self.inject.watched(watching);
     }
 
     fn move_to(&mut self, x: i32, y: i32) {
@@ -237,6 +240,7 @@ impl Host for Hands {
 }
 
 struct Worker {
+    me: String,
     session: Session,
     hands: Hands,
     name: String,
@@ -277,7 +281,10 @@ impl Input {
         let shown = live.clone();
         let thread = std::thread::Builder::new().name("input".into()).spawn(move || {
             start.platform.hurry();
+            let open = start.desk.open_sides(&start.me);
+            start.platform.set_open_sides(open.clone(), open);
             let mut worker = Worker {
+                me: start.me.clone(),
                 session: Session::new(start.me.clone(), start.desk),
                 hands: Hands {
                     links: Links::new(&start.me, registry, WAKE.0 + 1, start.signals),
@@ -398,7 +405,10 @@ impl Worker {
             Do::Signal(signal) => hands.links.on_signal(signal),
             Do::SignalFailed(id) => hands.links.on_signal_failed(&id),
             Do::Linked(linked) => hands.links.set_linked(linked),
-            Do::Desk(desk) => self.session.set_desk(desk, hands),
+            Do::Desk(desk, maybe) => {
+                hands.platform.set_open_sides(desk.open_sides(&self.me), maybe);
+                self.session.set_desk(desk, hands);
+            }
             Do::Screens(monitors) => {
                 hands.gate.set_monitors(monitors.clone());
                 self.monitors = monitors;

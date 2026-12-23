@@ -27,11 +27,18 @@ struct Side {
 
 impl Side {
     fn start(root: &Path, os: Os, peers: &[&Side]) -> Side {
-        let monitor = match os {
+        Side::with(root, os, peers, vec![Side::screen(os)])
+    }
+
+    fn screen(os: Os) -> Monitor {
+        match os {
             Os::Macos => Monitor::new(0, 0, 1500, 1000, 1.0),
-            Os::Windows => Monitor::new(0, 0, 3840, 2160, 2.0),
-        };
-        let (gate, fake) = (Arc::new(Gate::default()), Arc::new(Fake::new(os, vec![monitor])));
+            _ => Monitor::new(0, 0, 3840, 2160, 2.0),
+        }
+    }
+
+    fn with(root: &Path, os: Os, peers: &[&Side], monitors: Vec<Monitor>) -> Side {
+        let (gate, fake) = (Arc::new(Gate::default()), Arc::new(Fake::new(os, monitors)));
         let at = |side: &&Side| {
             let port = side.app.listen_port().unwrap();
             PeerEntry::parse(&format!("127.0.0.1:{port}")).unwrap()

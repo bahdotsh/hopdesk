@@ -41,6 +41,7 @@ function show(next) {
   $("#hotkey").textContent = next.hotkey;
   $("#permission").hidden = !next.permission;
   $("#permission p").textContent = next.permission || "";
+  $("#permission button").textContent = next.os === "linux" ? "Allow" : "Open System Settings";
   if (!drag) drawDesk();
   drawDevices(before);
   $("#code").hidden = !next.code;

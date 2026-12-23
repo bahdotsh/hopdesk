@@ -103,3 +103,11 @@ fn a_key_never_shows_in_a_log() {
     let shown = format!("{:?}", frames()[2]);
     assert!(!shown.contains('Ä') && !shown.contains("usage"), "{shown}");
 }
+
+#[test]
+fn every_system_has_a_name_on_the_wire() {
+    for os in [Os::Macos, Os::Windows, Os::Linux] {
+        assert_eq!(Os::from_name(os.name()), Some(os));
+    }
+    assert_eq!(Os::from_name("beos"), None);
+}

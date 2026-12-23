@@ -40,6 +40,14 @@ pub fn nearest(monitors: &[Monitor], x: f64, y: f64) -> Option<&Monitor> {
     monitors.iter().min_by(|a, b| a.distance(x, y).total_cmp(&b.distance(x, y)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
 /// A point on a device, in that device's own pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spot {
@@ -199,6 +207,35 @@ impl Desk {
             .rects(i)
             .map(|r| (r.left - ox, r.top - oy, r.right - r.left, r.bottom - r.top))
             .collect()
+    }
+
+    /// The sides of this device's monitors that have another device past some
+    /// part of them, for systems that must know before the pointer gets there.
+    pub fn open_sides(&self, device: &str) -> Vec<(Monitor, Side)> {
+        let Some(me) = self.devices.iter().position(|d| d.name == device) else { return vec![] };
+        let others = || self.rects.iter().filter(|r| r.device != me);
+        let mut found = Vec::new();
+        for (monitor, here) in self.devices[me].monitors.iter().zip(self.devices[me].rects(me)) {
+            for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+                let touches = |r: &Rect| {
+                    let apart = match side {
+                        Side::Left => here.left - r.right,
+                        Side::Right => r.left - here.right,
+                        Side::Top => here.top - r.bottom,
+                        Side::Bottom => r.top - here.bottom,
+                    };
+                    let level = match side {
+                        Side::Left | Side::Right => r.top < here.bottom && here.top < r.bottom,
+                        Side::Top | Side::Bottom => r.left < here.right && here.left < r.right,
+                    };
+                    apart.abs() <= GAP && level
+                };
+                if others().any(touches) {
+                    found.push((*monitor, side));
+                }
+            }
+        }
+        found
     }
 
     /// Moves by `dx, dy` shared units and returns where that ends. The pointer

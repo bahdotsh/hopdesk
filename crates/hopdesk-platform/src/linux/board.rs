@@ -1,0 +1,271 @@
+//! The Wayland clipboard, through the desktop's portal. It belongs to the
+//! session that controls the desktop, so it is there only while that is.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use ashpd::desktop::clipboard::{Clipboard as Portal, SetSelectionOptions};
+use ashpd::desktop::remote_desktop::RemoteDesktop;
+use ashpd::desktop::Session;
+use futures_util::future::Either;
+use futures_util::{stream, StreamExt};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use zbus::wire::{OwnedObjectPath, OwnedVariant, Variant};
+
+use super::wayland::Trouble;
+use crate::{lock, Clip, Clipboard};
+
+pub const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+pub const PNG: &str = "image/png";
+/// Password managers offer this next to a secret.
+pub const SECRET: &str = "x-kde-passwordManagerHint";
+/// What the app carries, and a little more so that it can see there is more.
+pub const MOST: u64 = 24 * 1024 * 1024 + 1;
+/// The program that owns the clipboard may be slow to hand it over, or stuck.
+pub const PATIENCE: Duration = Duration::from_secs(5);
+
+pub enum Do {
+    Ask,
+    Read(&'static str, SyncSender<Vec<u8>>),
+    Write(Clip),
+}
+
+#[derive(Default)]
+struct State {
+    change: i64,
+    offered: Vec<String>,
+    /// What we put there, for when a program here pastes it.
+    ours: Option<Clip>,
+}
+
+pub struct Board {
+    state: Mutex<State>,
+    asks: UnboundedSender<Do>,
+}
+
+impl Board {
+    pub fn new(asks: UnboundedSender<Do>) -> Board {
+        Board { state: Mutex::default(), asks }
+    }
+
+    pub fn lose(&self) {
+        let mut state = lock(&self.state);
+        state.offered.clear();
+        state.ours = None;
+        state.change += 1;
+    }
+}
+
+/// The names in a list of them. GNOME puts the list inside a struct, which the
+/// portal's description does not mention.
+fn names(value: &Variant) -> Vec<String> {
+    match value {
+        Variant::Str(name) => vec![name.to_string()],
+        Variant::Array(list) => list.iter().flat_map(names).collect(),
+        Variant::Structure(all) => all.fields().iter().flat_map(names).collect(),
+        Variant::Variant(inner) => names(inner),
+        _ => Vec::new(),
+    }
+}
+
+/// Which of the offered kinds to take, or `None` for a secret or nothing we
+/// carry.
+pub fn choose(offered: &[String]) -> Option<&'static str> {
+    let has = |kind: &str| offered.iter().any(|o| o.eq_ignore_ascii_case(kind));
+    if has(SECRET) {
+        return None;
+    }
+    TEXT.into_iter().chain([PNG]).find(|kind| has(kind))
+}
+
+pub fn clip_of(kind: &str, data: Vec<u8>) -> Option<Clip> {
+    if data.is_empty() {
+        return None;
+    }
+    if kind == PNG {
+        return Some(Clip::Png(data));
+    }
+    let text = String::from_utf8_lossy(&data).replace("\r\n", "\n");
+    Some(Clip::Text(text))
+}
+
+pub fn bytes_of(clip: &Clip, kind: &str) -> Option<Vec<u8>> {
+    match clip {
+        Clip::Text(text) if kind != PNG => Some(text.clone().into_bytes()),
+        Clip::Png(png) if kind == PNG => Some(png.clone()),
+        _ => None,
+    }
+}
+
+impl Clipboard for Board {
+    fn change(&self) -> i64 {
+        lock(&self.state).change
+    }
+
+    fn read(&self) -> Option<Clip> {
+        let kind = {
+            let state = lock(&self.state);
+            if state.ours.is_some() {
+                return state.ours.clone();
+            }
+            choose(&state.offered)?
+        };
+        let (done, wait) = sync_channel(1);
+        self.asks.send(Do::Read(kind, done)).ok()?;
+        clip_of(kind, wait.recv_timeout(PATIENCE).ok()?)
+    }
+
+    fn write(&self, clip: &Clip) {
+        {
+            // Counted before this returns: the app takes the number after it
+            // for this change, and a later one for the user's.
+            let mut state = lock(&self.state);
+            state.ours = Some(clip.clone());
+            state.change += 1;
+        }
+        let _ = self.asks.send(Do::Write(clip.clone()));
+    }
+}
+
+/// The end of a pipe, made to wait for the other. GNOME's do not.
+fn waiting(fd: OwnedFd) -> std::io::Result<File> {
+    // SAFETY: the descriptor is open, and only its flags change.
+    let done = unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        flags != -1 && libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) != -1
+    };
+    match done {
+        true => Ok(File::from(fd)),
+        false => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Asks for the clipboard, which must be done before the session starts.
+pub async fn request(session: &Session<RemoteDesktop>) -> Option<Portal> {
+    let portal = Portal::new().await.ok()?;
+    portal.request(session, Default::default()).await.ok()?;
+    Some(portal)
+}
+
+/// Answers the rest of the app, and programs that paste, until the app goes.
+pub async fn serve(
+    board: &Board,
+    portal: Option<&Portal>,
+    session: &Session<RemoteDesktop>,
+    asks: &mut UnboundedReceiver<Do>,
+) -> Result<(), Trouble> {
+    let (mut changes, mut pastes) = match portal {
+        Some(portal) => (
+            // Not through ashpd, which drops GNOME's: see `names`.
+            Either::Left(
+                portal
+                    .receive_signal("SelectionOwnerChanged")
+                    .await
+                    .map_err(|e| Trouble::from(e.to_string()))?,
+            ),
+            Either::Left(Box::pin(portal.receive_selection_transfer::<RemoteDesktop>().await?)),
+        ),
+        None => (Either::Right(stream::pending()), Either::Right(stream::pending())),
+    };
+    loop {
+        tokio::select! {
+            ask = asks.recv() => match (ask, portal) {
+                (None, _) => return Ok(()),
+                (Some(Do::Read(kind, done)), Some(portal)) => {
+                    match portal.selection_read(session, kind).await {
+                        Ok(fd) => {
+                            // A thread, for the other program may never finish.
+                            tokio::task::spawn_blocking(move || {
+                                let mut data = Vec::new();
+                                let read = waiting(fd.into())
+                                    .and_then(|file| file.take(MOST).read_to_end(&mut data));
+                                match read {
+                                    Ok(_) => drop(done.send(data)),
+                                    Err(e) => log::info!("the clipboard was not read: {e}"),
+                                }
+                            });
+                        }
+                        Err(error) => log::info!("the clipboard was not read: {error}"),
+                    }
+                }
+                (Some(Do::Write(clip)), Some(portal)) => {
+                    let kinds: &[&str] = match &clip {
+                        Clip::Text(_) => &TEXT,
+                        Clip::Png(_) => &[PNG],
+                    };
+                    let options = SetSelectionOptions::default().set_mime_types(kinds);
+                    if let Err(error) = portal.set_selection(session, options).await {
+                        log::info!("the clipboard was not written: {error}");
+                    }
+                }
+                _ => {}
+            },
+            Some(change) = changes.next() => {
+                let body = change.body();
+                type Said = (OwnedObjectPath, HashMap<String, OwnedVariant>);
+                let Ok((_, said)) = body.deserialize::<Said>() else { continue };
+                let is = |v: &OwnedVariant| matches!(**v, Variant::Bool(true));
+                if said.get("session_is_owner").is_some_and(is) {
+                    continue;
+                }
+                let mut state = lock(&board.state);
+                state.ours = None;
+                state.offered = said.get("mime_types").map(|v| names(v)).unwrap_or_default();
+                state.change += 1;
+            }
+            Some((_, kind, serial)) = pastes.next() => {
+                let Some(portal) = portal else { continue };
+                let ours = lock(&board.state).ours.clone();
+                let data = ours.and_then(|clip| bytes_of(&clip, &kind));
+                let Ok(fd) = portal.selection_write(session, serial).await else { continue };
+                let written = tokio::task::spawn_blocking(move || {
+                    let Ok(mut file) = waiting(fd.into()) else { return false };
+                    data.is_some_and(|data| file.write_all(&data).is_ok())
+                });
+                let done = tokio::time::timeout(PATIENCE, written).await;
+                let done = matches!(done, Ok(Ok(true)));
+                portal.selection_write_done(session, serial, done).await?;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offered(kinds: &[&str]) -> Vec<String> {
+        kinds.iter().map(|k| (*k).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_secret_is_left_where_it_is() {
+        assert_eq!(choose(&offered(&["text/plain", SECRET])), None);
+        assert_eq!(choose(&offered(&["text/html", "text/plain"])), Some("text/plain"));
+        assert_eq!(choose(&offered(&["TEXT/PLAIN;charset=UTF-8"])), Some(TEXT[0]));
+        assert_eq!(choose(&offered(&["image/jpeg", "image/png"])), Some(PNG));
+        assert_eq!(choose(&offered(&["application/x-thing"])), None);
+    }
+
+    #[test]
+    fn a_list_of_kinds_is_read_with_and_without_a_struct_round_it() {
+        let list = || vec!["text/plain", "image/png"];
+        assert_eq!(names(&Variant::new(list())), list());
+        assert_eq!(names(&Variant::new((list(),))), list());
+        assert!(names(&Variant::new(3)).is_empty());
+    }
+
+    #[test]
+    fn a_clip_is_given_only_as_what_it_is() {
+        let text = Clip::Text("a\nb".into());
+        assert_eq!(bytes_of(&text, TEXT[1]), Some(b"a\nb".to_vec()));
+        assert_eq!(bytes_of(&text, PNG), None);
+        assert_eq!(clip_of(TEXT[0], b"a\r\nb".to_vec()), Some(text));
+        assert_eq!(clip_of(TEXT[0], vec![]), None);
+    }
+}

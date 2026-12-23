@@ -146,16 +146,93 @@ mod keep {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+/// The desktop's keyring: GNOME Keyring, KWallet or another that speaks the
+/// Secret Service protocol.
+#[cfg(target_os = "linux")]
+mod keep {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::io;
+
+    use secret_service::{EncryptionType, Error, SecretService};
+
+    use super::SERVICE;
+
+    fn told(error: Error) -> io::Error {
+        io::Error::other(match error {
+            Error::Unavailable => "this desktop has no keyring to keep hopdesk's key in. Install \
+                                   and unlock one, such as gnome-keyring or KWallet."
+                .to_owned(),
+            Error::Prompt | Error::Locked => {
+                "the keyring stayed locked. Unlock it and start hopdesk again.".into()
+            }
+            error => format!("the keyring did not answer: {error}"),
+        })
+    }
+
+    fn ask<T>(what: impl Future<Output = Result<T, Error>>) -> io::Result<T> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(what).map_err(told)
+    }
+
+    /// As Python's keyring names them, so either finds the other's.
+    fn names(account: &str) -> HashMap<&str, &str> {
+        HashMap::from([("service", SERVICE), ("username", account)])
+    }
+
+    async fn find(service: &SecretService<'_>, account: &str) -> Result<Option<Vec<u8>>, Error> {
+        let found = service.search_items(names(account)).await?;
+        let Some(item) = found.unlocked.first().or(found.locked.first()) else {
+            return Ok(None);
+        };
+        if item.is_locked().await? {
+            item.unlock().await?;
+        }
+        item.get_secret().await.map(Some)
+    }
+
+    pub fn get(account: &str) -> io::Result<Option<String>> {
+        let found = ask(async {
+            let service = SecretService::connect(EncryptionType::Dh).await?;
+            if let Some(found) = find(&service, account).await? {
+                return Ok(Some(found));
+            }
+            // Some keyrings do not say what they hold while they are locked,
+            // and a new key would make this a new device.
+            match service.get_default_collection().await {
+                Ok(keyring) if keyring.is_locked().await? => keyring.unlock().await?,
+                Ok(_) | Err(Error::NoResult) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            find(&service, account).await
+        })?;
+        found.map(String::from_utf8).transpose().map_err(io::Error::other)
+    }
+
+    pub fn set(account: &str, value: &str) -> io::Result<()> {
+        ask(async {
+            let service = SecretService::connect(EncryptionType::Dh).await?;
+            let keyring = service.get_default_collection().await?;
+            if keyring.is_locked().await? {
+                keyring.unlock().await?;
+            }
+            let (label, value) = (format!("hopdesk {account}"), value.as_bytes());
+            keyring.create_item(&label, names(account), value, true, "text/plain").await?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod keep {
     use std::io;
 
     pub fn get(_: &str) -> io::Result<Option<String>> {
-        Err(io::Error::other("hopdesk runs on macOS and Windows"))
+        Err(io::Error::other("hopdesk runs on macOS, Windows and Linux"))
     }
 
     pub fn set(_: &str, _: &str) -> io::Result<()> {
-        Err(io::Error::other("hopdesk runs on macOS and Windows"))
+        Err(io::Error::other("hopdesk runs on macOS, Windows and Linux"))
     }
 }
 
@@ -211,8 +288,8 @@ pub fn open_url(url: &str) {
     }
 }
 
-/// Start at login: a LaunchAgent on macOS, the Run key on Windows. Both belong
-/// to this user and need no administrator.
+/// Start at login: a LaunchAgent on macOS, the Run key on Windows, an autostart
+/// entry on Linux. Each belongs to this user and needs no administrator.
 #[cfg(target_os = "macos")]
 pub mod autostart {
     use std::io;
@@ -311,7 +388,57 @@ pub mod autostart {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+pub mod autostart {
+    use std::io;
+    use std::path::PathBuf;
+
+    fn entry() -> Option<PathBuf> {
+        let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let config = var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))?;
+        Some(config.join("autostart/hopdesk.desktop"))
+    }
+
+    pub fn enabled() -> bool {
+        entry().is_some_and(|path| path.exists())
+    }
+
+    /// The program as the Exec line wants it: quoted, with what is special
+    /// between quotes marked, and then the marks once more, for the file.
+    pub(super) fn desktop(program: &str) -> String {
+        let mut quoted = String::new();
+        for c in program.chars() {
+            match c {
+                '"' | '`' | '$' => quoted.extend(["\\\\", c.encode_utf8(&mut [0; 4])]),
+                '\\' => quoted.push_str("\\\\\\\\"),
+                '%' => quoted.push_str("%%"),
+                c => quoted.push(c),
+            }
+        }
+        format!(
+            "[Desktop Entry]\nType=Application\nName=hopdesk\n\
+             Comment=One keyboard and mouse for all your devices\n\
+             Exec=\"{quoted}\" run --background\nIcon=input-mouse\nTerminal=false\n"
+        )
+    }
+
+    /// From the next login. The running app is left as it is.
+    pub fn set_enabled(on: bool) -> io::Result<()> {
+        let path = entry().ok_or_else(|| io::Error::other("this user has no home folder"))?;
+        if !on {
+            return match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, desktop(&super::program()?.to_string_lossy()))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub mod autostart {
     use std::io;
 
@@ -320,7 +447,7 @@ pub mod autostart {
     }
 
     pub fn set_enabled(_: bool) -> io::Result<()> {
-        Err(io::Error::other("start at login works on macOS and Windows"))
+        Err(io::Error::other("start at login works on macOS, Windows and Linux"))
     }
 }
 
@@ -342,6 +469,13 @@ mod tests {
         let end = std::time::Instant::now() + Duration::from_millis(60);
         while std::time::Instant::now() < end {}
         assert!(cpu_time() > before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_login_item_names_the_program_whatever_its_path() {
+        let entry = autostart::desktop("/opt/a b/100%/$x/hopdesk");
+        assert!(entry.contains("\nExec=\"/opt/a b/100%%/\\\\$x/hopdesk\" run --background\n"));
     }
 
     #[cfg(target_os = "macos")]

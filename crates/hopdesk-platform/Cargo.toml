@@ -19,6 +19,17 @@ objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "clipboard", "input_capture", "remote_desktop", "screencast"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+ksni = { version = "0.3", features = ["blocking"] }
+libc = "0.2"
+reis = { version = "0.7", features = ["tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+x11rb = { version = "0.14", features = ["randr", "xfixes", "xinput", "xkb", "xtest"] }
+xkbcommon = { version = "0.9", default-features = false }
+zbus = { version = "6", default-features = false, features = ["proxy", "tokio"] }
+
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"
 features = [

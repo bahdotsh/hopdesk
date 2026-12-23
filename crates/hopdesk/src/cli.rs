@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,7 +34,7 @@ Usage: hopdesk [--profile NAME] [COMMAND]
       --port PORT        listen on this port, as for a firewall rule
       --virtual          be a pretend computer, shown on its settings page, to
                          try hopdesk on one machine
-      --virtual-os OS    windows (the default) or macos
+      --virtual-os OS    windows (the default), macos or linux
       --verbose          say more in the log
   settings             open the settings page
   status               show the devices and who has control
@@ -115,7 +116,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Args>, String> {
             Long("virtual") => out.pretend = true,
             Long("virtual-os") => {
                 out.pretend_os =
-                    Os::from_name(&value(&mut parser)?).ok_or("it is windows or macos")?;
+                    Os::from_name(&value(&mut parser)?).ok_or("it is windows, macos or linux")?;
             }
             Long("verbose") => out.verbose = true,
             Long("background") => out.background = true,
@@ -163,18 +164,26 @@ fn host_name() -> Option<String> {
             let name = String::from_utf8(out.stdout).ok()?.trim().to_owned();
             (out.status.success() && !name.is_empty()).then_some(name)
         };
-        ask("/usr/sbin/scutil", &["--get", "ComputerName"]).or_else(|| ask("hostname", &[]))?
+        match cfg!(target_os = "linux") {
+            true => std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?.trim().to_owned(),
+            false => ask("/usr/sbin/scutil", &["--get", "ComputerName"])
+                .or_else(|| ask("hostname", &[]))?,
+        }
     };
     Some(name.trim_end_matches(".local").to_owned()).filter(|n| !n.is_empty())
 }
 
-fn native(gate: Arc<Gate>) -> Result<Arc<dyn Platform>, String> {
+fn native(gate: Arc<Gate>, root: &Path) -> Result<Arc<dyn Platform>, String> {
+    #[cfg(target_os = "linux")]
+    return hopdesk_platform::native(gate, root);
+    #[cfg(not(target_os = "linux"))]
+    let _ = root; // only Linux keeps anything there
     #[cfg(any(target_os = "macos", windows))]
     return Ok(hopdesk_platform::native(gate));
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         drop(gate);
-        Err("hopdesk runs on macOS and Windows; try --virtual here".into())
+        Err("hopdesk runs on macOS, Windows and Linux; try --virtual here".into())
     }
 }
 
@@ -202,7 +211,7 @@ fn run(args: Args) -> Result<(), String> {
     let platform: Arc<dyn Platform> = if args.pretend {
         Arc::new(Fake::new(args.pretend_os, vec![Monitor::new(0, 0, 1920, 1080, 1.0)]))
     } else {
-        native(gate.clone())?
+        native(gate.clone(), &root)?
     };
     let name = match args.name {
         Some(name) => name,

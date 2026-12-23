@@ -30,6 +30,7 @@ pub const ALTGR: u8 = 16;
 pub enum Os {
     Macos,
     Windows,
+    Linux,
 }
 
 impl Os {
@@ -37,13 +38,20 @@ impl Os {
         match self {
             Os::Macos => "macos",
             Os::Windows => "windows",
+            Os::Linux => "linux",
         }
+    }
+
+    /// Whether shortcuts are made with Cmd. The others use Ctrl.
+    pub fn uses_cmd(self) -> bool {
+        self == Os::Macos
     }
 
     pub fn from_name(name: &str) -> Option<Os> {
         match name {
             "macos" => Some(Os::Macos),
             "windows" => Some(Os::Windows),
+            "linux" => Some(Os::Linux),
             _ => None,
         }
     }
