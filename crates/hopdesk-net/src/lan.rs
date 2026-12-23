@@ -142,6 +142,11 @@ fn listen(at: SocketAddr) -> io::Result<TcpListener> {
         let both = || -> io::Result<TcpListener> {
             let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
             socket.set_only_v6(false)?;
+            // Else a port the user chose is taken for a minute after hopdesk
+            // ends. On Windows it is not, and there this would let another
+            // program have the port as well.
+            #[cfg(unix)]
+            socket.set_reuse_address(true)?;
             socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, at.port())).into())?;
             socket.listen(16)?;
             Ok(socket.into())
@@ -559,4 +564,23 @@ fn write(mut socket: TcpStream, waiting: &Receiver<Vec<u8>>, flow: &Flow) -> io:
         sent?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chosen_port_can_be_used_again_at_once() {
+        let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        let first = listen(any).unwrap();
+        let port = first.local_addr().unwrap().port();
+        let mut there = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (here, _) = first.accept().unwrap();
+        // The side that closes first is the one that keeps the port a while.
+        drop(here);
+        assert_eq!(there.read(&mut [0]).unwrap(), 0);
+        drop((there, first));
+        listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).unwrap();
+    }
 }
