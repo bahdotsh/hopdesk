@@ -76,7 +76,8 @@ pub struct Key {
     /// A dead key: it typed nothing yet.
     pub dead: bool,
     pub mods: u8,
-    /// What it typed on the sender's layout, if anything.
+    /// What it typed on the sender's layout, if anything. In a shortcut, what
+    /// the key types by itself, which older versions leave out.
     pub char: String,
 }
 

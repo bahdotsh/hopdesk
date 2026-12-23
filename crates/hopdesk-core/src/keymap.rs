@@ -9,8 +9,9 @@
 //! * A key that typed something types the same character here, whatever the two
 //!   layouts are: by pressing the same physical key when that gives the same
 //!   character, otherwise as text.
-//! * A shortcut sends the physical key, with the modifiers this system uses
-//!   for it: Ctrl+C from Windows is Cmd+C on a Mac.
+//! * A shortcut presses the key that has the same letter here, with the
+//!   modifiers this system uses for it: Ctrl+C from Windows is Cmd+C on a Mac.
+//!   With no such key, as between Latin and Cyrillic, it goes by the place.
 //! * A release undoes what its press did, whatever has changed since.
 
 use std::collections::{BTreeSet, HashMap};
@@ -369,6 +370,45 @@ pub fn is_terminal(app: &str, more: &[String]) -> bool {
     TERMINALS.contains(&app.as_str()) || more.iter().any(|m| m.to_lowercase() == app)
 }
 
+const LETTERS: std::ops::RangeInclusive<u16> = 0x04..=0x1D;
+
+/// The letter on a key of the US layout, which the tables above go by.
+fn letter_at(usage: u16) -> Option<String> {
+    let at = LETTERS.contains(&usage).then(|| (usage - LETTERS.start()) as u8)?;
+    Some(char::from(b'a' + at).into())
+}
+
+/// The key of the US layout with this letter.
+fn key_of(letter: &str) -> Option<u16> {
+    LETTERS.into_iter().find(|usage| letter_at(*usage).as_deref() == Some(letter))
+}
+
+/// The key to look for in the tables when `usage` types `char` on the sender.
+/// `None` when the tables' letter there is not what the user pressed.
+fn meant(usage: u16, char: &str) -> Option<u16> {
+    // A Cyrillic or Greek keyboard has the Latin letters at the US places.
+    let by_place = char.is_empty() || !char.is_ascii() || !LETTERS.contains(&usage);
+    key_of(char).or(by_place.then_some(usage))
+}
+
+/// The key that types `char` here. Without one, the key with the Latin letter
+/// that stands for it, and else the same place.
+fn key_here(usage: u16, char: &str, here: &dyn Here) -> u16 {
+    if char.is_empty() {
+        return usage;
+    }
+    let find = |char: &str| {
+        let types = |u: &u16| here.typed(*u, false) == char;
+        Some(usage).filter(types).or_else(|| PRINTED.into_iter().find(types))
+    };
+    let place = key_of(char).unwrap_or(usage);
+    let latin = || letter_at(place).filter(|_| !char.is_ascii());
+    find(char).or_else(|| find(&latin()?)).unwrap_or(place)
+}
+
+/// The keys that type something, apart from the number pad.
+pub const PRINTED: std::ops::RangeInclusive<u16> = 0x04..=0x38;
+
 /// What to do on this device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Out {
@@ -398,8 +438,6 @@ enum Did {
 pub struct Translator {
     /// Source and target, unless shortcuts are left alone.
     pair: Option<(Os, Os)>,
-    /// The source has no keys, only characters: find the key that types them.
-    by_char: bool,
     target: Os,
     source_mods: BTreeSet<u16>,
     target_mods: BTreeSet<u16>,
@@ -413,7 +451,6 @@ impl Translator {
         Translator {
             // A phone shows the keys of the device it controls.
             pair: (shortcuts && !source.is_phone()).then_some((source, target)),
-            by_char: source.is_phone(),
             target,
             source_mods: BTreeSet::new(),
             target_mods: BTreeSet::new(),
@@ -594,24 +631,25 @@ impl Translator {
             }
             return;
         }
-        if self.by_char && !key.char.is_empty() {
-            // Ctrl+A is the key that types an A here, wherever that is.
-            let char = key.char.to_lowercase();
-            usage = (0x04..=0x38).find(|u| here.typed(*u, false) == char).unwrap_or(usage);
-        }
         if self.pair.is_some_and(|(from, to)| !from.uses_cmd() && to.uses_cmd())
             && key.char.is_empty()
         {
             usage = pad_move(usage);
         }
         let held = mods & (CTRL | SHIFT | ALT | GUI);
-        match self.shortcut(held, usage, here) {
+        let char = key.char.to_lowercase();
+        let known = meant(usage, &char).and_then(|usage| self.shortcut(held, usage, here));
+        match known {
             None => {
+                usage = key_here(usage, &char, here);
                 let base = self.base(here);
                 out.extend(self.hold(base, false));
             }
             Some((bits, to)) => {
-                usage = to;
+                usage = match char.is_empty() {
+                    true => to,
+                    false => key_here(to, &letter_at(to).unwrap_or_default(), here),
+                };
                 if usage == TAB && held & CTRL == 0 {
                     self.instead.retain(|(bit, _)| *bit != held & !SHIFT);
                     self.instead.push((held & !SHIFT, bits & !SHIFT));

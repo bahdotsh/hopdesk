@@ -12,9 +12,9 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use crate::gate::Event;
-use crate::keymap::{Here, Out, Translator};
+use crate::keymap::{Here, Out, Translator, PRINTED};
 use crate::layout::{nearest, Desk, Spot};
-use crate::wire::{Frame, LATEST_POINTER, LATEST_SCROLL, SCALE};
+use crate::wire::{Frame, ALT, CTRL, GUI, LATEST_POINTER, LATEST_SCROLL, SCALE};
 
 /// A bumped desk must not take control away: this many pixels, without a
 /// pause.
@@ -277,7 +277,13 @@ impl Session {
                 let (x, y) = self.totals();
                 host.reliable(&self.peer, &Frame::Button { session, x, y, button, down, mods });
             }
-            Event::Key(key) => {
+            Event::Key(mut key) => {
+                // What a shortcut's key has printed on it, so that it is found
+                // on a keyboard with another layout.
+                let shortcut = key.mods & (CTRL | ALT | GUI) != 0 && PRINTED.contains(&key.usage);
+                if key.down && shortcut && key.char.is_empty() && !key.dead {
+                    key.char = host.typed(key.usage, false);
+                }
                 let (x, y) = self.totals();
                 host.reliable(&self.peer, &Frame::Key { session, x, y, key });
             }
