@@ -2,11 +2,12 @@
 
 One keyboard and mouse for all your devices. Push the pointer off the edge of
 one screen and it lands on the next; typing and whatever you copied follow it.
-Mac and Windows, over your own network, with nothing in between.
+Mac, Windows and Linux, over your own network, with nothing in between. An
+Android phone can be the trackpad and keyboard for any of them.
 
 - Input is encrypted and goes straight from one computer to the other. Only
   devices you linked with a one-time code can send or receive it.
-- Cmd+C on one is Ctrl+C on the other, and typed text is right whatever the two
+- Cmd+C on a Mac is Ctrl+C on the others, and typed text is right whatever the two
   keyboard layouts are.
 - Copied text and pictures follow the pointer, up to 24 MB. Items a password
   manager marks as secret stay.
@@ -41,12 +42,41 @@ Keep `hopdesk.exe` and `hopdeskw.exe` from `target\release` together. The second
 is the same program without a console window. Let Windows allow it on private
 networks when the firewall asks.
 
+**Linux** (also CMake, a C compiler and the xkbcommon headers: on Debian and
+Ubuntu, `sudo apt install build-essential cmake clang libxkbcommon-dev`)
+
+```
+cargo build --release --locked -p hopdesk
+install -Dm755 target/release/hopdesk ~/.local/bin/hopdesk
+```
+
+It needs a keyring, as GNOME and KDE have, to keep its key in. On Wayland it
+needs GNOME 45 or KDE Plasma 6.1, or later. The desktop asks two questions the
+first time: whether hopdesk may capture input, and whether it may control the
+desktop. Allow both. On X11 it asks nothing. A firewall has to let hopdesk
+through; `--port` gives it a port that does not change.
+
+**Android** (8 or later; needs the Android SDK with NDK 29, Java 17,
+`rustup target add aarch64-linux-android` and `cargo install cargo-ndk`)
+
+```
+cd android && ./gradlew assembleDebug
+adb install app/build/outputs/apk/debug/app-debug.apk
+```
+
 ## Use
 
 1. The menu bar or tray icon opens the settings page, as does
    `hopdesk settings`. The first run opens it by itself.
 2. Press **Make a code** on one device and paste it on the other. Once is enough.
 3. Drag the screens to where they stand on your desk.
+
+On a phone, choose **Scan a link code** and point it at the code on the
+computer's settings page. Then tap a computer to control it. One finger moves
+the pointer, a tap clicks, two fingers scroll or right-click, and a tap followed
+by a finger that stays down drags. **Keyboard** types with the phone's own
+keyboard, in any language it has. Ctrl and the like stay held until the next key
+or click.
 
 `hopdesk --help` lists the rest. `hopdesk speedtest` measures your own network,
 and `hopdesk lock` keeps the pointer on this device, as for a game. On a Mac the
@@ -81,7 +111,26 @@ and on again so that it starts this one.
 - A lost connection is noticed after about 3 seconds. The hotkey does not wait.
 - Shortcuts go by the place of the key, so between a German and a US keyboard
   Ctrl+Z and Ctrl+Y trade places. Typed text is always right.
-- No Linux, and no dragging files between devices.
+- No dragging files between devices.
+
+- A phone controls computers but is not controlled. It lets go when its app is
+  not in front. Only text is copied to and from it, not pictures.
+- A device that is linked cannot use another code. To add one more, make the
+  code on a linked computer and use it on the new device.
+
+On Linux with Wayland, because the desktop allows no more:
+
+- Most desktops ask whether hopdesk may capture input each time it starts. GNOME
+  45 to 48 ask again when a device moves to another side of the screen.
+- hopdesk cannot see which program is in front, so Cmd+C from a Mac is Ctrl+C in
+  a terminal too. Use Ctrl+Shift+C there.
+- Using the keyboard or mouse of a computer that another one controls does not
+  take it back. Press the hotkey on the other.
+- A character that is not on the keyboard layout cannot be typed.
+- GNOME shows no tray icon without an extension. Use `hopdesk settings`.
+
+A device with a version from before Linux and phones were supported does not work
+properly with either. Update it.
 
 ## How it is made
 
@@ -91,10 +140,14 @@ and on again so that it starts this one.
 | `hopdesk-net` | finding, linking and reaching devices, on the Offline Protocol SDK |
 | `hopdesk-platform` | keyboard, mouse, screens and clipboard of each system, and a pretend one |
 | `hopdesk` | the app, its settings page and the command line |
+| `hopdesk-android` | the same app inside the Android one, whose screens are in `android/` |
 
 One thread moves input and never waits for the rest: not for encryption of
 messages, the clipboard, the disk or the settings page.
 
 `cargo test --workspace` runs everything, with real SDK engines and sockets on
 this computer and a pretend keyboard, mouse and screen.
-`scripts/check-windows.sh` type-checks the Windows code on a Mac.
+`scripts/check-windows.sh` type-checks the Windows code on a Mac. On Linux, run
+the tests with `xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"` in front, or
+those that need an X server are skipped. `./gradlew testDebugUnitTest` in
+`android/` tests what fingers do.

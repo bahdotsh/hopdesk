@@ -31,6 +31,7 @@ What is and is not possible:
 |---|---|---|
 | Mac | Yes | Yes, with Accessibility permission |
 | Windows | Yes | Yes, except programs running as administrator and the login and UAC screens |
+| Linux | Yes | Yes; on Wayland with GNOME 45, KDE Plasma 6.1 or later |
 | Android | Yes, as a trackpad and keyboard app | Mostly: an accessibility service for taps, a custom keyboard for typing |
 | iPhone | Yes, while the app is open | No: iOS lets no app drive others |
 
@@ -186,16 +187,23 @@ at login, installers. The settings page must reject requests from other sites
 (check Host and Origin, and require a token).
 - *Check:* a new user goes from install to a working setup in five minutes.
 
-**6. Android** as a trackpad and keyboard, then as a target. The SDK has the
-calls there but no channel driver, so the app writes one. Google Play makes
+**6. Android** as a trackpad and keyboard, then as a target. The first half is
+built, with the same Rust crates as the computers. Tried in an emulator with a
+pretend PC, not yet on a real phone. As a target, Google Play makes
 apps declare and justify an accessibility service, so approval is a risk.
 
-**7. iPhone** as a trackpad and keyboard. It also needs a driver.
+**7. iPhone** as a trackpad and keyboard. The Rust crates may serve here too. A
+web page on the SDK's browser binding is the other way: it needs a public HTTPS
+address, a new code each time hopdesk restarts, and has no real-time link.
 
 **8. No shared network.** The SDK sets up direct Wi-Fi between iPhone and
 Android, not for Mac or Windows. Research first.
 
-Not planned: Linux, file drag and drop, the Windows login and UAC screens.
+**9. Linux.** Built: Wayland through the desktop's portals, and X11. Tried on
+GNOME 48 and Xvfb in containers with made-up input, not yet on a real computer,
+nor on KDE.
+
+Not planned: file drag and drop, the Windows login and UAC screens.
 
 ## Ask the user before starting
 
