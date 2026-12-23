@@ -22,7 +22,7 @@ from typing import Any
 from . import wire
 from .clipboard import ClipboardSync
 from .config import Config, valid_places
-from .engine import Engine
+from .engine import Device, Engine
 from .keymap import TERMINALS, Translator
 from .layout import Desk, Monitor
 from .link import Links, local_address
@@ -503,7 +503,7 @@ class App:
                     "this": d.this_device,
                     "state": "connected" if d.this_device else self.links.state(d.address),
                 }
-                for d in self.engine.devices()
+                for d in self.engine.devices() or [Device(me, self.name, True)]
             ],
             "desk": {
                 device: {"place": desk.places[device], "monitors": desk.outline(device)}
