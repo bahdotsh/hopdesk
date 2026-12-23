@@ -1,0 +1,488 @@
+//! The thread that moves input. It owns the session, the real-time links and
+//! this device's pretend hands, so between a hook and a socket, or a socket
+//! and the pointer, nothing waits for anything else in the app.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use hopdesk_core::gate::Gate;
+use hopdesk_core::keymap::{is_terminal, Here, Translator};
+use hopdesk_core::layout::{Desk, Monitor};
+use hopdesk_core::session::{Host, Role, Session};
+use hopdesk_core::wire::{Frame, Hello, Os};
+use hopdesk_net::lan::Near;
+use hopdesk_net::{LinkEvent, Links, RealtimeSignal};
+use hopdesk_platform::{Inject, Platform};
+use mio::{Events, Poll, Token, Waker};
+
+use crate::lock;
+use crate::speedtest::{on_ping, Answer, SpeedTest};
+
+const WAKE: Token = Token(0);
+pub const LOCKED: &str = "the pointer is set to stay on this device";
+
+/// What the rest of the app asks of the thread.
+pub enum Do {
+    Near(Vec<Near>),
+    Signal(RealtimeSignal),
+    SignalFailed(String),
+    Linked(BTreeSet<String>),
+    Desk(Desk),
+    /// This device's monitors changed: tell the others.
+    Screens(Vec<Monitor>),
+    Keys(Keys),
+    CheckBlocked,
+    Release,
+    /// Lets go of everything, then says so.
+    End(SyncSender<()>),
+    EndLinks,
+    Speed(String, Duration, SyncSender<Answer>),
+    #[doc(hidden)]
+    Mute,
+    Stop,
+}
+
+/// The settings that matter while keys are on their way.
+#[derive(Clone, Default)]
+pub struct Keys {
+    pub shortcuts: bool,
+    pub terminals: Vec<String>,
+    pub locked: bool,
+}
+
+/// What the thread tells the rest of the app.
+pub enum Note {
+    Up(String),
+    Down(String),
+    Hello(String, Hello),
+    Crossed(String),
+    /// The thread is gone, and input is this device's again.
+    Failed,
+}
+
+/// Who has control, for anyone who wants to show it.
+#[derive(Clone)]
+pub struct Live {
+    pub role: Role,
+    pub peer: Option<String>,
+    pub notice: Option<String>,
+    pub up: BTreeSet<String>,
+    pub near: BTreeSet<String>,
+}
+
+pub struct Input {
+    todo: Sender<Do>,
+    waker: Arc<Waker>,
+    live: Arc<Mutex<Live>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// A way to ask, which may exist before the thread does.
+#[derive(Clone)]
+pub struct Asker(Sender<Do>, Arc<Waker>);
+
+impl Asker {
+    pub fn ask(&self, what: Do) {
+        if self.0.send(what).is_ok() {
+            if let Err(error) = self.1.wake() {
+                log::error!("the input thread was not woken: {error}");
+            }
+        }
+    }
+}
+
+/// What the thread starts from, made first so that events may queue.
+pub struct Seat {
+    poll: Poll,
+    waiting: Receiver<Do>,
+    pub asker: Asker,
+}
+
+impl Seat {
+    pub fn new() -> io::Result<Seat> {
+        let poll = Poll::new()?;
+        let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
+        let (todo, waiting) = mpsc::channel();
+        Ok(Seat { poll, waiting, asker: Asker(todo, waker) })
+    }
+}
+
+pub struct Start {
+    pub me: String,
+    pub name: String,
+    pub monitors: Vec<Monitor>,
+    pub desk: Desk,
+    pub keys: Keys,
+    pub gate: Arc<Gate>,
+    pub platform: Arc<dyn Platform>,
+    pub signals: hopdesk_net::node::Signaller,
+    pub notes: Box<dyn Fn(Note) + Send>,
+}
+
+/// The session's way to the world.
+struct Hands {
+    links: Links,
+    platform: Arc<dyn Platform>,
+    inject: Box<dyn Inject>,
+    gate: Arc<Gate>,
+    home: Arc<Mutex<(i32, i32)>>,
+    keys: Keys,
+    oses: HashMap<String, Os>,
+    /// What this thread holds down here, to let go of if it fails.
+    held: BTreeSet<u16>,
+    pressed: BTreeSet<u8>,
+    notes: Box<dyn Fn(Note) + Send>,
+    changed: bool,
+}
+
+impl Here for Hands {
+    fn typed(&self, usage: u16, shift: bool) -> String {
+        self.platform.typed(usage, shift)
+    }
+
+    fn in_terminal(&self) -> bool {
+        is_terminal(&self.platform.front_app(), &self.keys.terminals)
+    }
+}
+
+impl Host for Hands {
+    fn up(&self) -> Vec<String> {
+        self.links.up()
+    }
+
+    fn is_up(&self, peer: &str) -> bool {
+        self.links.is_up(peer)
+    }
+
+    fn reliable(&mut self, peer: &str, frame: &Frame) {
+        self.links.reliable(peer, frame);
+    }
+
+    fn latest(&mut self, peer: &str, key: u8, frame: &Frame) {
+        self.links.latest(peer, key, frame);
+    }
+
+    fn grab(&mut self) {
+        self.gate.set_remote(true);
+        self.platform.grab();
+    }
+
+    fn ungrab(&mut self, x: i32, y: i32) {
+        self.gate.set_remote(false);
+        self.platform.ungrab(x, y);
+    }
+
+    fn set_home(&mut self, x: i32, y: i32) {
+        *lock(&self.home) = (x, y);
+    }
+
+    fn watch(&mut self, watching: bool) {
+        self.gate.set_watching(watching);
+    }
+
+    fn move_to(&mut self, x: i32, y: i32) {
+        self.inject.move_to(x, y);
+    }
+
+    fn button(&mut self, button: u8, down: bool) {
+        if down {
+            self.pressed.insert(button);
+        } else {
+            self.pressed.remove(&button);
+        }
+        self.inject.button(button, down);
+    }
+
+    fn scroll(&mut self, dx: i32, dy: i32) {
+        self.inject.scroll(dx, dy);
+    }
+
+    fn key(&mut self, usage: u16, down: bool, repeat: bool) {
+        if down {
+            self.held.insert(usage);
+        } else {
+            self.held.remove(&usage);
+        }
+        self.inject.key(usage, down, repeat);
+    }
+
+    fn text(&mut self, text: &str) {
+        self.inject.text(text);
+    }
+
+    fn blocked(&self) -> Option<String> {
+        if self.keys.locked {
+            return Some(LOCKED.into());
+        }
+        self.platform.blocked()
+    }
+
+    fn translator(&self, peer: &str) -> Translator {
+        let here = self.platform.os();
+        let there = self.oses.get(peer).copied().unwrap_or(here);
+        Translator::new(there, here, self.keys.shortcuts)
+    }
+
+    fn crossed(&mut self, _from: &str, to: &str) {
+        (self.notes)(Note::Crossed(to.to_owned()));
+    }
+
+    fn changed(&mut self) {
+        self.changed = true;
+    }
+}
+
+struct Worker {
+    session: Session,
+    hands: Hands,
+    name: String,
+    monitors: Vec<Monitor>,
+    speed: Option<SpeedTest>,
+    live: Arc<Mutex<Live>>,
+    poll: Poll,
+    waiting: Receiver<Do>,
+}
+
+impl Input {
+    pub fn start(seat: Seat, start: Start) -> io::Result<Input> {
+        let Seat { poll, waiting, asker } = seat;
+        let live = Arc::new(Mutex::new(Live {
+            role: Role::Idle,
+            peer: None,
+            notice: None,
+            up: BTreeSet::new(),
+            near: BTreeSet::new(),
+        }));
+        let home = Arc::new(Mutex::new((0, 0)));
+        // The platform holds the gate, so the gate must not hold the platform.
+        let (platform, back) = (Arc::downgrade(&start.platform), home.clone());
+        let waker = asker.1.clone();
+        start.gate.set_monitors(start.monitors.clone());
+        start.gate.connect(
+            move || {
+                let _ = waker.wake();
+            },
+            move || {
+                if let Some(platform) = platform.upgrade() {
+                    let (x, y) = *lock(&back);
+                    platform.ungrab(x, y);
+                }
+            },
+        );
+        let registry = poll.registry().try_clone()?;
+        let shown = live.clone();
+        let thread = std::thread::Builder::new().name("input".into()).spawn(move || {
+            start.platform.hurry();
+            let mut worker = Worker {
+                session: Session::new(start.me.clone(), start.desk),
+                hands: Hands {
+                    links: Links::new(&start.me, registry, WAKE.0 + 1, start.signals),
+                    inject: start.platform.injector(),
+                    platform: start.platform,
+                    gate: start.gate,
+                    home,
+                    keys: start.keys,
+                    oses: HashMap::new(),
+                    held: BTreeSet::new(),
+                    pressed: BTreeSet::new(),
+                    notes: start.notes,
+                    changed: false,
+                },
+                name: start.name,
+                monitors: start.monitors,
+                speed: None,
+                live: shown,
+                poll,
+                waiting,
+            };
+            let run = std::panic::AssertUnwindSafe(|| worker.run());
+            let failed = !matches!(std::panic::catch_unwind(run), Ok(Ok(())));
+            if failed {
+                log::error!("the input thread failed");
+                worker.let_go();
+                (worker.hands.notes)(Note::Failed);
+            }
+        })?;
+        Ok(Input { todo: asker.0, waker: asker.1, live, thread: Mutex::new(Some(thread)) })
+    }
+
+    pub fn ask(&self, what: Do) {
+        Asker(self.todo.clone(), self.waker.clone()).ask(what);
+    }
+
+    /// Lets go of everything here and there, and gives that time to leave.
+    pub fn end(&self) {
+        let (done, wait) = mpsc::sync_channel(1);
+        self.ask(Do::End(done));
+        if wait.recv_timeout(Duration::from_millis(500)).is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn live(&self) -> Live {
+        lock(&self.live).clone()
+    }
+
+    /// Whose screen the pointer of this device is on.
+    pub fn controlling(&self) -> Option<String> {
+        let live = lock(&self.live);
+        live.peer.clone().filter(|_| live.role == Role::Controlling)
+    }
+
+    pub fn stop(&self) {
+        self.ask(Do::Stop);
+        if let Some(thread) = lock(&self.thread).take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Worker {
+    fn run(&mut self) -> io::Result<()> {
+        let mut events = Events::with_capacity(64);
+        loop {
+            let now = Instant::now();
+            let next = [self.hands.links.next_timeout(), self.speed.as_ref().map(SpeedTest::next)];
+            let wait = next.into_iter().flatten().min();
+            let wait = wait.map(|at| at.saturating_duration_since(now));
+            match self.poll.poll(&mut events, wait) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                done => done?,
+            }
+            for event in &events {
+                if event.token() != WAKE {
+                    self.hands.links.on_readable(event.token());
+                }
+            }
+            let now = Instant::now();
+            for event in self.hands.gate.clone().drain() {
+                self.session.on_local(event, now, &mut self.hands);
+            }
+            while let Ok(what) = self.waiting.try_recv() {
+                if matches!(what, Do::Stop) {
+                    self.session.end(&mut self.hands);
+                    self.hands.links.end_all();
+                    self.let_go();
+                    return Ok(());
+                }
+                self.act(what);
+            }
+            let now = Instant::now();
+            self.hands.links.tick(now);
+            if self.speed.as_mut().is_some_and(|test| test.tick(now, &mut self.hands.links)) {
+                self.speed = None;
+            }
+            while let Some(event) = self.hands.links.poll_event() {
+                self.on_link(event);
+            }
+            if std::mem::take(&mut self.hands.changed) {
+                let mut live = lock(&self.live);
+                live.role = self.session.role();
+                live.peer = self.session.peer().map(str::to_owned);
+                live.notice = self.session.notice().map(str::to_owned);
+            }
+        }
+    }
+
+    fn act(&mut self, what: Do) {
+        let hands = &mut self.hands;
+        match what {
+            Do::Near(near) => {
+                lock(&self.live).near = near.iter().map(|n| n.peer.clone()).collect();
+                hands.links.set_nearby(near);
+            }
+            Do::Signal(signal) => hands.links.on_signal(signal),
+            Do::SignalFailed(id) => hands.links.on_signal_failed(&id),
+            Do::Linked(linked) => hands.links.set_linked(linked),
+            Do::Desk(desk) => self.session.set_desk(desk, hands),
+            Do::Screens(monitors) => {
+                hands.gate.set_monitors(monitors.clone());
+                self.monitors = monitors;
+                for peer in self.hands.links.up() {
+                    self.say_hello(&peer);
+                }
+            }
+            Do::Keys(keys) => {
+                hands.keys = keys;
+                self.session.check_blocked(hands);
+            }
+            Do::CheckBlocked => self.session.check_blocked(hands),
+            Do::Release => self.session.release(None, hands),
+            Do::End(done) => {
+                self.session.end(hands);
+                let _ = done.send(());
+            }
+            Do::EndLinks => {
+                self.session.end(hands);
+                hands.links.end_all();
+            }
+            Do::Speed(peer, length, done) => {
+                if self.speed.is_some() {
+                    let _ = done.send(Err("a speed test is already running".into()));
+                } else if !hands.links.is_up(&peer) {
+                    let _ = done.send(Err("that device is not connected".into()));
+                } else {
+                    self.speed = Some(SpeedTest::new(peer, length, done));
+                }
+            }
+            Do::Mute => hands.links.mute(),
+            Do::Stop => {}
+        }
+    }
+
+    fn say_hello(&mut self, peer: &str) {
+        let hello = Hello {
+            os: self.hands.platform.os(),
+            name: self.name.chars().take(64).collect(),
+            session: self.session.claim().0,
+            monitors: self.monitors.iter().take(16).copied().collect(),
+        };
+        self.hands.links.reliable(peer, &Frame::Hello(hello));
+    }
+
+    fn on_link(&mut self, event: LinkEvent) {
+        match event {
+            LinkEvent::Up(peer) => {
+                lock(&self.live).up.insert(peer.clone());
+                self.say_hello(&peer);
+                (self.hands.notes)(Note::Up(peer));
+            }
+            LinkEvent::Down(peer, _) => {
+                lock(&self.live).up.remove(&peer);
+                self.session.on_down(&peer, &mut self.hands);
+                self.hands.oses.remove(&peer);
+                (self.hands.notes)(Note::Down(peer));
+            }
+            LinkEvent::Frame(peer, Frame::Ping { echo, reliable, n, stamp }) => {
+                let ping = (echo, reliable, n, stamp);
+                on_ping(self.speed.as_mut(), &mut self.hands.links, &peer, ping);
+            }
+            LinkEvent::Frame(peer, frame) => {
+                if let Frame::Hello(hello) = &frame {
+                    self.hands.oses.insert(peer.clone(), hello.os);
+                    (self.hands.notes)(Note::Hello(peer.clone(), hello.clone()));
+                }
+                self.session.on_frame(&peer, frame, &mut self.hands);
+            }
+        }
+    }
+
+    /// Whatever happened, nothing stays held here and input is ours again.
+    fn let_go(&mut self) {
+        for usage in std::mem::take(&mut self.hands.held) {
+            self.hands.inject.key(usage, false, false);
+        }
+        for button in std::mem::take(&mut self.hands.pressed) {
+            self.hands.inject.button(button, false);
+        }
+        self.hands.gate.set_watching(false);
+        if self.hands.gate.remote() {
+            let (x, y) = *lock(&self.hands.home);
+            self.hands.ungrab(x, y);
+        }
+    }
+}

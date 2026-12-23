@@ -1,0 +1,44 @@
+[package]
+name = "hopdesk"
+description = "One keyboard and mouse for all your devices, over your own network"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+default-run = "hopdesk"
+
+[dependencies]
+base64 = "0.22"
+ctrlc = { version = "3.5", features = ["termination"] }
+getrandom = "0.3"
+hopdesk-core = { workspace = true }
+hopdesk-net = { workspace = true }
+hopdesk-platform = { workspace = true }
+if-addrs = "0.15"
+lexopt = "0.3"
+log = { workspace = true }
+mio = { workspace = true }
+serde_json = { workspace = true }
+tiny_http = { version = "0.12", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

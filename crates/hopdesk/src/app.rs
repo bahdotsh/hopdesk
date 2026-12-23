@@ -1,0 +1,747 @@
+//! The background process: joins the engine, the input thread and the
+//! computer.
+//!
+//! The main thread belongs to the platform (AppKit, or a Windows message
+//! loop). Input has a thread of its own, in [`crate::input`]. What is here may
+//! wait: it follows the devices, their screens and their places.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use hopdesk_core::gate::{Gate, HOTKEY};
+use hopdesk_core::layout::{Desk, Monitor, Places};
+use hopdesk_core::session::Role;
+use hopdesk_core::wire::Hello;
+use hopdesk_net::lan::PeerEntry;
+use hopdesk_net::{short, Device, Event, Node, Settings};
+use hopdesk_platform::{Clip, Clipboard, Platform, Shell};
+use serde_json::{json, Value};
+
+use crate::clips::{self, Clips, Job};
+use crate::config::{make_private_dir, valid_places, Config};
+use crate::input::{Do, Input, Keys, Live, Note, Seat, Start, LOCKED};
+use crate::{lock, os};
+
+const POLL: Duration = Duration::from_millis(500);
+/// A wall-clock jump this long between two polls means the computer slept.
+const SLEPT: Duration = Duration::from_secs(10);
+const CODE_LIFE: Duration = Duration::from_secs(600);
+/// How long to wait before each try to join a network again.
+const RETRY: [u64; 5] = [0, 2, 5, 10, 20];
+
+pub struct Options {
+    pub platform: Arc<dyn Platform>,
+    pub gate: Arc<Gate>,
+    pub root: PathBuf,
+    pub key: [u8; 32],
+    pub profile: String,
+    pub name: String,
+    pub listen: SocketAddr,
+    pub peers: Vec<PeerEntry>,
+    pub discovery: bool,
+}
+
+enum Msg {
+    Net(Event),
+    Input(Note),
+    Wake,
+    Stop,
+}
+
+/// What the settings page shows, and the menu.
+struct State {
+    config: Config,
+    monitors: Vec<Monitor>,
+    hellos: HashMap<String, Hello>,
+    permission: Option<String>,
+    /// Why input cannot come or go right now, here and on other devices.
+    blocked: Option<String>,
+    blocked_there: HashMap<String, String>,
+    code: Option<(String, SystemTime)>,
+    link_result: Option<Result<(), String>>,
+}
+
+pub struct App {
+    platform: Arc<dyn Platform>,
+    node: Node,
+    input: Input,
+    clips: Sender<Job>,
+    state: Mutex<State>,
+    todo: Sender<Msg>,
+    name: String,
+    root: PathBuf,
+    url: OnceLock<String>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    failed: OnceLock<()>,
+}
+
+/// Every linked device whose screens are known, connected or not, after this
+/// one.
+fn screens(me: &str, state: &State, linked: &[Device]) -> Vec<(String, Vec<Monitor>)> {
+    let mine = match state.monitors.is_empty() {
+        true => vec![Monitor::new(0, 0, 1280, 800, 1.0)],
+        false => state.monitors.clone(),
+    };
+    let others = state
+        .config
+        .screens
+        .iter()
+        .filter(|(device, _)| *device != me && linked.iter().any(|d| d.address == **device));
+    let others = others.map(|(device, list)| (device.clone(), list.clone()));
+    [(me.to_owned(), mine)].into_iter().chain(others).collect()
+}
+
+impl App {
+    pub fn start(options: Options) -> io::Result<Arc<App>> {
+        let Options { platform, gate, root, key, profile, name, listen, peers, discovery } =
+            options;
+        make_private_dir(&root)?;
+        let config = Config::load(&root.join("config.json"));
+        let seat = Seat::new()?;
+        let (todo, waiting) = mpsc::channel();
+        let (asker, tell) = (seat.asker.clone(), todo.clone());
+        let node = Node::start(
+            Settings {
+                profile,
+                root: root.clone(),
+                key,
+                name: name.clone(),
+                listen,
+                peers,
+                discovery,
+            },
+            Arc::new(move |event| match event {
+                Event::Nearby(near) => asker.ask(Do::Near(near)),
+                Event::Signal(signal) => asker.ask(Do::Signal(signal)),
+                Event::SignalFailed(id) => asker.ask(Do::SignalFailed(id)),
+                event => {
+                    let _ = tell.send(Msg::Net(event));
+                }
+            }),
+        )?;
+        let me = node.address().to_owned();
+        let state = State {
+            monitors: platform.monitors(),
+            config,
+            hellos: HashMap::new(),
+            permission: None,
+            blocked: None,
+            blocked_there: HashMap::new(),
+            code: None,
+            link_result: None,
+        };
+        let notes = todo.clone();
+        let input = Input::start(
+            seat,
+            Start {
+                desk: live_desk(&me, &state, &node.devices()),
+                me,
+                name: name.clone(),
+                monitors: state.monitors.clone(),
+                keys: keys(&state.config),
+                gate,
+                platform: platform.clone(),
+                signals: node.signaller(),
+                notes: Box::new(move |note| {
+                    let _ = notes.send(Msg::Input(note));
+                }),
+            },
+        )?;
+        let (clips, jobs) = mpsc::channel();
+        let enabled = state.config.clipboard;
+        let app = Arc::new(App {
+            platform,
+            node,
+            input,
+            clips,
+            state: Mutex::new(state),
+            todo,
+            name,
+            root,
+            url: OnceLock::new(),
+            threads: Mutex::default(),
+            failed: OnceLock::new(),
+        });
+        let (sender, asked) = (app.clone(), app.clone());
+        let sync = Clips::new(
+            app.platform.clipboard(),
+            enabled,
+            Box::new(move |peer, body| sender.node.send(peer, body)),
+            Box::new(move || asked.input.controlling()),
+        );
+        let working = app.clone();
+        let spawn = |name: &str, work: Box<dyn FnOnce() + Send>| {
+            std::thread::Builder::new().name(name.into()).spawn(work)
+        };
+        *lock(&app.threads) = vec![
+            spawn("clipboard", Box::new(move || sync.run(&jobs)))?,
+            spawn("app", Box::new(move || working.work(&waiting)))?,
+        ];
+        app.follow_devices();
+        app.try_capture();
+        Ok(app)
+    }
+
+    /// Lets go of everything, then of the network, so the releases leave.
+    pub fn stop(&self) {
+        self.input.end();
+        self.input.stop();
+        self.platform.stop_capture();
+        let _ = self.todo.send(Msg::Stop);
+        let _ = self.clips.send(Job::Stop);
+        for thread in std::mem::take(&mut *lock(&self.threads)) {
+            if thread.join().is_err() {
+                log::error!("a thread failed");
+            }
+        }
+    }
+
+    pub fn address(&self) -> &str {
+        self.node.address()
+    }
+
+    pub fn listen_port(&self) -> Option<u16> {
+        self.node.listen_port()
+    }
+
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    pub fn live(&self) -> Live {
+        self.input.live()
+    }
+
+    /// Whether it ended because something in it broke.
+    pub fn failed(&self) -> bool {
+        self.failed.get().is_some()
+    }
+
+    pub fn set_url(&self, url: String) {
+        let _ = self.url.set(url);
+    }
+
+    #[doc(hidden)]
+    pub fn mute(&self) {
+        self.input.ask(Do::Mute);
+    }
+
+    fn work(&self, waiting: &Receiver<Msg>) {
+        let mut network = local_addresses();
+        let mut settled = network.clone();
+        let (mut last, mut woke) = (SystemTime::now(), None::<Instant>);
+        let mut retry: Option<(usize, Instant)> = None;
+        let mut next = Instant::now() + POLL;
+        let mut count = 0u32;
+        loop {
+            let due = retry.map_or(next, |(_, at)| at.min(next));
+            match waiting.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                Ok(Msg::Net(event)) => self.on_net(event),
+                Ok(Msg::Input(note)) => self.on_note(note),
+                Ok(Msg::Wake) => {
+                    // The system may say so and the clock may show it: act once.
+                    if woke.is_none_or(|at| at.elapsed() > SLEPT) {
+                        woke = Some(Instant::now());
+                        log::info!("reconnecting: the computer woke");
+                        self.input.ask(Do::EndLinks);
+                        retry = Some((0, Instant::now()));
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let now = Instant::now();
+            if let Some((tries, at)) = retry.filter(|(_, at)| *at <= now) {
+                retry = match self.node.restart_network() {
+                    Ok(()) => None,
+                    Err(error) => {
+                        log::info!("the network is not ready: {error}");
+                        let wait = RETRY[(tries + 1).min(RETRY.len() - 1)];
+                        Some((tries + 1, at + Duration::from_secs(wait)))
+                    }
+                };
+            }
+            if Instant::now() < next {
+                continue;
+            }
+            next = Instant::now() + POLL;
+            let clock = SystemTime::now();
+            if clock.duration_since(last).is_ok_and(|gap| gap > SLEPT) {
+                let _ = self.todo.send(Msg::Wake);
+            }
+            last = clock;
+            self.look_blocked();
+            count += 1;
+            if !count.is_multiple_of(4) {
+                continue;
+            }
+            self.try_capture();
+            self.look_monitors();
+            // Two readings that agree: an address goes and comes as Wi-Fi roams.
+            let seen = local_addresses();
+            if seen == network && seen != settled {
+                settled.clone_from(&seen);
+                log::info!("reconnecting: the network changed");
+                self.input.ask(Do::EndLinks);
+                retry = Some((0, Instant::now()));
+            }
+            network = seen;
+        }
+    }
+
+    fn look_blocked(&self) {
+        let why = self.platform.blocked();
+        if why.is_some() {
+            self.input.ask(Do::CheckBlocked);
+        }
+        let changed = std::mem::replace(&mut lock(&self.state).blocked, why.clone()) != why;
+        if changed {
+            for peer in self.input.live().up {
+                self.send(&peer, json!({ "t": "blocked", "why": why.as_deref().unwrap_or("") }));
+            }
+        }
+    }
+
+    fn look_monitors(&self) {
+        let monitors = self.platform.monitors();
+        let mut state = lock(&self.state);
+        if monitors.is_empty() || monitors == state.monitors {
+            return;
+        }
+        state.monitors.clone_from(&monitors);
+        self.input.ask(Do::Screens(monitors));
+        self.rebuild(&state);
+    }
+
+    fn try_capture(&self) {
+        let missing = self.platform.permission();
+        let missing = missing.or_else(|| self.platform.start_capture().err());
+        lock(&self.state).permission = missing;
+    }
+
+    // -- events -------------------------------------------------------------
+
+    fn on_net(&self, event: Event) {
+        match event {
+            Event::Devices => self.follow_devices(),
+            Event::Linked(_) => {
+                log::info!("linked");
+                let mut state = lock(&self.state);
+                state.code = None;
+                state.link_result = Some(Ok(()));
+                drop(state);
+                self.follow_devices();
+            }
+            Event::Refused { reason, .. } => {
+                lock(&self.state).link_result = Some(Err(refused(&reason)));
+            }
+            Event::Message { peer, body } => {
+                if clips::route(&self.clips, &peer, &body) {
+                    return;
+                }
+                match body["t"].as_str() {
+                    Some("desk") => self.on_places(&body),
+                    Some("blocked") => {
+                        let why = body["why"].as_str().unwrap_or_default();
+                        let mut state = lock(&self.state);
+                        if why.is_empty() {
+                            state.blocked_there.remove(&peer);
+                        } else {
+                            state.blocked_there.insert(peer, cut(why, 240));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Nearby(_) | Event::Signal(_) | Event::SignalFailed(_) => {}
+        }
+    }
+
+    fn follow_devices(&self) {
+        let devices = self.node.devices();
+        let others = devices.iter().filter(|d| !d.this_device);
+        self.input.ask(Do::Linked(others.map(|d| d.address.clone()).collect()));
+        self.rebuild(&lock(&self.state));
+    }
+
+    fn on_note(&self, note: Note) {
+        match note {
+            Note::Up(peer) => {
+                let _ = self.clips.send(Job::Forget(peer.clone()));
+                self.send(&peer, json!({ "t": "able", "parts": 1 }));
+                let state = lock(&self.state);
+                let (places, why) = (places_body(&state.config), state.blocked.clone());
+                drop(state);
+                if let Some(body) = places {
+                    self.send(&peer, body);
+                }
+                if let Some(why) = why {
+                    self.send(&peer, json!({ "t": "blocked", "why": why }));
+                }
+            }
+            Note::Down(peer) => {
+                let mut state = lock(&self.state);
+                state.hellos.remove(&peer);
+                state.blocked_there.remove(&peer);
+                self.rebuild(&state);
+            }
+            Note::Hello(peer, hello) => {
+                let mut state = lock(&self.state);
+                if state.config.screens.get(&peer) != Some(&hello.monitors) {
+                    state.config.screens.insert(peer.clone(), hello.monitors.clone());
+                    self.save(&state.config);
+                }
+                state.hellos.insert(peer, hello);
+                self.place_new(&mut state);
+                self.rebuild(&state);
+            }
+            Note::Crossed(to) => {
+                if to != self.node.address() {
+                    let _ = self.clips.send(Job::Offer(to));
+                }
+            }
+            Note::Failed => {
+                let _ = self.failed.set(());
+                self.platform.quit();
+            }
+        }
+    }
+
+    fn send(&self, peer: &str, body: Value) {
+        if let Err(error) = self.node.send(peer, body) {
+            log::info!("a message to {} was not sent: {error}", short(peer));
+        }
+    }
+
+    // -- the arrangement ----------------------------------------------------
+
+    fn full_desk(&self, state: &State) -> Desk {
+        let screens = screens(self.node.address(), state, &self.node.devices());
+        Desk::new(&screens, &state.config.places)
+    }
+
+    fn rebuild(&self, state: &State) {
+        let desk = live_desk(self.node.address(), state, &self.node.devices());
+        self.input.ask(Do::Desk(desk));
+    }
+
+    /// Places a device nobody has placed. Of two devices, the one with the
+    /// lower address does it, or each would put the other on its right.
+    fn place_new(&self, state: &mut State) {
+        let (me, places) = (self.node.address(), &state.config.places);
+        let new = |p: &String| (!places.contains_key(p) || !places.contains_key(me)) && *me < **p;
+        if state.hellos.keys().any(new) {
+            let desk = self.full_desk(state);
+            let places = desk.names().filter_map(|d| Some((d.to_owned(), desk.place(d)?)));
+            self.arrange(state, places.collect());
+        }
+    }
+
+    fn arrange(&self, state: &mut State, places: Places) {
+        state.config.places.extend(places);
+        state.config.revision += 1;
+        self.node.address().clone_into(&mut state.config.revised_by);
+        self.save(&state.config);
+        self.rebuild(state);
+        if let Some(body) = places_body(&state.config) {
+            for peer in self.input.live().up {
+                self.send(&peer, body.clone());
+            }
+        }
+    }
+
+    fn on_places(&self, body: &Value) {
+        let (Some(places), Some(rev), Some(by)) =
+            (valid_places(&body["places"]), body["rev"].as_i64(), body["by"].as_str())
+        else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        let config = &mut state.config;
+        // The bound keeps one mad number from ending every later change.
+        if (rev, by) <= (config.revision, config.revised_by.as_str()) || rev > i64::MAX / 2 {
+            return;
+        }
+        (config.places, config.revision, config.revised_by) = (places, rev, by.to_owned());
+        self.place_new(&mut state);
+        self.save(&state.config);
+        self.rebuild(&state);
+    }
+
+    fn save(&self, config: &Config) {
+        if let Err(error) = config.save(&self.root.join("config.json")) {
+            log::warn!("settings were not saved: {error}");
+        }
+    }
+
+    // -- for the settings page ----------------------------------------------
+
+    pub fn new_code(&self) -> Result<String, String> {
+        let code = self.node.create_link_code()?;
+        let mut state = lock(&self.state);
+        state.link_result = None;
+        state.code = Some((code.clone(), SystemTime::now() + CODE_LIFE));
+        Ok(code)
+    }
+
+    pub fn use_code(&self, code: &str) -> Result<(), String> {
+        lock(&self.state).link_result = None;
+        self.node.link_with_code(code).map(|_| ())
+    }
+
+    pub fn unlink(&self, address: &str) -> Result<(), String> {
+        self.node.unlink(address)?;
+        let mut state = lock(&self.state);
+        state.config.places.remove(address);
+        state.config.screens.remove(address);
+        self.save(&state.config);
+        drop(state);
+        self.follow_devices();
+        Ok(())
+    }
+
+    pub fn set_places(&self, places: &Value) -> Result<(), String> {
+        let places = valid_places(places).ok_or("that is not an arrangement")?;
+        self.arrange(&mut lock(&self.state), places);
+        Ok(())
+    }
+
+    pub fn change_settings(&self, values: &Value) {
+        let mut state = lock(&self.state);
+        let config = &mut state.config;
+        for (name, setting) in [
+            ("clipboard", &mut config.clipboard),
+            ("shortcuts", &mut config.shortcuts),
+            ("locked", &mut config.locked),
+        ] {
+            if let Some(on) = values[name].as_bool() {
+                *setting = on;
+            }
+        }
+        if let Some(list) = values["terminals"].as_array().filter(|list| list.len() <= 100) {
+            let names = list.iter().filter_map(Value::as_str).map(|t| t.trim().to_lowercase());
+            config.terminals = names.filter(|t| !t.is_empty()).map(|t| cut(&t, 200)).collect();
+        }
+        let _ = self.clips.send(Job::Enable(config.clipboard));
+        self.input.ask(Do::Keys(keys(config)));
+        self.save(config);
+    }
+
+    pub fn ask_permission(&self) {
+        self.platform.ask_permission();
+    }
+
+    /// Takes as long as the test does.
+    pub fn speedtest(&self, address: &str, seconds: f64) -> Result<Value, String> {
+        let length = Duration::from_secs_f64(seconds.clamp(1.0, 60.0));
+        let (done, answer) = mpsc::sync_channel(1);
+        self.input.ask(Do::Speed(address.to_owned(), length, done));
+        answer.recv().unwrap_or_else(|_| Err("hopdesk stopped".into()))
+    }
+
+    fn device_name(&self, state: &State, address: &str) -> String {
+        if let Some(hello) = state.hellos.get(address) {
+            return hello.name.clone();
+        }
+        let device = self.node.devices().into_iter().find(|d| d.address == address);
+        device.map_or_else(|| short(address).to_owned(), |d| d.name)
+    }
+
+    pub fn state(&self) -> Value {
+        let (me, live, status) = (self.node.address(), self.input.live(), self.status_line());
+        let mut state = lock(&self.state);
+        state.code.take_if(|(_, until)| *until < SystemTime::now());
+        let state = &*state;
+        let mut devices = self.node.devices();
+        if devices.is_empty() {
+            let name = self.name.clone();
+            devices.push(Device { address: me.to_owned(), name, this_device: true });
+        }
+        let devices = devices.iter().map(|d| {
+            let (name, how) = if d.this_device {
+                (self.name.clone(), "connected")
+            } else if live.up.contains(&d.address) {
+                (self.device_name(state, &d.address), "connected")
+            } else if live.near.contains(&d.address) {
+                (self.device_name(state, &d.address), "connecting")
+            } else {
+                (self.device_name(state, &d.address), "offline")
+            };
+            json!({ "address": d.address, "name": name, "this": d.this_device, "state": how })
+        });
+        let desk = self.full_desk(state);
+        let screens: BTreeMap<&str, Value> = desk
+            .names()
+            .map(|d| (d, json!({ "place": desk.place(d), "monitors": desk.outline(d) })))
+            .collect();
+        let role = match live.role {
+            Role::Idle => "idle",
+            Role::Controlling => "controlling",
+            Role::Controlled => "controlled",
+        };
+        let result = state.link_result.as_ref().map(|result| match result {
+            Ok(()) => json!({ "ok": "yes", "reason": "" }),
+            Err(why) => json!({ "ok": "", "reason": why }),
+        });
+        let code = state.code.as_ref().map(|(text, until)| {
+            let until = until.duration_since(UNIX_EPOCH).unwrap_or_default();
+            json!({ "text": text, "expires": until.as_secs_f64() })
+        });
+        json!({
+            "me": me,
+            "os": self.platform.os().name(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "hotkey": HOTKEY,
+            "role": role,
+            "peer": live.peer,
+            "notice": live.notice,
+            "status": status,
+            "permission": state.permission,
+            "nearby": live.near.len(),
+            "code": code,
+            "link_result": result,
+            "devices": devices.collect::<Value>(),
+            "desk": screens,
+            "settings": {
+                "clipboard": state.config.clipboard,
+                "shortcuts": state.config.shortcuts,
+                "locked": state.config.locked,
+                "terminals": state.config.terminals,
+            },
+            "autostart": os::autostart::enabled(),
+            "virtual": self.pretend(),
+        })
+    }
+
+    fn pretend(&self) -> Option<Value> {
+        let fake = self.platform.fake()?;
+        let (seen, screen) = (fake.seen(), *fake.monitors().first()?);
+        let clip = match fake.board.read() {
+            Some(Clip::Text(text)) => text,
+            Some(Clip::Png(png)) => format!("a picture of {} bytes", png.len()),
+            None => String::new(),
+        };
+        Some(json!({
+            "w": screen.w,
+            "h": screen.h,
+            "x": seen.pointer.0,
+            "y": seen.pointer.1,
+            "buttons": seen.buttons,
+            "keys": seen.keys.len(),
+            "scrolled": seen.scrolled,
+            "text": seen.screen,
+            "clipboard": clip,
+        }))
+    }
+}
+
+/// What the pointer can reach: devices that are connected and placed.
+fn live_desk(me: &str, state: &State, linked: &[Device]) -> Desk {
+    let mut places = state.config.places.clone();
+    places.entry(me.to_owned()).or_insert((0.0, 0.0));
+    let mut screens = screens(me, state, linked);
+    screens.retain(|(d, _)| d == me || (state.hellos.contains_key(d) && places.contains_key(d)));
+    Desk::new(&screens, &places)
+}
+
+fn keys(config: &Config) -> Keys {
+    Keys { shortcuts: config.shortcuts, terminals: config.terminals.clone(), locked: config.locked }
+}
+
+fn places_body(config: &Config) -> Option<Value> {
+    let Config { places, revision, revised_by, .. } = config;
+    (*revision > 0)
+        .then(|| json!({ "t": "desk", "rev": revision, "by": revised_by, "places": places }))
+}
+
+fn cut(text: &str, most: usize) -> String {
+    text.chars().take(most).collect()
+}
+
+/// Which addresses this computer has. The newer kind comes and goes by itself,
+/// so it says nothing about a change of network.
+fn local_addresses() -> BTreeSet<std::net::IpAddr> {
+    let all = if_addrs::get_if_addrs().unwrap_or_default();
+    all.iter().map(if_addrs::Interface::ip).filter(|ip| ip.is_ipv4()).collect()
+}
+
+fn refused(reason: &str) -> String {
+    match reason {
+        "refused_by_device" => {
+            "The other device refused that code. Make a new one there and try again."
+        }
+        "expired" => "That code has expired. Make a new one.",
+        "already_used" => "That code was already used. Make a new one.",
+        "wrong_secret" => "A device tried a code this one did not make.",
+        "already_linked" => {
+            "That device is already linked to other devices. Unlink it there first."
+        }
+        "space_full" => "Sixteen devices are linked, which is the most there can be.",
+        other => other,
+    }
+    .to_owned()
+}
+
+impl Shell for App {
+    fn status_line(&self) -> String {
+        let live = self.input.live();
+        let state = lock(&self.state);
+        if state.permission.is_some() {
+            return "Needs permission: open Settings".into();
+        }
+        let controlling = live.peer.as_deref().filter(|_| live.role == Role::Controlling);
+        if let Some(peer) = controlling {
+            let name = self.device_name(&state, peer);
+            return match state.blocked_there.get(peer) {
+                Some(why) => cut(&format!("{name}: {why}"), 240),
+                None => format!("Controlling {name}"),
+            };
+        }
+        if let Some(why) = &state.blocked {
+            return why.clone();
+        }
+        if let Some(peer) = &live.peer {
+            return format!("Controlled by {}", self.device_name(&state, peer));
+        }
+        if state.config.locked {
+            return format!("Here: {LOCKED}");
+        }
+        if let Some(notice) = live.notice.filter(|notice| notice != LOCKED) {
+            return cut(&format!("Here: {notice}"), 120);
+        }
+        match live.up.len() {
+            0 => "No device connected".into(),
+            1 => "1 device connected".into(),
+            n => format!("{n} devices connected"),
+        }
+    }
+
+    fn bring_back(&self) {
+        self.input.ask(Do::Release);
+    }
+
+    fn open_settings(&self) {
+        if let Some(url) = self.url.get().cloned() {
+            std::thread::spawn(move || os::open_url(&url));
+        }
+    }
+
+    fn quit(&self) {
+        self.platform.quit();
+    }
+
+    /// Returns once everything is let go of, for the computer may stop next.
+    fn on_sleep(&self) {
+        self.input.end();
+    }
+
+    fn on_wake(&self) {
+        let _ = self.todo.send(Msg::Wake);
+    }
+}

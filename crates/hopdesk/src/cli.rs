@@ -1,0 +1,439 @@
+//! The command line. `run` is the app; the rest talk to a running one.
+
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpStream};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hopdesk_core::gate::Gate;
+use hopdesk_core::layout::Monitor;
+use hopdesk_core::wire::Os;
+use hopdesk_net::lan::PeerEntry;
+use hopdesk_platform::fake::Fake;
+use hopdesk_platform::{Platform, Shell};
+use lexopt::prelude::*;
+use serde_json::json;
+
+use crate::app::{App, Options};
+use crate::config::{data_dir, make_private_dir};
+use crate::web::{Web, TOKEN_HEADER};
+use crate::{logfile, os};
+
+const HELP: &str = "\
+One keyboard and mouse for all your devices.
+
+Usage: hopdesk [--profile NAME] [COMMAND]
+
+  run                  run the app (the default)
+      --name NAME        what other devices call this one
+      --background       do not open the settings page, even the first time
+      --peer HOST:PORT   reach a device where discovery does not; may repeat
+      --port PORT        listen on this port, as for a firewall rule
+      --virtual          be a pretend computer, shown on its settings page, to
+                         try hopdesk on one machine
+      --virtual-os OS    windows (the default) or macos
+      --verbose          say more in the log
+  settings             open the settings page
+  status               show the devices and who has control
+  code                 make a code that links another device
+  link CODE            link this device with a code from another
+  unlink DEVICE        unlink a device
+  lock | unlock        keep the pointer on this device, or let it go again
+  back                 bring the pointer back to this device
+  speedtest [DEVICE]   measure round trips to a connected device
+      --seconds N        for this long (10)
+  quit                 stop the running app
+
+  --profile NAME       a separate identity and settings
+  --version, --help
+";
+
+struct Args {
+    profile: String,
+    command: String,
+    word: Option<String>,
+    name: Option<String>,
+    peers: Vec<PeerEntry>,
+    port: u16,
+    pretend: bool,
+    pretend_os: Os,
+    verbose: bool,
+    background: bool,
+    seconds: f64,
+}
+
+/// `Ok(None)` when help or the version was asked for and has been printed.
+fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Args>, String> {
+    let mut out = Args {
+        profile: "default".into(),
+        command: String::new(),
+        word: None,
+        name: None,
+        peers: Vec::new(),
+        port: 0,
+        pretend: false,
+        pretend_os: Os::Windows,
+        verbose: false,
+        background: false,
+        seconds: 10.0,
+    };
+    let mut parser = lexopt::Parser::from_iter(args);
+    let text = |e: lexopt::Error| e.to_string();
+    let value = |parser: &mut lexopt::Parser| {
+        let value = parser.value().map_err(text)?;
+        value.string().map_err(text)
+    };
+    while let Some(arg) = parser.next().map_err(text)? {
+        match arg {
+            Long("help") | Short('h') => {
+                print!("{HELP}");
+                return Ok(None);
+            }
+            Long("version") | Short('V') => {
+                println!("hopdesk {}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            Long("profile") => {
+                out.profile = value(&mut parser)?;
+                let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+                if !out.profile.contains(|c: char| c.is_ascii_alphanumeric())
+                    || !out.profile.chars().all(plain)
+                {
+                    return Err("a profile name is letters, digits, '-', '_' and '.'".into());
+                }
+            }
+            Long("name") => out.name = Some(value(&mut parser)?),
+            Long("peer") => {
+                let entry = PeerEntry::parse(&value(&mut parser)?).map_err(|e| e.to_string())?;
+                out.peers.push(entry);
+            }
+            Long("port") => {
+                out.port = value(&mut parser)?.parse().map_err(|_| "a port is a number")?
+            }
+            Long("virtual") => out.pretend = true,
+            Long("virtual-os") => {
+                out.pretend_os =
+                    Os::from_name(&value(&mut parser)?).ok_or("it is windows or macos")?;
+            }
+            Long("verbose") => out.verbose = true,
+            Long("background") => out.background = true,
+            Long("seconds") => {
+                out.seconds =
+                    value(&mut parser)?.parse().map_err(|_| "--seconds takes a number")?;
+            }
+            Value(word) if out.command.is_empty() => out.command = word.string().map_err(text)?,
+            Value(word) if out.word.is_none() => out.word = Some(word.string().map_err(text)?),
+            other => return Err(other.unexpected().to_string()),
+        }
+    }
+    Ok(Some(out))
+}
+
+pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let done = match parse(args) {
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("{why}\nTry: hopdesk --help");
+            return ExitCode::from(2);
+        }
+        Ok(Some(args)) if matches!(args.command.as_str(), "" | "run") => run(args),
+        Ok(Some(args)) => ask(&args),
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            log::error!("{why}");
+            if log::max_level() == log::LevelFilter::Off {
+                eprintln!("{why}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn host_name() -> Option<String> {
+    let name = if cfg!(windows) {
+        std::env::var("COMPUTERNAME").ok()?
+    } else {
+        // What the user called this Mac, else its name on the network.
+        let ask = |command: &str, args: &[&str]| {
+            let out = std::process::Command::new(command).args(args).output().ok()?;
+            let name = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+            (out.status.success() && !name.is_empty()).then_some(name)
+        };
+        ask("/usr/sbin/scutil", &["--get", "ComputerName"]).or_else(|| ask("hostname", &[]))?
+    };
+    Some(name.trim_end_matches(".local").to_owned()).filter(|n| !n.is_empty())
+}
+
+fn native(gate: Arc<Gate>) -> Result<Arc<dyn Platform>, String> {
+    #[cfg(any(target_os = "macos", windows))]
+    return Ok(hopdesk_platform::native(gate));
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        drop(gate);
+        Err("hopdesk runs on macOS and Windows; try --virtual here".into())
+    }
+}
+
+fn run(args: Args) -> Result<(), String> {
+    let text = |e: std::io::Error| e.to_string();
+    let profile = match args.profile.as_str() {
+        "default" if args.pretend => "virtual".to_owned(),
+        _ => args.profile,
+    };
+    let root = data_dir(&profile).map_err(text)?;
+    if let Ok(client) = Client::new(&profile) {
+        if client.call(None).is_ok() {
+            eprintln!("hopdesk is already running. This is its settings page.");
+            if !args.background {
+                os::open_url(&client.page());
+            }
+            return Ok(());
+        }
+    }
+    make_private_dir(&root).map_err(text)?;
+    logfile::start(&root, args.verbose);
+    let first = !root.join("config.json").exists();
+
+    let gate = Arc::new(Gate::default());
+    let platform: Arc<dyn Platform> = if args.pretend {
+        Arc::new(Fake::new(args.pretend_os, vec![Monitor::new(0, 0, 1920, 1080, 1.0)]))
+    } else {
+        native(gate.clone())?
+    };
+    let name = match args.name {
+        Some(name) => name,
+        None if args.pretend => "Pretend computer".into(),
+        None => host_name().unwrap_or_else(|| "This computer".into()),
+    };
+    let app = App::start(Options {
+        platform: platform.clone(),
+        gate,
+        root,
+        key: os::store_key(&profile).map_err(text)?,
+        profile,
+        name,
+        listen: (Ipv4Addr::UNSPECIFIED, args.port).into(),
+        peers: args.peers,
+        discovery: true,
+    })
+    .map_err(text)?;
+    let web = match Web::start(&app) {
+        Ok(web) => web,
+        Err(error) => {
+            app.stop();
+            return Err(error.to_string());
+        }
+    };
+    let quitter = platform.clone();
+    if let Err(error) = ctrlc::set_handler(move || quitter.quit()) {
+        log::warn!("Ctrl+C will not stop it cleanly: {error}");
+    }
+    log::info!("hopdesk {} is running; `hopdesk settings` opens it", env!("CARGO_PKG_VERSION"));
+    if first && !args.background {
+        app.open_settings();
+    }
+    platform.run(app.clone());
+    app.stop();
+    web.stop();
+    if app.failed() {
+        return Err("hopdesk stopped because something in it broke".into());
+    }
+    Ok(())
+}
+
+const NOT_RUNNING: &str = "hopdesk is not running. Start it with: hopdesk run";
+
+/// Asks the running app, the way its settings page does.
+struct Client {
+    port: u16,
+    token: String,
+}
+
+impl Client {
+    fn new(profile: &str) -> Result<Client, String> {
+        let path = data_dir(profile).map_err(|e| e.to_string())?.join("runtime.json");
+        let raw = std::fs::read(path).map_err(|_| NOT_RUNNING)?;
+        let raw: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| NOT_RUNNING)?;
+        let port = raw["port"].as_u64().and_then(|p| u16::try_from(p).ok()).ok_or(NOT_RUNNING)?;
+        let token = raw["token"].as_str().ok_or(NOT_RUNNING)?.to_owned();
+        Ok(Client { port, token })
+    }
+
+    fn page(&self) -> String {
+        format!("http://127.0.0.1:{}/#{}", self.port, self.token)
+    }
+
+    fn call(&self, ask: Option<(&str, serde_json::Value)>) -> Result<serde_json::Value, String> {
+        let (method, action, body) = match &ask {
+            None => ("GET", "state", String::new()),
+            Some((action, body)) => ("POST", *action, body.to_string()),
+        };
+        let at = (Ipv4Addr::LOCALHOST, self.port).into();
+        let exchange = || -> std::io::Result<Vec<u8>> {
+            let mut stream = TcpStream::connect_timeout(&at, Duration::from_secs(3))?;
+            stream.set_read_timeout(Some(Duration::from_secs(90)))?;
+            let head = format!(
+                "{method} /api/{action} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{TOKEN_HEADER}: {}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                self.port,
+                self.token,
+                body.len()
+            );
+            stream.write_all((head + &body).as_bytes())?;
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer)?;
+            Ok(answer)
+        };
+        let answer = exchange().map_err(|_| NOT_RUNNING)?;
+        let split = answer.windows(4).position(|w| w == b"\r\n\r\n").ok_or(NOT_RUNNING)?;
+        let head = String::from_utf8_lossy(&answer[..split]);
+        let status = head.split(' ').nth(1).unwrap_or_default();
+        let value: serde_json::Value = serde_json::from_slice(&answer[split + 4..])
+            .map_err(|_| format!("hopdesk answered {status}"))?;
+        match value["error"].as_str() {
+            Some(why) if status != "200" => Err(why.to_owned()),
+            _ => Ok(value),
+        }
+    }
+}
+
+fn find(state: &serde_json::Value, wanted: Option<&str>) -> Result<String, String> {
+    let all = state["devices"].as_array().cloned().unwrap_or_default();
+    let others: Vec<_> = all.iter().filter(|d| d["this"] != true).collect();
+    let name = |d: &serde_json::Value| d["name"].as_str().unwrap_or_default().to_owned();
+    let fits = |d: &&&serde_json::Value| match wanted {
+        None => d["state"] == "connected",
+        Some(wanted) => d["address"] == *wanted || name(d).to_lowercase() == wanted.to_lowercase(),
+    };
+    match others.iter().filter(fits).collect::<Vec<_>>()[..] {
+        [one] => Ok(one["address"].as_str().unwrap_or_default().to_owned()),
+        _ => {
+            let names: Vec<_> = others.iter().map(|d| name(d)).collect();
+            let names = if names.is_empty() { "none".into() } else { names.join(", ") };
+            Err(format!("name one device. Linked: {names}"))
+        }
+    }
+}
+
+fn ask(args: &Args) -> Result<(), String> {
+    let known = [
+        "settings",
+        "status",
+        "code",
+        "link",
+        "unlink",
+        "lock",
+        "unlock",
+        "back",
+        "speedtest",
+        "quit",
+    ];
+    let command = args.command.as_str();
+    if !known.contains(&command) {
+        return Err(format!("there is no command {command}. Try: hopdesk --help"));
+    }
+    let client = Client::new(&args.profile)?;
+    let word = args.word.as_deref();
+    let call = |action: &str, body| client.call(Some((action, body)));
+    match command {
+        "settings" => {
+            client.call(None)?;
+            os::open_url(&client.page());
+        }
+        "status" => {
+            let state = client.call(None)?;
+            let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+            println!("{}", text(&state["status"]));
+            for d in state["devices"].as_array().into_iter().flatten() {
+                let how = if d["this"] == true { "this device".into() } else { text(&d["state"]) };
+                println!("  {}: {how}", text(&d["name"]));
+            }
+            if let Some(why) = state["permission"].as_str() {
+                println!("{why}");
+            }
+        }
+        "code" => {
+            let state = call("code", json!({}))?;
+            println!("{}", state["code"]["text"].as_str().unwrap_or_default());
+            eprintln!("On the other device: hopdesk link CODE. It works once, for ten minutes.");
+        }
+        "link" => {
+            call("link", json!({ "code": word.ok_or("link needs the code")? }))?;
+            println!("Asked the other device. `hopdesk status` shows it once it is linked.");
+        }
+        "unlink" => {
+            let word = word.ok_or("unlink needs the device")?;
+            let address = find(&client.call(None)?, Some(word))?;
+            call("unlink", json!({ "address": address }))?;
+        }
+        "lock" | "unlock" => {
+            call("settings", json!({ "locked": command == "lock" }))?;
+        }
+        "speedtest" => {
+            let address = find(&client.call(None)?, word)?;
+            let body = json!({ "address": address, "seconds": args.seconds });
+            let report = &call("speedtest", body)?["report"];
+            for name in ["pointer", "keys"] {
+                let s = &report[name];
+                println!(
+                    "{name:8} sent {}, echoed {}, round trip p50 {} ms, p95 {} ms, p99 {} ms, \
+                     max {} ms",
+                    s["sent"], s["echoed"], s["p50_ms"], s["p95_ms"], s["p99_ms"], s["max_ms"]
+                );
+            }
+            println!("cpu here {}%", report["cpu_percent"]);
+            let met = if report["met"] == true { "met" } else { "MISSED" };
+            println!("{met} the target: pointer p95 under 20 ms");
+        }
+        _ => {
+            call(command, json!({}))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(line: &str) -> Result<Args, String> {
+        parse(["hopdesk"].into_iter().chain(line.split_whitespace()).map(OsString::from))
+            .map(Option::unwrap)
+    }
+
+    #[test]
+    fn options_work_before_and_after_the_command() {
+        let args = parsed("--profile a.b run --virtual --virtual-os macos --peer 10.0.0.2:99");
+        let args = args.unwrap();
+        assert_eq!((args.profile.as_str(), args.command.as_str()), ("a.b", "run"));
+        assert!(args.pretend && args.pretend_os == Os::Macos && args.peers.len() == 1);
+        let args = parsed("speedtest pc --seconds 2.5").unwrap();
+        assert_eq!((args.word.as_deref(), args.seconds), (Some("pc"), 2.5));
+        assert_eq!(parsed("").unwrap().command, "");
+    }
+
+    #[test]
+    fn mistakes_are_refused() {
+        for bad in ["--what", "link a b", "--profile ../x", "--profile ..", "--port x", "--seconds"]
+        {
+            assert!(parsed(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_device_is_found_by_name_or_address_or_by_being_the_only_one() {
+        let device = |name: &str, state: &str| json!({ "address": format!("off1{name}"), "name": name, "state": state, "this": false });
+        let state = json!({ "devices": [
+            { "address": "me", "name": "Mac", "state": "connected", "this": true },
+            device("PC", "connected"), device("Old", "offline"),
+        ]});
+        assert_eq!(find(&state, None).unwrap(), "off1PC");
+        assert_eq!(find(&state, Some("old")).unwrap(), "off1Old");
+        assert_eq!(find(&state, Some("off1PC")).unwrap(), "off1PC");
+        assert!(find(&state, Some("mac")).unwrap_err().contains("PC, Old"));
+    }
+}

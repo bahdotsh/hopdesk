@@ -1,0 +1,369 @@
+//! Two whole apps on this computer with pretend keyboards and screens: a Mac
+//! and a Windows PC, joined by the real SDK over real sockets.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hopdesk::app::{App, Options};
+use hopdesk::web::Web;
+use hopdesk_core::gate::Gate;
+use hopdesk_core::keymap::named;
+use hopdesk_core::layout::Monitor;
+use hopdesk_core::session::Role;
+use hopdesk_core::wire::{Key, Os, CTRL, GUI, SHIFT};
+use hopdesk_net::lan::PeerEntry;
+use hopdesk_platform::fake::{Fake, Seen};
+use hopdesk_platform::{Clip, Clipboard, Shell};
+use serde_json::{json, Value};
+
+struct Side {
+    app: Arc<App>,
+    gate: Arc<Gate>,
+    fake: Arc<Fake>,
+}
+
+impl Side {
+    fn start(root: &Path, os: Os, peers: &[&Side]) -> Side {
+        let monitor = match os {
+            Os::Macos => Monitor::new(0, 0, 1500, 1000, 1.0),
+            Os::Windows => Monitor::new(0, 0, 3840, 2160, 2.0),
+        };
+        let (gate, fake) = (Arc::new(Gate::default()), Arc::new(Fake::new(os, vec![monitor])));
+        let at = |side: &&Side| {
+            let port = side.app.listen_port().unwrap();
+            PeerEntry::parse(&format!("127.0.0.1:{port}")).unwrap()
+        };
+        let app = App::start(Options {
+            platform: fake.clone(),
+            gate: gate.clone(),
+            root: root.join(os.name()),
+            key: [os as u8 + 1; 32],
+            profile: os.name().into(),
+            name: os.name().into(),
+            listen: ([127, 0, 0, 1], 0).into(),
+            peers: peers.iter().map(at).collect(),
+            discovery: false,
+        })
+        .unwrap();
+        Side { app, gate, fake }
+    }
+
+    fn role(&self) -> Role {
+        self.app.live().role
+    }
+
+    fn seen(&self) -> Seen {
+        self.fake.seen()
+    }
+
+    fn key(&self, name: &str, down: bool, mods: u8, char: &str) {
+        self.gate.key(Key {
+            usage: named(name).unwrap(),
+            down,
+            repeat: false,
+            dead: false,
+            mods,
+            char: char.into(),
+        });
+    }
+
+    fn copy(&self, text: &str) {
+        self.fake.board.copy(Clip::Text(text.into()), false);
+    }
+
+    fn pasted(&self, text: &str) -> bool {
+        self.fake.board.read() == Some(Clip::Text(text.into()))
+    }
+
+    fn is_up(&self) -> bool {
+        !self.app.live().up.is_empty()
+    }
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        self.app.stop();
+    }
+}
+
+#[track_caller]
+fn until(what: &str, mut check: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !check() {
+        assert!(Instant::now() < end, "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn keys(names: &[&str]) -> std::collections::BTreeSet<u16> {
+    names.iter().map(|n| named(n).unwrap()).collect()
+}
+
+/// A Mac on the left of a PC at 200%, linked and connected.
+fn desk(root: &Path) -> (Side, Side) {
+    let mac = Side::start(root, Os::Macos, &[]);
+    let pc = Side::start(root, Os::Windows, &[&mac]);
+    until("they meet", || pc.app.state()["nearby"] == 1);
+    let code = mac.app.new_code().unwrap();
+    until("the code is taken", || pc.app.use_code(&code).is_ok());
+    until("both connect", || mac.is_up() && pc.is_up());
+    let both = |side: &Side| side.app.state()["desk"].as_object().unwrap().len() == 2;
+    until("both know both screens", || both(&mac) && both(&pc));
+    let places = json!({ mac.app.address(): [0, 0], pc.app.address(): [1500, 0] });
+    let at = |side: &Side| {
+        let desk = &side.app.state()["desk"];
+        [desk[mac.app.address()]["place"].clone(), desk[pc.app.address()]["place"].clone()]
+    };
+    // Whichever of them did the first placing may still be telling the other.
+    until("both agree on the places", || {
+        if at(&mac)[1] != json!([1500.0, 0.0]) {
+            mac.app.set_places(&places).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        at(&mac) == [json!([0.0, 0.0]), json!([1500.0, 0.0])] && at(&pc) == at(&mac)
+    });
+    (mac, pc)
+}
+
+fn cross(mac: &Side, pc: &Side) {
+    mac.gate.moved(1499.0, 500.0, 20.0, 0.0);
+    until("the pointer crosses", || pc.role() == Role::Controlled);
+}
+
+#[test]
+fn a_mac_works_a_pc_and_the_pc_works_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, pc) = desk(dir.path());
+    mac.copy("from the mac");
+    cross(&mac, &pc);
+    assert!(mac.fake.grabbed() && mac.gate.remote());
+    let (x, y) = pc.seen().pointer; // twenty points on a 200% screen
+    assert!((30..=45).contains(&x) && y == 1000, "{x}, {y}");
+    until("the text arrives", || pc.pasted("from the mac"));
+
+    for (name, char) in [("H", "h"), ("E", "é")] {
+        mac.key(name, true, 0, char);
+        mac.key(name, false, 0, "");
+    }
+    until("typing arrives", || pc.seen().screen == "hé");
+    mac.key("LGui", true, GUI, "");
+    mac.key("C", true, GUI, "");
+    until("Cmd+C is Ctrl+C there", || pc.seen().keys == keys(&["LCtrl", "C"]));
+    mac.key("C", false, GUI, "");
+    mac.key("LGui", false, 0, "");
+    until("the keys are let go", || pc.seen().keys.is_empty());
+    pc.copy("from the pc");
+
+    mac.gate.moved(0.0, 0.0, -200.0, 0.0);
+    until("the pointer comes home", || mac.role() == Role::Idle && pc.role() == Role::Idle);
+    assert!(!mac.fake.grabbed() && !mac.gate.remote());
+    until("the text comes with it", || mac.pasted("from the pc"));
+
+    pc.gate.moved(0.0, 1000.0, -40.0, 0.0);
+    until("the PC crosses", || mac.role() == Role::Controlled);
+    pc.key("LCtrl", true, CTRL, "");
+    pc.key("C", true, CTRL, "");
+    until("Ctrl+C is Cmd+C there", || mac.seen().keys == keys(&["LGui", "C"]));
+    pc.app.on_sleep(); // the PC goes to sleep with both held
+    until("the Mac lets go", || mac.seen().keys.is_empty() && mac.role() == Role::Idle);
+}
+
+#[test]
+fn a_dead_link_lets_go_of_everything_on_both_sides_and_comes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, pc) = desk(dir.path());
+    cross(&mac, &pc);
+    mac.key("LShift", true, SHIFT, "");
+    mac.gate.button(1, true, SHIFT);
+    until("both are held", || !pc.seen().keys.is_empty() && !pc.seen().buttons.is_empty());
+    let cut = Instant::now();
+    mac.app.mute();
+    pc.app.mute();
+    until("both let go", || mac.role() == Role::Idle && pc.role() == Role::Idle);
+    println!("noticed after {:?}", cut.elapsed());
+    assert!(cut.elapsed() < Duration::from_secs(8));
+    assert!(pc.seen().keys.is_empty() && pc.seen().buttons.is_empty());
+    assert!(!mac.fake.grabbed() && !mac.gate.remote());
+    assert_eq!(mac.app.live().notice.as_deref(), Some("the connection was lost"));
+    until("it comes back", || mac.is_up() && pc.is_up());
+}
+
+#[test]
+fn the_other_device_hears_why_nothing_happens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, pc) = desk(dir.path());
+    let why = "terminal runs as administrator";
+    pc.fake.set_secure(Some(why));
+    cross(&mac, &pc);
+    until("the Mac says why", || mac.app.status_line() == format!("windows: {why}"));
+    assert!(pc.app.status_line().contains(why));
+    pc.fake.set_secure(None);
+    until("it is over", || mac.app.status_line() == "Controlling windows");
+    // A password field here brings the pointer home and keeps it.
+    mac.fake.set_secure(Some("secure input is on"));
+    until("the pointer comes home", || mac.role() == Role::Idle && !mac.gate.remote());
+    mac.gate.moved(1499.0, 500.0, 20.0, 0.0);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!((mac.role(), pc.role()), (Role::Idle, Role::Idle));
+}
+
+#[test]
+fn pictures_and_long_texts_follow_the_pointer_and_secrets_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, pc) = desk(dir.path());
+    let home = || {
+        mac.app.bring_back();
+        until("home", || pc.role() == Role::Idle);
+    };
+    mac.fake.board.copy(Clip::Text("hunter2".into()), true);
+    cross(&mac, &pc);
+    home();
+    // Noise, so that it packs into nothing smaller.
+    let mut seed = 1u32;
+    let noise = (0..700 * 700 * 4).map(|_| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 24) as u8
+    });
+    let png = hopdesk_platform::image::png(700, 700, &noise.collect::<Vec<_>>()).unwrap();
+    assert!(png.len() > 1_500_000);
+    for clip in [Clip::Png(png), Clip::Text("long ".repeat(100_000))] {
+        mac.fake.board.copy(clip.clone(), false);
+        let start = Instant::now();
+        cross(&mac, &pc);
+        until("it arrives", || pc.fake.board.read().as_ref() == Some(&clip));
+        println!("arrived after {:?}", start.elapsed());
+        home();
+    }
+    assert_eq!(pc.fake.board.change(), 2, "the secret or a second copy arrived too");
+}
+
+#[test]
+fn a_locked_pointer_stays_and_settings_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, pc) = desk(dir.path());
+    cross(&mac, &pc);
+    mac.app.change_settings(&json!({ "locked": true, "terminals": [" My.App ", 3, ""] }));
+    until("it comes home", || mac.role() == Role::Idle && pc.role() == Role::Idle);
+    mac.gate.moved(1499.0, 500.0, 20.0, 0.0);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(pc.role(), Role::Idle);
+    pc.gate.moved(0.0, 1000.0, -40.0, 0.0);
+    until("the PC may still come here", || mac.role() == Role::Controlled);
+    let file = std::fs::read(mac.app.root().join("config.json")).unwrap();
+    let file: Value = serde_json::from_slice(&file).unwrap();
+    assert_eq!((&file["locked"], &file["terminals"]), (&json!(true), &json!(["my.app"])));
+    mac.app.change_settings(&json!({ "locked": false }));
+    pc.app.bring_back();
+    until("home", || mac.role() == Role::Idle);
+    cross(&mac, &pc);
+}
+
+#[test]
+fn unlinking_ends_control_and_forgets_the_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, pc) = desk(dir.path());
+    cross(&mac, &pc);
+    mac.key("A", true, 0, "a");
+    until("a key is held", || !pc.seen().keys.is_empty());
+    pc.app.unlink(mac.app.address()).unwrap();
+    until("both let go", || mac.role() == Role::Idle && pc.role() == Role::Idle);
+    assert!(pc.seen().keys.is_empty() && !mac.fake.grabbed());
+    until("both forget", || {
+        [&mac, &pc].iter().all(|s| s.app.state()["desk"].as_object().unwrap().len() == 1)
+    });
+}
+
+#[test]
+fn if_the_input_thread_breaks_nothing_stays_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, pc) = desk(dir.path());
+    cross(&mac, &pc);
+    mac.key("LShift", true, SHIFT, "");
+    mac.gate.button(1, true, SHIFT);
+    until("both are held", || !pc.seen().keys.is_empty() && !pc.seen().buttons.is_empty());
+    pc.fake.set_broken();
+    mac.key("E", true, SHIFT, "é"); // goes as text, which breaks
+    until("the PC gives up", || pc.app.failed());
+    assert!(pc.seen().keys.is_empty() && pc.seen().buttons.is_empty());
+    assert!(!pc.gate.remote() && !pc.gate.watching());
+    until("the Mac has its input back", || mac.role() == Role::Idle && !mac.fake.grabbed());
+}
+
+#[test]
+fn a_speed_test_reports_and_control_goes_on_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, pc) = desk(dir.path());
+    let (app, to) = (mac.app.clone(), pc.app.address().to_owned());
+    let test = std::thread::spawn(move || app.speedtest(&to, 1.5).unwrap());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(mac.app.speedtest(pc.app.address(), 1.0).is_err());
+    cross(&mac, &pc);
+    let report = test.join().unwrap();
+    println!("{report}");
+    assert!(report["pointer"]["sent"].as_u64().unwrap() > 150);
+    assert!(report["pointer"]["echoed"].as_u64().unwrap() > 140);
+    assert_eq!(report["keys"]["sent"], report["keys"]["echoed"]);
+    assert_eq!(report["met"], true);
+    assert!(mac.app.speedtest("nobody", 1.0).is_err());
+}
+
+fn http(port: u16, line: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut text = format!("{line} HTTP/1.1\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        text += &format!("{name}: {value}\r\n");
+    }
+    text += &format!("Content-Length: {}\r\n\r\n{body}", body.len());
+    stream.write_all(text.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let status = answer.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, answer)
+}
+
+#[test]
+fn the_settings_page_turns_away_other_sites() {
+    let dir = tempfile::tempdir().unwrap();
+    let side = Side::start(dir.path(), Os::Macos, &[]);
+    let web = Web::start(&side.app).unwrap();
+    let (base, token) = web.url.split_once("/#").unwrap();
+    let port: u16 = base.rsplit(':').next().unwrap().parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let good = [("Host", host.as_str()), ("X-Hopdesk-Token", token)];
+    let with = |more: (&'static str, &str)| {
+        http(port, "POST /api/code", &[&good[..], &[more]].concat(), "{}").0
+    };
+
+    let (status, page) = http(port, "GET /", &good[..1], "");
+    assert!(status == 200 && page.contains("Content-Security-Policy") && page.contains("<h1>"));
+    assert_eq!(http(port, "GET /api/state", &good, "").0, 200);
+    assert_eq!(http(port, "GET /api/state", &good[..1], "").0, 401);
+    let wrong = [good[0], ("X-Hopdesk-Token", "no")];
+    assert_eq!(http(port, "POST /api/code", &wrong, "{}").0, 401);
+    assert_eq!(with(("Origin", "https://evil.example")), 403);
+    assert_eq!(with(("Origin", "null")), 403);
+    assert_eq!(with(("Origin", base)), 200);
+    let evil = format!("evil.example:{port}");
+    assert_eq!(http(port, "GET /", &[("Host", &evil)], "").0, 403);
+    assert_eq!(http(port, "GET /api/state", &[("Host", &evil), good[1]], "").0, 403);
+    assert_eq!(http(port, "POST /api/places", &good, r#"{"places": {"a": ["nan", 1]}}"#).0, 400);
+    assert_eq!(http(port, "POST /api/places", &good, "[]").0, 400);
+    assert_eq!(http(port, "POST /api/nothing", &good, "{}").0, 404);
+    assert_eq!(http(port, "GET /api/quit", &good, "").0, 405);
+    assert_eq!(http(port, "POST /api/settings", &good, &" ".repeat(70_000)).0, 413);
+    let (_, state) = http(port, "POST /api/code", &good, "{}");
+    let state: Value = serde_json::from_str(state.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert!(state["code"]["text"].as_str().unwrap().starts_with("oplink1."));
+
+    let runtime = side.app.root().join("runtime.json");
+    #[cfg(unix)] // on Windows the folder's access list does this
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(runtime.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    web.stop();
+    assert!(!runtime.exists());
+}
