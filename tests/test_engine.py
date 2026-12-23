@@ -6,6 +6,7 @@ import asyncio
 
 from conftest import link, until
 from offline_protocol_sdk import RealtimeChannel
+from offline_protocol_sdk.offline_protocol import ProtocolError
 
 
 async def test_two_engines_link_and_open_a_channel(pair, host) -> None:
@@ -15,7 +16,12 @@ async def test_two_engines_link_and_open_a_channel(pair, host) -> None:
     assert not b.is_linked(a.address)
     await link(a, b)
 
-    here = await RealtimeChannel.open(a.manager, b.address, host)
+    for _ in range(100):  # linked can come before the session is confirmed
+        try:
+            here = await RealtimeChannel.open(a.manager, b.address, host)
+            break
+        except ProtocolError:
+            await asyncio.sleep(0.1)
     peer, link_id = await asyncio.wait_for(offers.get(), 10)
     assert peer == a.address
     there = await RealtimeChannel.accept(b.manager, link_id, host)
