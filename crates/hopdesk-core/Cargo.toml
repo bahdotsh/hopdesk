@@ -1,0 +1,13 @@
+[package]
+name = "hopdesk-core"
+description = "What hopdesk decides, with no input or output of its own"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

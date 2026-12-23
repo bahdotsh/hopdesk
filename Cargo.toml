@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/hopdesk-core"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+hopdesk-core = { path = "crates/hopdesk-core" }
+hopdesk-net = { path = "crates/hopdesk-net" }
+hopdesk-platform = { path = "crates/hopdesk-platform" }
+# Cargo.lock starts from the SDK's own: a later loro-internal does not build.
+offline-protocol = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "47ef133f", default-features = false, features = ["data", "file-store"] }
+offline-protocol-core = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "47ef133f" }
+offline-protocol-mls = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "47ef133f" }
+offline-protocol-transport = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "47ef133f" }
+offline-protocol-webrtc-direct = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "47ef133f" }
+log = "0.4"
+mio = { version = "1.2", features = ["net", "os-poll"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

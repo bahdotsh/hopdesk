@@ -1,0 +1,546 @@
+//! Several devices in one process, joined by a pretend network.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hopdesk_core::gate::{Event, Gate};
+use hopdesk_core::keymap::{named, Here, Translator};
+use hopdesk_core::layout::{Desk, Monitor, Places};
+use hopdesk_core::session::Role::{Controlled, Controlling, Idle};
+use hopdesk_core::session::{Host, Role, Session};
+use hopdesk_core::wire::{Frame, Hello, Key, Os, ALT, CTRL, LATEST_POINTER, SHIFT};
+
+type Wire = (usize, usize);
+
+/// Reliable frames keep their order; latest values may be lost.
+#[derive(Default)]
+struct Air {
+    wires: BTreeMap<Wire, Vec<Vec<u8>>>,
+    values: BTreeMap<(Wire, u8), Vec<u8>>,
+    cut: BTreeSet<Wire>,
+    names: Vec<&'static str>,
+}
+
+struct World<'a> {
+    air: &'a mut Air,
+    me: usize,
+    body: &'a mut Body,
+}
+
+/// What a pretend device has: its input state and what was done to it.
+struct Body {
+    gate: Arc<Gate>,
+    grabbed: bool,
+    at: (i32, i32),
+    pointer: (i32, i32),
+    keys: BTreeSet<u16>,
+    buttons: BTreeSet<u8>,
+    log: Vec<String>,
+    why: Option<&'static str>,
+    crossed: Vec<(String, String)>,
+}
+
+impl World<'_> {
+    fn index(&self, name: &str) -> usize {
+        self.air.names.iter().position(|n| *n == name).unwrap()
+    }
+    fn joined(&self, to: usize) -> bool {
+        to != self.me && !self.air.cut.contains(&(self.me.min(to), self.me.max(to)))
+    }
+}
+
+impl Here for World<'_> {
+    fn typed(&self, _: u16, _: bool) -> String {
+        String::new()
+    }
+    fn in_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl Host for World<'_> {
+    fn up(&self) -> Vec<String> {
+        let all = 0..self.air.names.len();
+        all.filter(|i| self.joined(*i)).map(|i| self.air.names[i].into()).collect()
+    }
+    fn is_up(&self, peer: &str) -> bool {
+        self.joined(self.index(peer))
+    }
+    fn reliable(&mut self, peer: &str, frame: &Frame) {
+        let to = self.index(peer);
+        if self.joined(to) {
+            self.air.wires.entry((self.me, to)).or_default().push(frame.encode().unwrap());
+        }
+    }
+    fn latest(&mut self, peer: &str, key: u8, frame: &Frame) {
+        let to = self.index(peer);
+        if self.joined(to) {
+            self.air.values.insert(((self.me, to), key), frame.encode().unwrap());
+        }
+    }
+    fn grab(&mut self) {
+        self.body.grabbed = true;
+        self.body.gate.set_remote(true);
+    }
+    fn ungrab(&mut self, x: i32, y: i32) {
+        self.body.gate.set_remote(false);
+        self.body.grabbed = false;
+        self.body.at = (x, y);
+    }
+    fn set_home(&mut self, _: i32, _: i32) {}
+    fn watch(&mut self, watching: bool) {
+        self.body.gate.set_watching(watching);
+    }
+    fn move_to(&mut self, x: i32, y: i32) {
+        self.body.pointer = (x, y);
+        self.body.log.push(format!("move {x} {y}"));
+    }
+    fn button(&mut self, button: u8, down: bool) {
+        self.body.log.push(format!("button {button} {down}"));
+        assert_ne!(self.body.buttons.contains(&button), down);
+        if down {
+            self.body.buttons.insert(button);
+        } else {
+            self.body.buttons.remove(&button);
+        }
+    }
+    fn scroll(&mut self, dx: i32, dy: i32) {
+        self.body.log.push(format!("scroll {dx} {dy}"));
+    }
+    fn key(&mut self, usage: u16, down: bool, _: bool) {
+        self.body.log.push(format!("key {usage} {down}"));
+        if down {
+            self.body.keys.insert(usage);
+        } else {
+            self.body.keys.remove(&usage);
+        }
+    }
+    fn text(&mut self, text: &str) {
+        self.body.log.push(format!("text {text}"));
+    }
+    fn blocked(&self) -> Option<String> {
+        self.body.why.map(Into::into)
+    }
+    fn translator(&self, _: &str) -> Translator {
+        Translator::new(Os::Macos, Os::Macos, true)
+    }
+    fn crossed(&mut self, from: &str, to: &str) {
+        self.body.crossed.push((from.into(), to.into()));
+    }
+    fn changed(&mut self) {}
+}
+
+struct Net {
+    air: Air,
+    bodies: Vec<Body>,
+    sessions: Vec<Session>,
+    now: Instant,
+}
+
+const A: usize = 0;
+const B: usize = 1;
+const C: usize = 2;
+
+impl Net {
+    fn new(n: usize) -> Net {
+        let names = ["a", "b", "c"][..n].to_vec();
+        let size = Monitor::new(0, 0, 1000, 1000, 1.0);
+        let screens: Vec<_> = names.iter().map(|n| (n.to_string(), vec![size])).collect();
+        let places: Places = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.to_string(), (i as f64 * 1000., 0.)))
+            .collect();
+        let desk = Desk::new(&screens, &places);
+        let body = || {
+            let gate = Arc::new(Gate::default());
+            gate.set_monitors(vec![size]);
+            Body {
+                gate,
+                grabbed: false,
+                at: (0, 0),
+                pointer: (0, 0),
+                keys: BTreeSet::new(),
+                buttons: BTreeSet::new(),
+                log: vec![],
+                why: None,
+                crossed: vec![],
+            }
+        };
+        Net {
+            bodies: names.iter().map(|_| body()).collect(),
+            sessions: names.iter().map(|n| Session::new(*n, desk.clone())).collect(),
+            air: Air { names, ..Air::default() },
+            now: Instant::now(),
+        }
+    }
+
+    fn with<T>(&mut self, d: usize, f: impl FnOnce(&mut Session, &mut World) -> T) -> T {
+        let mut world = World { air: &mut self.air, me: d, body: &mut self.bodies[d] };
+        f(&mut self.sessions[d], &mut world)
+    }
+
+    fn frame(&mut self, to: usize, from: usize, data: &[u8]) {
+        let from = self.air.names[from];
+        let frame = Frame::decode(data).unwrap();
+        self.with(to, |s, w| s.on_frame(from, frame, w));
+    }
+
+    fn give(&mut self, to: usize, from: usize, frame: Frame) {
+        self.frame(to, from, &frame.encode().unwrap());
+    }
+
+    fn deliver(&mut self, wire: Wire) {
+        for data in self.air.wires.remove(&wire).unwrap_or_default() {
+            self.frame(wire.1, wire.0, &data);
+        }
+        for key in 0..3 {
+            if let Some(data) = self.air.values.remove(&(wire, key)) {
+                self.frame(wire.1, wire.0, &data);
+            }
+        }
+    }
+
+    fn waiting(&self) -> Vec<Wire> {
+        let all: BTreeSet<Wire> =
+            self.air.wires.keys().copied().chain(self.air.values.keys().map(|k| k.0)).collect();
+        all.into_iter().collect()
+    }
+
+    fn settle(&mut self) {
+        while let Some(wire) = self.waiting().first() {
+            self.deliver(*wire);
+        }
+    }
+
+    fn disconnect(&mut self, a: usize, b: usize) {
+        self.air.cut.insert((a.min(b), a.max(b)));
+        let gone = |w: &Wire| *w == (a, b) || *w == (b, a);
+        self.air.wires.retain(|w, _| !gone(w));
+        self.air.values.retain(|(w, _), _| !gone(w));
+        let names = self.air.names.clone();
+        self.with(a, |s, w| s.on_down(names[b], w));
+        self.with(b, |s, w| s.on_down(names[a], w));
+    }
+
+    // The person at a device.
+    fn drain(&mut self, d: usize) {
+        let now = self.now;
+        for event in self.bodies[d].gate.drain() {
+            self.with(d, |s, w| s.on_local(event, now, w));
+        }
+    }
+
+    fn push(&mut self, d: usize, x: f64, y: f64, dx: f64, dy: f64) {
+        self.bodies[d].gate.moved(x, y, dx, dy);
+        self.drain(d);
+    }
+
+    fn key(&mut self, d: usize, name: &str, down: bool, mods: u8) {
+        let usage = named(name).unwrap();
+        let key = Key { usage, down, repeat: false, dead: false, mods, char: String::new() };
+        self.bodies[d].gate.key(key);
+        self.drain(d);
+    }
+
+    fn button(&mut self, d: usize, down: bool, mods: u8) {
+        self.bodies[d].gate.button(1, down, mods);
+        self.drain(d);
+    }
+
+    fn role(&self, d: usize) -> Role {
+        self.sessions[d].role()
+    }
+
+    fn held(&self, d: usize) -> usize {
+        self.bodies[d].keys.len() + self.bodies[d].buttons.len()
+    }
+
+    fn cross(&mut self) {
+        self.push(A, 999., 400., 11., 0.);
+        self.settle();
+        assert_eq!((self.role(A), self.role(B)), (Controlling, Controlled));
+    }
+}
+
+fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn new(seed: u64) -> Dice {
+        Dice(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1)
+    }
+    fn roll(&mut self) -> f64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) as f64 / (1u64 << 31) as f64
+    }
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[(self.roll() * from.len() as f64) as usize]
+    }
+}
+
+#[test]
+fn crossing_an_edge_and_coming_back() {
+    let mut net = Net::new(3);
+    net.cross();
+    assert!(net.bodies[A].grabbed && net.bodies[A].gate.remote());
+    assert_eq!(net.bodies[B].pointer, (10, 400));
+    net.push(A, 999., 400., 100., 50.);
+    net.settle();
+    assert_eq!(net.bodies[B].pointer, (110, 450));
+    net.push(A, 999., 400., -200., 0.);
+    net.settle();
+    assert_eq!((net.role(A), net.role(B)), (Idle, Idle));
+    assert!(!net.bodies[A].grabbed);
+    assert_eq!(net.bodies[A].at, (909, 450));
+    assert_eq!(net.bodies[A].crossed, pairs(&[("a", "b"), ("b", "a")]));
+    assert_eq!(net.bodies[B].crossed, pairs(&[("b", "a")]));
+}
+
+#[test]
+fn on_to_a_third_device() {
+    let mut net = Net::new(3);
+    net.cross();
+    net.key(A, "X", true, 0);
+    net.push(A, 999., 400., 1500., 0.);
+    net.settle();
+    assert_eq!((net.role(B), net.role(C)), (Idle, Controlled));
+    assert_eq!(net.held(B), 0);
+    assert_eq!(net.sessions[A].peer(), Some("c"));
+}
+
+#[test]
+fn a_lost_move_is_repaired_and_a_click_lands_in_the_right_place() {
+    let mut net = Net::new(3);
+    net.cross();
+    net.push(A, 999., 400., 100., 0.);
+    net.air.values.clear(); // lost
+    net.push(A, 999., 400., 30., 5.);
+    net.air.values.clear();
+    net.button(A, true, 0);
+    net.settle();
+    assert_eq!(net.bodies[B].log[net.bodies[B].log.len() - 2..], ["move 140 405", "button 1 true"]);
+}
+
+#[test]
+fn a_move_that_overtakes_enter_is_kept() {
+    let mut net = Net::new(3);
+    net.push(A, 999., 400., 11., 0.);
+    net.push(A, 999., 400., 50., 0.);
+    let early = net.air.values.remove(&((A, B), LATEST_POINTER)).unwrap();
+    net.frame(B, A, &early);
+    assert_eq!(net.role(B), Idle);
+    net.settle();
+    assert_eq!(net.bodies[B].pointer, (60, 400));
+}
+
+#[test]
+fn a_drag_does_not_leave_the_device() {
+    let mut net = Net::new(3);
+    net.cross();
+    net.button(A, true, 0);
+    net.push(A, 999., 400., -500., 0.);
+    net.settle();
+    assert_eq!((net.role(B), net.bodies[B].pointer.0), (Controlled, 0));
+    net.button(A, false, 0);
+    net.push(A, 999., 400., -5., 0.);
+    net.settle();
+    assert_eq!(net.role(B), Idle);
+}
+
+#[test]
+fn nothing_stays_held_however_it_ends() {
+    for ending in ["cut", "hotkey", "home", "takeover", "end", "third", "again"] {
+        let mut net = Net::new(3);
+        net.cross();
+        net.key(A, "LShift", true, SHIFT);
+        net.key(A, "W", true, SHIFT);
+        net.button(A, true, SHIFT);
+        net.settle();
+        assert_eq!(net.held(B), 3);
+        match ending {
+            "cut" => net.disconnect(A, B),
+            "hotkey" => net.key(A, "Esc", true, CTRL | ALT | SHIFT),
+            "home" => {
+                net.button(A, false, 0);
+                net.push(A, 999., 400., -500., 0.);
+            }
+            "takeover" => net.key(B, "Q", true, 0),
+            "third" => net.push(C, 0., 400., -20., 0.),
+            "again" => {
+                let session = net.sessions[A].claim().0;
+                net.give(B, A, Frame::Enter { session, x: 5, y: 5 });
+                assert_eq!((net.held(B), net.role(B)), (0, Controlled));
+                continue;
+            }
+            _ => net.with(A, |s, w| s.end(w)),
+        }
+        net.settle();
+        assert_eq!(net.held(B), 0, "{ending}");
+        assert!(!net.bodies[A].grabbed && !net.bodies[A].gate.remote());
+        assert_eq!(net.role(A), Idle);
+        assert_eq!(net.role(B), if ending == "third" { Controlled } else { Idle });
+    }
+}
+
+#[test]
+fn a_nudge_is_not_a_takeover_but_a_real_move_is() {
+    let mut net = Net::new(3);
+    net.cross();
+    for _ in 0..5 {
+        net.now += Duration::from_secs(1);
+        net.push(B, 10., 400., 5., 0.);
+    }
+    assert_eq!(net.role(B), Controlled);
+    for _ in 0..3 {
+        net.push(B, 10., 400., 5., 0.);
+    }
+    net.settle();
+    assert_eq!((net.role(A), net.role(B)), (Idle, Idle));
+    net.cross(); // and control can be taken again
+}
+
+#[test]
+fn two_takeovers_at_once_settle_on_one_winner() {
+    for seed in 0..200 {
+        let mut net = Net::new(3);
+        let mut dice = Dice::new(seed);
+        net.push(A, 999., 400., 11., 0.);
+        net.push(B, 0., 400., -11., 0.);
+        if seed % 2 == 1 {
+            net.push(C, 0., 400., -11., 0.);
+        }
+        while !net.waiting().is_empty() {
+            let wire = dice.pick(&net.waiting()); // any order between devices
+            net.deliver(wire);
+        }
+        let winner = if seed % 2 == 1 { C } else { B };
+        let controlling: Vec<_> = (0..3).filter(|d| net.role(*d) == Controlling).collect();
+        assert_eq!(controlling, [winner]);
+        assert_eq!((0..3).filter(|d| net.role(*d) == Controlled).count(), 1);
+        let other = net.sessions[winner].peer().unwrap().to_owned();
+        let other = net.air.names.iter().position(|n| *n == other).unwrap();
+        assert_eq!(net.sessions[other].peer(), Some(net.air.names[winner]));
+        assert!((0..3).all(|d| net.sessions[d].claim() == net.sessions[0].claim()));
+    }
+}
+
+#[test]
+fn input_from_an_old_session_or_a_bystander_is_ignored() {
+    let mut net = Net::new(3);
+    net.cross();
+    let number = net.sessions[A].claim().0;
+    let before = net.bodies[B].log.clone();
+    let press = |session| {
+        let key =
+            Key { usage: 4, down: true, repeat: false, dead: false, mods: 0, char: "a".into() };
+        Frame::Key { session, x: 0, y: 0, key }
+    };
+    net.give(B, A, press(number - 1));
+    net.give(B, C, press(number));
+    net.give(B, C, Frame::Pointer { session: number, x: 5000, y: 0 });
+    assert_eq!(net.bodies[B].log, before);
+    net.give(A, B, press(number));
+    assert!(net.bodies[A].log.is_empty());
+}
+
+#[test]
+fn a_restarted_device_can_take_control_again() {
+    let mut net = Net::new(2);
+    let monitors = vec![Monitor::new(0, 0, 1000, 1000, 1.0)];
+    let hello = Hello { os: Os::Macos, name: "b".into(), session: 40, monitors };
+    net.give(B, A, Frame::Claim { session: 40, owner: "b".into() });
+    net.give(A, B, Frame::Hello(hello));
+    net.cross();
+}
+
+#[test]
+fn no_crossing_to_a_device_that_is_not_connected() {
+    let mut net = Net::new(3);
+    net.disconnect(A, B);
+    net.push(A, 999., 400., 11., 0.);
+    assert_eq!(net.role(A), Idle);
+    assert!(!net.bodies[A].grabbed);
+}
+
+#[test]
+fn a_password_field_keeps_input_here_and_says_why() {
+    let why = "secure input is on";
+    let mut net = Net::new(3);
+    net.bodies[A].why = Some(why);
+    net.push(A, 999., 400., 11., 0.);
+    assert_eq!((net.role(A), net.sessions[A].notice()), (Idle, Some(why)));
+    net.bodies[A].why = None;
+    net.cross();
+    assert_eq!(net.sessions[A].notice(), None);
+    net.bodies[A].why = Some(why);
+    net.with(A, |s, w| s.check_blocked(w));
+    net.settle();
+    assert_eq!((net.role(A), net.role(B)), (Idle, Idle));
+    assert_eq!(net.sessions[A].notice(), Some(why));
+}
+
+#[test]
+fn random_use_never_leaves_a_key_held_or_two_in_control() {
+    for seed in 0..400 {
+        let mut dice = Dice::new(seed);
+        let mut net = Net::new(3);
+        for _ in 0..150 {
+            let d = dice.pick(&[A, B, C]);
+            let act = dice.roll();
+            if act < 0.5 {
+                let side = dice.pick(&[0., 999.]);
+                let (dx, dy) = (dice.roll() * 800. - 400., dice.roll() * 100. - 50.);
+                net.push(d, side, 500., dx, dy);
+            } else if act < 0.7 {
+                let (key, down) = (dice.pick(&["A", "LShift", "Left"]), dice.roll() < 0.6);
+                net.key(d, key, down, 0);
+            } else if act < 0.8 {
+                let down = dice.roll() < 0.5;
+                net.button(d, down, 0);
+            } else if !net.waiting().is_empty() {
+                let wire = dice.pick(&net.waiting());
+                net.deliver(wire);
+            }
+        }
+        net.settle();
+        assert!((0..3).filter(|d| net.role(*d) == Controlling).count() <= 1, "{seed}");
+        for d in 0..3 {
+            let (role, body) = (net.role(d), &net.bodies[d]);
+            assert_eq!(body.grabbed, role == Controlling, "{seed}");
+            assert_eq!(body.gate.remote(), role == Controlling, "{seed}");
+            assert_eq!(body.gate.watching(), role == Controlled, "{seed}");
+            if role == Controlled {
+                let by = net.sessions[d].peer().unwrap();
+                let by = net.air.names.iter().position(|n| *n == by).unwrap();
+                assert_eq!(net.sessions[by].peer(), Some(net.air.names[d]), "{seed}");
+            } else {
+                assert_eq!(net.held(d), 0, "{seed}");
+            }
+        }
+        for d in 0..3 {
+            net.with(d, |s, w| s.end(w));
+        }
+        net.settle();
+        assert!((0..3).all(|d| net.held(d) == 0 && net.role(d) == Idle), "{seed}");
+    }
+}
+
+#[test]
+fn the_hotkey_is_an_event_of_its_own_and_a_key_goes_nowhere_after_it() {
+    let mut net = Net::new(2);
+    net.cross();
+    net.key(A, "Esc", true, CTRL | ALT | SHIFT);
+    assert_eq!(net.sessions[A].notice(), Some("hotkey"));
+    net.settle();
+    let before = net.bodies[B].log.len();
+    net.key(A, "A", true, 0);
+    net.settle();
+    assert_eq!(net.bodies[B].log.len(), before);
+    let now = net.now;
+    net.with(A, |s, w| s.on_local(Event::Activity, now, w)); // harmless when idle
+}
