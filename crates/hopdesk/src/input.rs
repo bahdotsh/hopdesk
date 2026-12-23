@@ -22,7 +22,7 @@ use hopdesk_platform::{Dragging, Inject, Platform};
 use mio::{Events, Poll, Token, Waker};
 
 use crate::clips::{trouble, Able, Moving};
-use crate::files::Packer;
+use crate::files;
 use crate::lock;
 use crate::speedtest::{on_ping, Answer, SpeedTest};
 
@@ -126,6 +126,10 @@ impl Asker {
 /// How long a system may take to begin a drag, which is more than any does. The
 /// pointer is held still meanwhile.
 const LONGEST_START: Duration = Duration::from_secs(5);
+
+/// How far the pointer may go while dragged files are looked at. Further, and
+/// the user has turned back to drop them here.
+const TURNED_BACK: i32 = 64;
 
 /// An answer that the thread waits for. If whoever was to give it is gone
 /// without a word, as when a thread could not start, it is the one given here.
@@ -305,8 +309,12 @@ impl Host for Hands {
         }
         self.asking = true;
         let stays = asker.clone();
-        let may = move |files: &[PathBuf]| match Packer::new(files) {
-            Ok(_) => true,
+        let (platform, from) = (self.platform.clone(), self.platform.pointer());
+        let may = move |files: &[PathBuf]| match files::check(files) {
+            Ok(()) => {
+                let at = platform.pointer();
+                (at.0 - from.0).abs().max((at.1 - from.1).abs()) <= TURNED_BACK
+            }
             Err(error) => {
                 stays.ask(Do::DragStays(trouble(&error, files)));
                 false

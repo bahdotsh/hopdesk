@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::prelude::{Engine, BASE64_STANDARD};
 use hopdesk_platform::{Clip, Clipboard};
@@ -31,6 +32,9 @@ const WINDOW: usize = 2;
 const FILE_PART: usize = 180 * 1024;
 const FILE_WINDOW: usize = 4;
 const FILE_ANSWER: usize = 2;
+/// Dragged files that the other device has said nothing of for this long do not
+/// hold up what is copied. An older one where sharing is off never answers.
+const SILENT: Duration = Duration::from_secs(10);
 pub const MOST: usize = 24 * 1024 * 1024;
 
 pub enum Job {
@@ -132,6 +136,8 @@ struct Leaving {
     of: usize,
     next: usize,
     taken: usize,
+    /// When the other device last answered, or this began.
+    heard: Instant,
     /// The session that dragged these, if nobody copied them.
     drag: Option<u32>,
     folder: Option<&'static str>,
@@ -159,7 +165,8 @@ impl Leaving {
             Out::Bytes(_, data) => data.len().div_ceil(PART),
             Out::Files(packer) => packer.length.div_ceil(FILE_PART as u64) as usize,
         };
-        Leaving { peer: peer.to_owned(), id, out, of, next: 0, taken: 0, drag: None, folder: None }
+        let (peer, heard) = (peer.to_owned(), Instant::now());
+        Leaving { peer, id, out, of, next: 0, taken: 0, heard, drag: None, folder: None }
     }
 
     /// The next part, as the message it goes in.
@@ -267,9 +274,12 @@ impl Clips {
             Job::Enable(on) => {
                 self.enabled = on;
                 if !on {
-                    self.leaving = None;
+                    self.give_up();
                     self.show(None);
                     for (peer, coming) in std::mem::take(&mut self.coming) {
+                        if coming.drag.is_some() {
+                            self.turn_away(&peer, coming.id);
+                        }
                         self.lose(&peer, coming.drag);
                     }
                 }
@@ -280,6 +290,11 @@ impl Clips {
 
     fn show(&self, moving: Option<Moving>) {
         *lock(&self.moving) = moving;
+    }
+
+    /// Tells a device to stop what it sends.
+    fn turn_away(&self, peer: &str, id: u64) {
+        let _ = (self.send)(peer, json!({ "t": "stop", "id": id, "mine": false }));
     }
 
     fn lose(&self, peer: &str, drag: Option<u32>) {
@@ -323,7 +338,8 @@ impl Clips {
             self.version += 1;
         }
         // What was dragged is on its way, and somebody waits to drop it.
-        let hauling = self.leaving.as_ref().is_some_and(|l| l.drag.is_some());
+        let hauls = |l: &Leaving| l.drag.is_some() && l.heard.elapsed() < SILENT;
+        let hauling = self.leaving.as_ref().is_some_and(hauls);
         if hauling || self.sent.get(peer) == Some(&self.version) {
             return;
         }
@@ -386,6 +402,7 @@ impl Clips {
             Moving::Failed
         } else {
             match Packer::new(paths) {
+                Ok(packer) if packer.length == 0 => Moving::Failed,
                 Ok(packer) => {
                     return self.begin(peer, Out::Files(packer), Some(session), folder);
                 }
@@ -423,7 +440,11 @@ impl Clips {
                 *lock(&self.moving) = (taken < of).then_some(moving);
             }
             if taken >= of {
-                self.leaving = None;
+                let dragged = self.leaving.take().is_some_and(|l| l.drag.is_some());
+                // What was copied had to wait for it, or was stopped by it.
+                if let Some(on) = (self.controlling)().filter(|_| dragged) {
+                    self.offer(&on);
+                }
                 return;
             }
             if next >= of || next - taken >= window {
@@ -446,6 +467,7 @@ impl Clips {
             let next = body["n"].as_u64().map(|n| n as usize + 1);
             if body["id"] == leaving.id && next.is_some_and(|n| n <= leaving.next) {
                 leaving.taken = leaving.taken.max(next.unwrap_or(0));
+                leaving.heard = Instant::now();
                 self.send_parts();
             }
         }
@@ -463,13 +485,18 @@ impl Clips {
             true => (files::LONGEST, FILE_PART, FILE_ANSWER),
             false => (MOST as u64, PART, 1),
         };
+        let drag = number("drag").and_then(|n| u32::try_from(n).ok());
+        if !self.enabled && drag.is_some() && n == 0 {
+            // Somebody waits here to drop them, and there for an answer.
+            self.turn_away(&peer, id);
+            return self.lose(&peer, drag);
+        }
         if !self.enabled || of > most / part as u64 + 1 {
             return;
         }
         let Ok(data) = BASE64_STANDARD.decode(data) else {
             return;
         };
-        let drag = number("drag").and_then(|n| u32::try_from(n).ok());
         if n == 0 {
             // One that was on its way is replaced, with what came of it.
             self.coming.remove(&peer);
@@ -534,7 +561,7 @@ impl Clips {
         if self.coming.remove(peer).is_some_and(|c| matches!(c.into, In::Files(..))) {
             self.show(Some(Moving::Failed));
         }
-        let _ = (self.send)(peer, json!({ "t": "stop", "id": id, "mine": false }));
+        self.turn_away(peer, id);
         self.lose(peer, drag);
     }
 
@@ -897,6 +924,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dragged_files_that_nobody_takes_do_not_hold_up_what_is_copied() {
+        // Sharing is off there, is switched off half way, or an older version
+        // there says nothing.
+        for how in 0..3 {
+            let (_place, clip, [(mut a, copied, to_b), (mut b, _, to_a)]) = with_files();
+            let Clip::Files(files) = clip else { panic!() };
+            let lost = Arc::new(Mutex::new(0));
+            let count = lost.clone();
+            b.lost = Box::new(move |_, session| *lock(&count) += session);
+            if how == 0 {
+                b.act(Job::Enable(false));
+            }
+            a.act(Job::Haul("b".into(), 7, files));
+            copied.copy(Clip::Text("copied".into()), false);
+            if how < 2 {
+                deliver(&to_b, "a", &mut b);
+                b.act(Job::Enable(false));
+                deliver(&to_a, "b", &mut a);
+                assert_eq!((moving(&a), *lock(&lost)), (Some(Moving::Failed), 7), "case {how}");
+            } else {
+                a.offer("c");
+                assert!(lock(&to_b).iter().all(|(to, _)| to == "b"), "it may still answer");
+                a.leaving.as_mut().unwrap().heard -= SILENT;
+            }
+            lock(&to_b).clear();
+            a.offer("c");
+            let last = lock(&to_b).pop().unwrap();
+            assert_eq!((&*last.0, &last.1["text"]), ("c", &"copied".into()), "case {how}");
+        }
+    }
+
+    #[test]
+    fn what_was_copied_goes_once_dragged_files_have_gone() {
+        let (_place, clip, [(mut a, copied, to_b), (mut b, pasted, to_a)]) = with_files();
+        let Clip::Files(files) = clip else { panic!() };
+        a.controlling = Box::new(|| Some("b".into()));
+        copied.copy(png(400_000), false);
+        a.offer("b");
+        a.act(Job::Haul("b".into(), 7, files));
+        talk((&mut a, &to_b), (&mut b, &to_a));
+        assert!(pasted.read() == Some(png(400_000)));
+    }
+
+    #[test]
+    fn a_drag_of_nothing_that_can_be_sent_is_called_off() {
+        let (_place, _, [(mut a, _, to_b), _]) = with_files();
+        a.act(Job::Haul("b".into(), 7, vec![]));
+        assert_eq!(moving(&a), Some(Moving::Failed));
+        let said = lock(&to_b).pop().unwrap().1;
+        assert_eq!((&said["t"], &said["drag"]), (&"stop".into(), &7.into()));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_folder_that_may_not_be_read_is_named_and_tried_again() {
@@ -916,6 +996,12 @@ mod tests {
         a.offer("b");
         assert_eq!(moving(&a), Some(Moving::Barred(None)));
         may(&shut, 0o700);
+        // Nor is a file dragged that can be seen but not read.
+        may(&shut.join("a.txt"), 0o000);
+        let error = files::check(&[shut.join("a.txt")]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        may(&shut.join("a.txt"), 0o600);
+        assert!(files::check(&[shut.join("a.txt")]).is_ok() && files::check(&[]).is_err());
         a.offer("b");
         assert!(!to_b.lock().unwrap().is_empty(), "the user allowed it since");
 
