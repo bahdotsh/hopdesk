@@ -161,6 +161,11 @@ class Gate:
             self._scheduled = False
         return out
 
+    def held_away(self) -> list[int]:
+        """Keys, and buttons as ``~button``, pressed while remote and not yet
+        released."""
+        return list(self._away)
+
     def _put(self, event: Event) -> None:
         with self._lock:
             last = self._queue[-1] if self._queue else None
