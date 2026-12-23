@@ -32,6 +32,12 @@ const MAX_STREAMS: usize = 64;
 const MAX_STREAMS_PER_HOST: usize = 8;
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_LONGEST: Duration = Duration::from_secs(30);
+/// For this long after a stream that worked, its device is probably coming
+/// back. A connection that waits long is one that the system asks for again
+/// ever more seldom, so short ones find it sooner.
+const EAGER: Duration = Duration::from_secs(60);
+const EAGER_TIMEOUT: Duration = Duration::from_secs(1);
+const EAGER_WAIT: Duration = Duration::from_millis(500);
 const REFUSED_LONGEST: Duration = Duration::from_secs(600);
 /// A peer that takes no byte for this long is gone.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -82,6 +88,7 @@ struct Row {
     remote: SocketAddr,
     outbound: bool,
     peer: Option<String>,
+    since: Instant,
     queue: Sender<Vec<u8>>,
     flow: Arc<Flow>,
 }
@@ -235,6 +242,19 @@ impl Lan {
         let _ = row.queue.send(framed);
     }
 
+    /// `peer` was last heard at `heard`, and nothing got through since. A
+    /// stream from before that is dead too, or takes many seconds to notice
+    /// that the network is back. One opened since then works.
+    pub(crate) fn silent(&self, peer: &str, heard: Instant) {
+        let table = lock(&self.inner.table);
+        let id = table.by_peer.get(peer).copied();
+        let id = id.filter(|id| table.rows.get(id).is_some_and(|row| row.since <= heard));
+        drop(table);
+        if let Some(id) = id {
+            self.inner.end(id, "nothing came from it");
+        }
+    }
+
     pub(crate) fn stop(self) {
         if let Some(discovery) = self.discovery {
             discovery.stop();
@@ -315,6 +335,7 @@ impl Inner {
         let mut delay = RETRY_FIRST;
         let mut refusals = 0u32;
         let mut reached: Option<String> = None;
+        let mut eager: Option<Instant> = None;
         loop {
             // Wait while the device is reached another way.
             let entries = {
@@ -337,7 +358,12 @@ impl Inner {
                     table = self.changed.wait(table).unwrap_or_else(PoisonError::into_inner);
                 }
             };
-            let timeout = if entries.len() > 1 { CONNECT_TIMEOUT_EACH } else { CONNECT_TIMEOUT };
+            let is_eager = eager.is_some_and(|until| Instant::now() < until);
+            let timeout = match entries.len() {
+                _ if is_eager => EAGER_TIMEOUT,
+                0 | 1 => CONNECT_TIMEOUT,
+                _ => CONNECT_TIMEOUT_EACH,
+            };
             let opened = entries.iter().find_map(|entry| {
                 TcpStream::connect_timeout(&entry.at, timeout).ok().map(|socket| (socket, entry))
             });
@@ -353,7 +379,10 @@ impl Inner {
                 }
             }
             if worked {
-                (wait, delay) = (RETRY_FIRST, RETRY_FIRST);
+                (wait, delay) = (EAGER_WAIT, RETRY_FIRST);
+                eager = Some(Instant::now() + EAGER);
+            } else if is_eager && refusals == 0 {
+                wait = EAGER_WAIT;
             } else {
                 delay = (delay * 2).min(RETRY_LONGEST);
             }
@@ -410,6 +439,7 @@ impl Inner {
                     remote,
                     outbound,
                     peer: None,
+                    since: Instant::now(),
                     queue,
                     flow: flow.clone(),
                 },
@@ -513,6 +543,7 @@ impl Inner {
         }
         if let Some(row) = table.rows.get_mut(&id) {
             row.peer = Some(peer.to_owned());
+            row.since = Instant::now();
         }
         table.by_peer.insert(peer.to_owned(), id);
         if older.is_none() {

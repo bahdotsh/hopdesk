@@ -83,6 +83,7 @@ enum Todo {
     Wake,
     Core(Box<CoreEvent>),
     Signal(String, String, RealtimeBody),
+    Silent(String, Instant),
     Stop,
 }
 
@@ -251,6 +252,11 @@ impl Shared {
                             (self.sink)(Event::SignalFailed(link));
                         }
                     }
+                    Todo::Silent(peer, heard) => {
+                        if let Some(lan) = &*lock(&self.lan) {
+                            lan.silent(&peer, heard);
+                        }
+                    }
                     Todo::Stop => return,
                 }
                 next = todo.try_recv().ok();
@@ -283,13 +289,19 @@ pub struct Node {
     network: (SocketAddr, Vec<PeerEntry>, bool),
 }
 
-/// Sends what the real-time links say to each other. Never waits.
+/// Tells the engine's thread what the real-time links have to say, to each
+/// other and to the streams. Never waits.
 #[derive(Clone)]
 pub struct Signaller(Sender<Todo>);
 
 impl Signaller {
     pub fn send(&self, peer: &str, link: &str, body: RealtimeBody) {
         let _ = self.0.send(Todo::Signal(peer.to_owned(), link.to_owned(), body));
+    }
+
+    /// A link ended because nothing came from `peer` after `heard`.
+    pub fn silent(&self, peer: &str, heard: Instant) {
+        let _ = self.0.send(Todo::Silent(peer.to_owned(), heard));
     }
 }
 
