@@ -1,23 +1,26 @@
 //! Dragged files: takes them from a drag that is under way, and begins one.
 //!
 //! macOS has no call for either. Both use a panel that nobody sees, under the
-//! pointer. Released over it, a drag drops nothing, for the panel takes no
-//! drops. Pressed on it, the button begins a drag of this app's own.
+//! pointer. Released over it, a drag drops nothing, for the panel asks for
+//! drags and refuses each. One that did not ask would be passed over, and the
+//! drop go to what is below it. Pressed on it, the button begins a drag of this
+//! app's own.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSDragOperation, NSDraggingContext, NSDraggingItem,
-    NSDraggingSession, NSDraggingSource, NSEvent, NSPanel, NSPasteboard, NSPasteboardNameDrag,
-    NSView, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSBackingStoreType, NSColor, NSDragOperation, NSDraggingContext, NSDraggingDestination,
+    NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSPanel,
+    NSPasteboard, NSPasteboardNameDrag, NSPasteboardTypeFileURL, NSView,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
 
@@ -27,12 +30,16 @@ use crate::{Dragging, May, Step, Taken, MARK};
 
 /// Wide enough that a hand does not leave it before macOS notices it.
 const SIZE: f64 = 160.0;
-/// Above everything, the menus and the Dock too.
-const LEVEL: isize = 1000;
+/// Above the menus and the Dock, but just below what is dragged, which macOS
+/// draws at 500: a drag passes over every window that is higher than itself.
+const LEVEL: isize = 499;
 const ICON: f64 = 48.0;
 /// How long the panel may take to be there. A drag of the user's that waits
 /// longer is left alone.
 const SOON: Duration = Duration::from_millis(200);
+/// How long a drag may take to enter the panel.
+const ENTER: Duration = Duration::from_millis(400);
+const NUDGE: Duration = Duration::from_millis(30);
 /// How long the window server and the app that drags need to follow.
 const NOTICE: Duration = Duration::from_millis(50);
 /// How long what is under the pointer needs to learn of a new drag.
@@ -134,6 +141,63 @@ define_class!(
         }
     }
 );
+
+define_class!(
+    // SAFETY: NSView's rules for subclasses are kept, and this has no Drop.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "HopdeskRefusal"]
+    #[ivars = SyncSender<()>]
+    struct Refusal;
+
+    unsafe impl NSObjectProtocol for Refusal {}
+
+    unsafe impl NSDraggingDestination for Refusal {
+        #[unsafe(method(draggingEntered:))]
+        fn entered(&self, _: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let _ = self.ivars().try_send(());
+            NSDragOperation::None
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn updated(&self, _: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            NSDragOperation::None
+        }
+
+        #[unsafe(method(prepareForDragOperation:))]
+        fn prepare(&self, _: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            false
+        }
+    }
+);
+
+/// Shows a panel around a point that refuses the drag there, and says whether
+/// that drag is over it now. Only then does it drop nothing when let go.
+fn refused(at: Point, most: Duration) -> bool {
+    let (entered, told) = mpsc::sync_channel(1);
+    let there = shown(most, move |main| {
+        let panel = panel(at, main);
+        let refusal = Refusal::alloc(main).set_ivars(entered);
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(SIZE, SIZE));
+        // SAFETY: NSView's own way to be made.
+        let refusal: Retained<Refusal> = unsafe { msg_send![super(refusal), initWithFrame: frame] };
+        // SAFETY: a constant of the framework.
+        let kinds = NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]);
+        refusal.registerForDraggedTypes(&kinds);
+        panel.setContentView(Some(&refusal));
+        show(panel);
+    });
+    // A drag looks at what is below it only when it moves.
+    let aside = Point { x: at.x + if at.x < 2.0 { 2.0 } else { -2.0 }, y: at.y };
+    let end = Instant::now() + ENTER;
+    let mut over = false;
+    while there && !over && Instant::now() < end {
+        post(LEFT_DRAGGED, aside);
+        post(LEFT_DRAGGED, at);
+        over = told.recv_timeout(NUDGE).is_ok();
+    }
+    over
+}
 
 impl Handle {
     fn begin(&self, event: &NSEvent) {
@@ -279,9 +343,9 @@ impl Drags {
                 return done(None);
             }
             let at = pointer();
-            if !shown(SOON, move |main| show(panel(at, main))) {
+            if !refused(at, SOON) {
                 hide();
-                log::info!("a drag was left alone: macOS was busy");
+                log::info!("a drag was left alone: it did not come over the panel");
                 return done(None);
             }
             // The drag is over, so the same files are not found again.
@@ -298,9 +362,8 @@ impl Drags {
         self.note_press();
         spawn(move || {
             let at = pointer();
-            if shown(GIVE_UP, move |main| show(panel(at, main))) {
-                let_go(at);
-            }
+            refused(at, GIVE_UP);
+            let_go(at);
             hide();
             done();
         });
