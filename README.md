@@ -116,9 +116,9 @@ and on again so that it starts this one.
   US keyboard. Typed text is always right.
 - Files go by copy and paste, not by dragging. They leave when the pointer
   crosses, and can be pasted when all of them are there: the settings page and the
-  menu say how far they are. Links inside a copied folder are left out, and so is
-  what makes a Mac app one. hopdesk keeps the last two copies it received until it
-  ends, and macOS may ask whether it may read the folder they are in.
+  menu say how far they are. Links inside a copied folder are left out, so a
+  copied Mac app may not open. hopdesk keeps the last two copies it received until
+  it ends. macOS may ask whether hopdesk may read the folder you copied from.
 
 - A phone controls computers but is not controlled. It lets go when its app is
   not in front.
