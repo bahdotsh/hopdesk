@@ -1,16 +1,21 @@
-//! Copied text and pictures follow the pointer.
+//! Copied text, pictures and files follow the pointer.
 //!
 //! On a thread of its own: macOS may ask the user before an app reads the
 //! clipboard, and waits for them, and a large picture takes a while to seal.
 //! It travels as ordinary sealed messages, apart from input.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::prelude::{Engine, BASE64_STANDARD};
 use hopdesk_platform::{Clip, Clipboard};
 use serde_json::{json, Value};
+
+use crate::files::{self, Packer, Unpacker};
+use crate::lock;
 
 /// The engine takes 256 KiB in a message, and this leaves room for the
 /// wrapping.
@@ -20,6 +25,12 @@ const PART: usize = 120 * 1024;
 /// Parts on their way at once. Few, so that the pointer, which shares the
 /// Wi-Fi, does not wait behind them.
 const WINDOW: usize = 2;
+/// Files are larger. The engine saves its keys for each message, which takes
+/// longer than sending it, so there are fewer: larger parts, and an answer to
+/// a few of them at once.
+const FILE_PART: usize = 180 * 1024;
+const FILE_WINDOW: usize = 4;
+const FILE_ANSWER: usize = 2;
 pub const MOST: usize = 24 * 1024 * 1024;
 
 pub enum Job {
@@ -30,11 +41,22 @@ pub enum Job {
     Part(String, Value),
     /// This device took a part of ours.
     Got(String, Value),
-    /// This device takes parts.
-    Able(String),
+    /// This device takes parts, and maybe files.
+    Able(String, bool),
+    /// This device gave up a copy: its own, or one of ours.
+    GaveUp(String, Value),
     Forget(String),
     Enable(bool),
     Stop,
+}
+
+/// How a copy of files goes, for the user to see.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Moving {
+    To(String, usize, u64),
+    From(String, usize, u64),
+    TooMuch,
+    Failed,
 }
 
 type Send = Box<dyn Fn(&str, Value) -> Result<(), String> + std::marker::Send>;
@@ -48,26 +70,79 @@ pub struct Clips {
     seen: Option<i64>,
     version: u64,
     sent: HashMap<String, u64>,
-    able: HashSet<String>,
+    /// Who takes parts, and whether files too.
+    able: HashMap<String, bool>,
     leaving: Option<Leaving>,
     coming: HashMap<String, Coming>,
     next_id: u32,
+    /// Where files from other devices are kept, for a paste to find them.
+    folder: PathBuf,
+    /// The folders in there that a paste may still need.
+    kept: Vec<PathBuf>,
+    pub moving: Arc<Mutex<Option<Moving>>>,
+}
+
+enum Out {
+    Bytes(&'static str, Vec<u8>),
+    Files(Packer),
 }
 
 struct Leaving {
     peer: String,
     id: u32,
-    kind: &'static str,
-    data: Vec<u8>,
+    out: Out,
+    of: usize,
     next: usize,
     taken: usize,
+}
+
+enum In {
+    Bytes(Vec<u8>),
+    Files(Unpacker, PathBuf, usize),
 }
 
 struct Coming {
     id: u64,
     of: usize,
     parts: usize,
-    data: Vec<u8>,
+    into: In,
+    /// What the clipboard was when it began. When the user copies something
+    /// here meanwhile, that is what they want.
+    change: i64,
+}
+
+impl Leaving {
+    fn new(peer: &str, id: u32, out: Out) -> Leaving {
+        let of = match &out {
+            Out::Bytes(_, data) => data.len().div_ceil(PART),
+            Out::Files(packer) => packer.length.div_ceil(FILE_PART as u64) as usize,
+        };
+        Leaving { peer: peer.to_owned(), id, out, of, next: 0, taken: 0 }
+    }
+
+    /// The next part, as the message it goes in.
+    fn part(&mut self) -> io::Result<Value> {
+        let mut body = json!({ "t": "part", "id": self.id, "n": self.next, "of": self.of });
+        let data = match &mut self.out {
+            Out::Bytes(kind, data) => {
+                body["kind"] = (*kind).into();
+                let start = self.next * PART;
+                BASE64_STANDARD.encode(&data[start..(start + PART).min(data.len())])
+            }
+            Out::Files(packer) => {
+                body["kind"] = "files".into();
+                body["count"] = packer.count.into();
+                BASE64_STANDARD.encode(packer.next(FILE_PART)?)
+            }
+        };
+        body["data"] = data.into();
+        self.next += 1;
+        Ok(body)
+    }
+}
+
+fn percent(done: usize, of: usize) -> u64 {
+    (done * 100 / of.max(1)) as u64
 }
 
 impl Clips {
@@ -76,7 +151,10 @@ impl Clips {
         enabled: bool,
         send: Send,
         controlling: Box<dyn Fn() -> Option<String> + std::marker::Send>,
+        folder: PathBuf,
     ) -> Clips {
+        // From an earlier run.
+        let _ = std::fs::remove_dir_all(&folder);
         Clips {
             board,
             send,
@@ -85,16 +163,21 @@ impl Clips {
             seen: None,
             version: 0,
             sent: HashMap::new(),
-            able: HashSet::new(),
+            able: HashMap::new(),
             leaving: None,
             coming: HashMap::new(),
             next_id: 0,
+            folder,
+            kept: Vec::new(),
+            moving: Arc::default(),
         }
     }
 
     pub fn run(mut self, jobs: &Receiver<Job>) {
         while let Ok(job) = jobs.recv() {
             if matches!(job, Job::Stop) {
+                self.coming.clear();
+                let _ = std::fs::remove_dir_all(&self.folder);
                 return;
             }
             self.act(job);
@@ -111,23 +194,53 @@ impl Clips {
             }
             Job::Part(peer, body) => self.on_part(peer, &body),
             Job::Got(peer, body) => self.on_got(&peer, &body),
-            Job::Able(peer) => {
-                self.able.insert(peer);
+            Job::Able(peer, files) => {
+                self.able.insert(peer, files);
             }
+            Job::GaveUp(peer, body) => self.on_gave_up(&peer, &body),
             Job::Forget(peer) => {
                 self.sent.remove(&peer);
                 self.able.remove(&peer);
-                self.coming.remove(&peer);
-                self.leaving.take_if(|l| l.peer == peer);
+                let came = self.coming.remove(&peer).is_some();
+                let left = self.leaving.take_if(|l| l.peer == peer).is_some();
+                if came || left {
+                    self.show(None);
+                }
             }
             Job::Enable(on) => {
                 self.enabled = on;
                 if !on {
                     self.leaving = None;
                     self.coming.clear();
+                    self.show(None);
                 }
             }
             Job::Stop => {}
+        }
+    }
+
+    fn show(&self, moving: Option<Moving>) {
+        *lock(&self.moving) = moving;
+    }
+
+    /// Ends a copy that is on its way out, and lets the other device know. It
+    /// has not had it, so it may be offered again.
+    fn give_up(&mut self) {
+        if let Some(Leaving { peer, id, .. }) = self.leaving.take() {
+            self.sent.remove(&peer);
+            let _ = (self.send)(&peer, json!({ "t": "stop", "id": id, "mine": true }));
+            self.show(None);
+        }
+    }
+
+    fn on_gave_up(&mut self, peer: &str, body: &Value) {
+        if body["mine"] == true {
+            let same = self.coming.get(peer).is_some_and(|c| body["id"] == c.id);
+            if same && self.coming.remove(peer).is_some() {
+                self.show(None);
+            }
+        } else if self.leaving.take_if(|l| l.peer == peer && body["id"] == l.id).is_some() {
+            self.show(Some(Moving::Failed));
         }
     }
 
@@ -143,11 +256,17 @@ impl Clips {
         if self.sent.get(peer) == Some(&self.version) {
             return;
         }
+        // It is about to be replaced, wherever it goes.
+        self.give_up();
+        self.show(None);
         self.sent.insert(peer.to_owned(), self.version);
         let Some(clip) = self.board.read() else {
             return;
         };
+        let able = self.able.get(peer).copied();
         let (kind, data) = match clip {
+            Clip::Files(paths) if able == Some(true) => return self.offer_files(peer, &paths),
+            Clip::Files(_) => return,
             Clip::Text(text) if text.is_empty() => return,
             Clip::Text(text) => {
                 let body = json!({ "t": "clip", "text": text });
@@ -158,19 +277,31 @@ impl Clips {
             }
             Clip::Png(png) => ("png", png),
         };
-        if data.len() > MOST || !self.able.contains(peer) {
+        if data.len() > MOST || able.is_none() {
             log::info!("the clipboard is too much to send: {} bytes", data.len());
             return;
         }
+        self.begin(peer, Out::Bytes(kind, data));
+    }
+
+    fn offer_files(&mut self, peer: &str, paths: &[PathBuf]) {
+        match Packer::new(paths) {
+            Ok(packer) if packer.length == 0 => {}
+            Ok(packer) => self.begin(peer, Out::Files(packer)),
+            Err(error) => {
+                // Never which: a name says a lot.
+                log::info!("the copied files were not sent: {}", error.kind());
+                self.show(Some(match error.kind() {
+                    io::ErrorKind::FileTooLarge => Moving::TooMuch,
+                    _ => Moving::Failed,
+                }));
+            }
+        }
+    }
+
+    fn begin(&mut self, peer: &str, out: Out) {
         self.next_id = self.next_id.wrapping_add(1);
-        self.leaving = Some(Leaving {
-            peer: peer.to_owned(),
-            id: self.next_id,
-            kind,
-            data,
-            next: 0,
-            taken: 0,
-        });
+        self.leaving = Some(Leaving::new(peer, self.next_id, out));
         self.send_parts();
     }
 
@@ -184,23 +315,29 @@ impl Clips {
 
     fn send_parts(&mut self) {
         while let Some(leaving) = &mut self.leaving {
-            let of = leaving.data.len().div_ceil(PART);
-            if leaving.taken >= of {
+            let Leaving { of, taken, next, .. } = *leaving;
+            let mut window = WINDOW;
+            if let Out::Files(packer) = &leaving.out {
+                window = FILE_WINDOW;
+                let moving = Moving::To(leaving.peer.clone(), packer.count, percent(taken, of));
+                *lock(&self.moving) = (taken < of).then_some(moving);
+            }
+            if taken >= of {
                 self.leaving = None;
                 return;
             }
-            if leaving.next >= of || leaving.next - leaving.taken >= WINDOW {
+            if next >= of || next - taken >= window {
                 return;
             }
-            let start = leaving.next * PART;
-            let part = &leaving.data[start..(start + PART).min(leaving.data.len())];
-            let body = json!({
-                "t": "part", "id": leaving.id, "kind": leaving.kind, "n": leaving.next,
-                "of": of, "data": BASE64_STANDARD.encode(part),
-            });
-            leaving.next += 1;
             let peer = leaving.peer.clone();
-            self.post(&peer, body);
+            match leaving.part() {
+                Ok(body) => self.post(&peer, body),
+                Err(error) => {
+                    log::info!("the copied files were not sent: {}", error.kind());
+                    self.give_up();
+                    self.show(Some(Moving::Failed));
+                }
+            }
         }
     }
 
@@ -221,42 +358,118 @@ impl Clips {
         else {
             return;
         };
-        if !self.enabled || of > (MOST / PART + 1) as u64 {
+        let is_files = body["kind"] == "files";
+        let (most, part, answer) = match is_files {
+            true => (files::LONGEST, FILE_PART, FILE_ANSWER),
+            false => (MOST as u64, PART, 1),
+        };
+        if !self.enabled || of > most / part as u64 + 1 {
             return;
         }
         let Ok(data) = BASE64_STANDARD.decode(data) else {
             return;
         };
         if n == 0 {
-            let (of, data) = (of as usize, Vec::new());
-            self.coming.insert(peer.clone(), Coming { id, of, parts: 0, data });
+            // One that was on its way is replaced, with what came of it.
+            self.coming.remove(&peer);
+            let into = if is_files {
+                match self.unpacker() {
+                    Ok((unpacker, folder)) => {
+                        let count = number("count").unwrap_or(0) as usize;
+                        In::Files(unpacker, folder, count)
+                    }
+                    Err(error) => return self.refuse(&peer, id, &error),
+                }
+            } else {
+                In::Bytes(Vec::new())
+            };
+            let (of, change) = (of as usize, self.board.change());
+            self.coming.insert(peer.clone(), Coming { id, of, parts: 0, into, change });
         }
         let Some(coming) = self.coming.get_mut(&peer).filter(|c| c.id == id) else {
             return;
         };
-        if n != coming.parts as u64 || coming.data.len() + data.len() > MOST {
-            self.coming.remove(&peer);
-            return;
+        let taken = match &mut coming.into {
+            _ if n != coming.parts as u64 || data.len() > part => {
+                Err(io::ErrorKind::InvalidData.into())
+            }
+            In::Bytes(all) if all.len() + data.len() > MOST => {
+                Err(io::ErrorKind::FileTooLarge.into())
+            }
+            In::Bytes(all) => {
+                all.extend(data);
+                Ok(())
+            }
+            In::Files(unpacker, _, count) => {
+                let done = percent(coming.parts + 1, coming.of);
+                *lock(&self.moving) = Some(Moving::From(peer.clone(), *count, done));
+                unpacker.take(&data)
+            }
+        };
+        if let Err(error) = taken {
+            return self.refuse(&peer, id, &error);
         }
         coming.parts += 1;
-        coming.data.extend(data);
         let whole = coming.parts >= coming.of;
-        let _ = (self.send)(&peer, json!({ "t": "got", "id": id, "n": n }));
-        if !whole {
-            return;
+        if whole || coming.parts.is_multiple_of(answer) {
+            let _ = (self.send)(&peer, json!({ "t": "got", "id": id, "n": n }));
         }
-        let Some(Coming { data, .. }) = self.coming.remove(&peer) else {
+        if whole {
+            self.on_whole(&peer, body["kind"].as_str());
+        }
+    }
+
+    /// A folder of its own for each copy, so that names cannot meet.
+    fn unpacker(&mut self) -> io::Result<(Unpacker, PathBuf)> {
+        crate::config::make_private_dir(&self.folder)?;
+        self.next_id = self.next_id.wrapping_add(1);
+        let folder = self.folder.join(self.next_id.to_string());
+        Ok((Unpacker::new(folder.clone())?, folder))
+    }
+
+    /// Drops what came of a copy, and tells the other device to stop.
+    fn refuse(&mut self, peer: &str, id: u64, error: &io::Error) {
+        log::info!("what another device copied was not taken: {}", error.kind());
+        if self.coming.remove(peer).is_some_and(|c| matches!(c.into, In::Files(..))) {
+            self.show(Some(Moving::Failed));
+        }
+        let _ = (self.send)(peer, json!({ "t": "stop", "id": id, "mine": false }));
+    }
+
+    fn on_whole(&mut self, peer: &str, kind: Option<&str>) {
+        let Some(Coming { into, change, .. }) = self.coming.remove(peer) else {
             return;
         };
-        let clip = match body["kind"].as_str() {
-            Some("png") if data.starts_with(b"\x89PNG\r\n\x1a\n") => Clip::Png(data),
-            Some("text") => match String::from_utf8(data) {
+        let newer = change != self.board.change();
+        let clip = match (into, kind) {
+            (In::Files(unpacker, folder, _), _) => {
+                self.show(None);
+                if newer {
+                    return;
+                }
+                match unpacker.finish() {
+                    Ok(paths) => {
+                        self.kept.push(folder);
+                        Clip::Files(paths)
+                    }
+                    Err(_) => return self.show(Some(Moving::Failed)),
+                }
+            }
+            _ if newer => return,
+            (In::Bytes(data), Some("png")) if data.starts_with(b"\x89PNG\r\n\x1a\n") => {
+                Clip::Png(data)
+            }
+            (In::Bytes(data), Some("text")) => match String::from_utf8(data) {
                 Ok(text) => Clip::Text(text),
                 Err(_) => return,
             },
             _ => return,
         };
-        self.receive(&peer, &clip);
+        self.receive(peer, &clip);
+        // The one before may still be being pasted.
+        while self.kept.len() > 2 {
+            let _ = std::fs::remove_dir_all(self.kept.remove(0));
+        }
     }
 
     fn receive(&mut self, peer: &str, clip: &Clip) {
@@ -282,7 +495,8 @@ pub fn route(jobs: &Sender<Job>, peer: &str, body: &Value) -> bool {
             Some(text) => Job::Text(peer, text.to_owned()),
             None => return true,
         },
-        Some("able") => Job::Able(peer),
+        Some("able") => Job::Able(peer, body["files"] == true),
+        Some("stop") => Job::GaveUp(peer, body.clone()),
         Some("part") => Job::Part(peer, body.clone()),
         Some("got") => Job::Got(peer, body.clone()),
         _ => return false,
@@ -310,7 +524,8 @@ mod tests {
             Ok(())
         };
         let on = move || controlling.map(str::to_owned);
-        let clips = Clips::new(board.clone(), true, Box::new(send), Box::new(on));
+        let folder = PathBuf::from("/nowhere");
+        let clips = Clips::new(board.clone(), true, Box::new(send), Box::new(on), folder);
         (clips, board, wire)
     }
 
@@ -357,7 +572,7 @@ mod tests {
         for clip in [png(PART * 7 + 5), Clip::Text("é\n".repeat(200_000))] {
             let (mut a, copied, to_b) = side(None);
             let (mut b, pasted, to_a) = side(None);
-            a.act(Job::Able("b".into()));
+            a.act(Job::Able("b".into(), true));
             copied.copy(clip.clone(), false);
             a.offer("b");
             assert_eq!(to_b.lock().unwrap().len(), WINDOW);
@@ -395,7 +610,7 @@ mod tests {
     fn a_new_copy_replaces_one_under_way_and_broken_parts_change_nothing() {
         let (mut a, copied, to_b) = side(None);
         let (mut b, pasted, to_a) = side(None);
-        a.act(Job::Able("b".into()));
+        a.act(Job::Able("b".into(), true));
         copied.copy(png(PART * 5), false);
         a.offer("b");
         copied.copy(png(PART * 3), false);
@@ -414,6 +629,109 @@ mod tests {
             b.on_part("a".into(), &body);
         }
         assert_eq!(pasted.change(), before);
+    }
+
+    type Side = (Clips, Arc<FakeClipboard>, Wire);
+
+    /// Two sides that share files, what is copied on the first, and the place.
+    fn with_files() -> (tempfile::TempDir, Clip, [Side; 2]) {
+        let place = tempfile::tempdir().unwrap();
+        let file = place.path().join("a.bin");
+        let data: Vec<u8> = (0..FILE_PART * 11 + 9).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&file, data).unwrap();
+        let mut sides = [side(None), side(None)];
+        sides[0].0.act(Job::Able("b".into(), true));
+        sides[1].0.folder = place.path().join("received");
+        let clip = Clip::Files(vec![file]);
+        sides[0].1.copy(clip.clone(), false);
+        (place, clip, sides)
+    }
+
+    fn moving(clips: &Clips) -> Option<Moving> {
+        lock(&clips.moving).clone()
+    }
+
+    #[test]
+    fn files_arrive_as_files_and_two_copies_are_kept() {
+        let (place, clip, [(mut a, copied, to_b), (mut b, pasted, to_a)]) = with_files();
+        let received = || std::fs::read_dir(place.path().join("received")).unwrap().count();
+        for round in 1..5 {
+            a.offer("b");
+            assert_eq!(moving(&a), Some(Moving::To("b".into(), 1, 0)));
+            deliver(&to_b, "a", &mut b);
+            assert_eq!(moving(&b), Some(Moving::From("a".into(), 1, 33)));
+            talk((&mut a, &to_b), (&mut b, &to_a));
+            assert_eq!((moving(&a), moving(&b)), (None, None));
+            let Some(Clip::Files(files)) = pasted.read() else { panic!() };
+            assert!(
+                files[0].ends_with("a.bin") && files[0].starts_with(place.path().join("received"))
+            );
+            let Clip::Files(from) = &clip else { panic!() };
+            assert!(std::fs::read(&files[0]).unwrap() == std::fs::read(&from[0]).unwrap());
+            assert_eq!(received(), round.min(2));
+            copied.copy(clip.clone(), false);
+        }
+        b.offer("a");
+        assert!(to_a.lock().unwrap().is_empty(), "they were sent back");
+    }
+
+    #[test]
+    fn a_copy_of_files_that_ends_early_leaves_nothing_behind() {
+        let (place, _, [(mut a, copied, to_b), (mut b, pasted, to_a)]) = with_files();
+        let left = || std::fs::read_dir(place.path().join("received")).unwrap().count();
+        // Something newer is copied there.
+        a.offer("b");
+        deliver(&to_b, "a", &mut b);
+        copied.copy(Clip::Text("newer".into()), false);
+        a.offer("b");
+        talk((&mut a, &to_b), (&mut b, &to_a));
+        assert!(pasted.read() == Some(Clip::Text("newer".into())) && left() == 0);
+        assert_eq!((moving(&a), moving(&b)), (None, None));
+
+        // Something is copied here.
+        let file = place.path().join("a.bin");
+        copied.copy(Clip::Files(vec![file.clone()]), false);
+        a.offer("b");
+        deliver(&to_b, "a", &mut b);
+        pasted.copy(Clip::Text("mine".into()), false);
+        talk((&mut a, &to_b), (&mut b, &to_a));
+        assert!(pasted.read() == Some(Clip::Text("mine".into())) && left() == 0);
+
+        // The file changes, or is gone.
+        copied.copy(Clip::Files(vec![file.clone()]), false);
+        a.offer("b");
+        std::fs::write(&file, b"short").unwrap();
+        talk((&mut a, &to_b), (&mut b, &to_a));
+        assert_eq!((moving(&a), moving(&b)), (Some(Moving::Failed), None));
+        assert_eq!(left(), 0);
+        std::fs::remove_file(&file).unwrap();
+        copied.copy(Clip::Files(vec![file]), false);
+        a.offer("b");
+        assert_eq!(moving(&a), Some(Moving::Failed));
+
+        // The other cannot write them.
+        let (place, _, [(mut a, _, to_b), (mut b, pasted, to_a)]) = with_files();
+        b.folder = place.path().join("a.bin").join("inside a file");
+        a.offer("b");
+        talk((&mut a, &to_b), (&mut b, &to_a));
+        assert_eq!(moving(&a), Some(Moving::Failed));
+        assert!(a.leaving.is_none() && b.coming.is_empty() && pasted.read().is_none());
+    }
+
+    #[test]
+    fn files_go_only_to_a_device_that_takes_them_and_are_offered_again_after_another() {
+        let (_place, _, [(mut a, _, wire), _]) = with_files();
+        a.act(Job::Able("phone".into(), false));
+        a.offer("phone");
+        a.offer("old");
+        assert!(wire.lock().unwrap().is_empty());
+        a.act(Job::Able("c".into(), true));
+        a.offer("b");
+        a.offer("c");
+        wire.lock().unwrap().clear();
+        a.offer("b");
+        let sent = std::mem::take(&mut *wire.lock().unwrap());
+        assert!(sent.iter().any(|(to, body)| to == "b" && body["t"] == "part" && body["n"] == 0));
     }
 
     #[test]

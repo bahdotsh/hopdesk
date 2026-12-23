@@ -152,6 +152,11 @@ fn text_and_images_survive_the_clipboard_and_a_secret_is_not_read() {
     let png = Clip::Png(crate::image::png(1, 1, &[1, 2, 3, 255]).unwrap());
     clipboard.write(&png);
     assert!(clipboard.read() == Some(png));
+    // A name that an address has to spell out.
+    let folder = std::env::temp_dir().canonicalize().unwrap();
+    let files = Clip::Files(vec![folder.join("ü 100%#.txt"), folder.join("b")]);
+    clipboard.write(&files);
+    assert!(clipboard.read() == Some(files));
     let board = clipboard.board();
     board.clearContents();
     unsafe {

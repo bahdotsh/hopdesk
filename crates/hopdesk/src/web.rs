@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD};
+use hopdesk_net::LINKED_ALREADY;
 use hopdesk_platform::Shell;
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -192,7 +193,9 @@ impl Desk {
         let mut extra = None;
         let done = match action {
             "code" => app.new_code().map(|_| ()),
-            "link" => word("code").and_then(|code| app.use_code(code)),
+            "link" => {
+                word("code").and_then(|code| app.use_code(code, body["leave"] == json!(true)))
+            }
             "unlink" => word("address").and_then(|address| app.unlink(address)),
             "places" => app.set_places(&body["places"]),
             "settings" => {
@@ -227,6 +230,9 @@ impl Desk {
             _ => return Answer::error(404, "no such action"),
         };
         if let Err(why) = done {
+            if why == LINKED_ALREADY {
+                return Answer::json(409, &json!({ "error": why, "leave": true }));
+            }
             return Answer::error(400, &why);
         }
         let mut view = app.state();

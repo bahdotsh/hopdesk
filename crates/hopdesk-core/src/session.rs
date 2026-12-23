@@ -38,6 +38,7 @@ pub enum Role {
 pub trait Host: Here {
     /// The devices with an open link.
     fn up(&self) -> Vec<String>;
+    /// Whether it is connected and answers.
     fn is_up(&self, peer: &str) -> bool;
     /// Every one arrives, in order, or the link ends.
     fn reliable(&mut self, peer: &str, frame: &Frame);
@@ -345,6 +346,24 @@ impl Session {
         }
     }
 
+    /// Nothing comes from a device, though the link may recover. Neither side
+    /// waits for that: input comes home, and nothing stays held down.
+    pub fn on_quiet(&mut self, peer: &str, host: &mut dyn Host) {
+        if self.peer != peer {
+            return;
+        }
+        match self.role {
+            Role::Controlling => {
+                let peer = self.go_home(Some(LOST), host);
+                // For when it hears again: until then it thinks we are there.
+                host.reliable(&peer, &Frame::Leave { session: self.claim.0 });
+            }
+            // It may still hear us, and then goes on where it was.
+            Role::Controlled => self.lift(host),
+            Role::Idle => {}
+        }
+    }
+
     pub fn on_frame(&mut self, peer: &str, frame: Frame, host: &mut dyn Host) {
         match frame {
             // A restarted device counts from zero; catch up with it, and it
@@ -468,13 +487,19 @@ impl Session {
     }
 
     /// Releases every key and button another device holds here.
-    fn let_go(&mut self, host: &mut dyn Host) {
-        if let Some(mut keys) = self.keys.take() {
+    fn lift(&mut self, host: &mut dyn Host) {
+        if let Some(keys) = &mut self.keys {
             perform(keys.release_all(), host);
         }
         for button in std::mem::take(&mut self.pressed) {
             host.button(button, false);
         }
+    }
+
+    /// Ends what another device does here.
+    fn let_go(&mut self, host: &mut dyn Host) {
+        self.lift(host);
+        self.keys = None;
         host.watch(false);
         if self.role == Role::Controlled {
             self.role = Role::Idle;

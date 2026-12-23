@@ -14,7 +14,7 @@ async function call(action, body) {
   });
   const value = await answer.json();
   if (answer.status === 401) throw new Error("Open this page from the hopdesk menu, or run: hopdesk settings");
-  if (!answer.ok) throw new Error(value.error);
+  if (!answer.ok) throw Object.assign(new Error(value.error), { leave: value.leave });
   return value;
 }
 async function act(action, body) {
@@ -22,7 +22,15 @@ async function act(action, body) {
     const value = await call(action, body);
     if (value.devices) show(value);
     return value;
-  } catch (error) { tell(error.message, true); }
+  } catch (error) {
+    tell(error.message, true);
+    // Linked already: the same again, but leaving the others.
+    if (error.leave) $("#result").append(" ", make("button", "Leave them and link", { onclick: () => link({ ...body, leave: true }) }));
+  }
+}
+async function link(body) {
+  tell("Asking the other device…");
+  if (await act("link", body)) $("#link").reset();
 }
 function tell(text, bad) {
   $("#result").textContent = text;
@@ -187,10 +195,9 @@ function drawVirtual(v) {
 }
 
 document.addEventListener("click", (e) => { if (e.target.dataset.do) act(e.target.dataset.do); });
-$("#link").onsubmit = async (e) => {
+$("#link").onsubmit = (e) => {
   e.preventDefault();
-  tell("Asking the other device…");
-  if (await act("link", { code: e.target.code.value.trim() })) e.target.reset();
+  link({ code: e.target.code.value.trim() });
 };
 $("#copy").onclick = async () => {
   await navigator.clipboard.writeText($("#code textarea").value);

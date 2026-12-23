@@ -1,11 +1,14 @@
 //! The general pasteboard.
 
+use std::path::PathBuf;
+
 use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypePNG,
-    NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypeFileURL,
+    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
 };
-use objc2_foundation::{NSData, NSDictionary, NSString};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
 
 use crate::{Clip, Clipboard};
 
@@ -45,6 +48,19 @@ fn png_of(tiff: &NSData) -> Option<Retained<NSData>> {
     }
 }
 
+/// The files on it. Finder names them by number, which `path` looks up. It
+/// writes an accent as a letter of its own, which other systems do not.
+fn files_on(board: &NSPasteboard) -> Vec<PathBuf> {
+    // SAFETY: a constant of the framework.
+    let kind = unsafe { NSPasteboardTypeFileURL };
+    let Some(items) = board.pasteboardItems() else { return vec![] };
+    let path = |url: Retained<NSString>| {
+        Some(NSURL::URLWithString(&url)?.path()?.precomposedStringWithCanonicalMapping())
+    };
+    let paths = items.iter().filter_map(|item| path(item.stringForType(kind)?));
+    paths.map(|path| PathBuf::from(path.to_string())).collect()
+}
+
 impl Clipboard for MacClipboard {
     fn change(&self) -> i64 {
         autoreleasepool(|_| self.board().changeCount() as i64)
@@ -56,6 +72,11 @@ impl Clipboard for MacClipboard {
             let types = board.types()?;
             if SECRET.iter().any(|secret| types.containsObject(&NSString::from_str(secret))) {
                 return None;
+            }
+            // The names of the files are there too, as text.
+            let files = files_on(&board);
+            if !files.is_empty() {
+                return Some(Clip::Files(files));
             }
             // SAFETY: constants of the framework.
             let (string, png, tiff) =
@@ -79,15 +100,25 @@ impl Clipboard for MacClipboard {
             let board = self.board();
             board.clearContents();
             // SAFETY: constants of the framework.
-            let done =
-                unsafe {
-                    match clip {
-                        Clip::Text(text) => board
-                            .setString_forType(&NSString::from_str(text), NSPasteboardTypeString),
-                        Clip::Png(png) => board
-                            .setData_forType(Some(&NSData::with_bytes(png)), NSPasteboardTypePNG),
+            let done = unsafe {
+                match clip {
+                    Clip::Text(text) => {
+                        board.setString_forType(&NSString::from_str(text), NSPasteboardTypeString)
                     }
-                };
+                    Clip::Png(png) => {
+                        board.setData_forType(Some(&NSData::with_bytes(png)), NSPasteboardTypePNG)
+                    }
+                    Clip::Files(files) => {
+                        let urls: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = files
+                            .iter()
+                            .filter_map(|file| file.to_str())
+                            .map(|file| NSURL::fileURLWithPath(&NSString::from_str(file)))
+                            .map(ProtocolObject::from_retained)
+                            .collect();
+                        board.writeObjects(&NSArray::from_retained_slice(&urls))
+                    }
+                }
+            };
             if !done {
                 log::info!("the clipboard was not set");
             }

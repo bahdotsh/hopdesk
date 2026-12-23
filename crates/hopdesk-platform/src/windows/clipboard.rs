@@ -12,10 +12,11 @@ use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 
-use crate::{image, Clip, Clipboard};
+use crate::{drop_list, image, Clip, Clipboard};
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 
 pub struct WindowsClipboard {
     /// What password managers put on the clipboard next to a secret.
@@ -23,6 +24,8 @@ pub struct WindowsClipboard {
     /// The same, when it holds a zero.
     history: u32,
     png: u32,
+    /// Whether files on the clipboard are to be copied or moved.
+    effect: u32,
 }
 
 /// The clipboard, open until this goes.
@@ -97,6 +100,7 @@ impl WindowsClipboard {
                 ],
                 history: RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
                 png: RegisterClipboardFormatW(w!("PNG")),
+                effect: RegisterClipboardFormatW(w!("Preferred DropEffect")),
             }
         }
     }
@@ -117,6 +121,10 @@ impl Clipboard for WindowsClipboard {
         let open = Open::new()?;
         if open.get(self.history).is_some_and(|d| d.starts_with(&[0; 4])) {
             return None;
+        }
+        let files = open.get(CF_HDROP).map(|raw| drop_list::read(&raw)).unwrap_or_default();
+        if !files.is_empty() {
+            return Some(Clip::Files(files.into_iter().map(Into::into).collect()));
         }
         if let Some(raw) = open.get(CF_UNICODETEXT) {
             let units = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c));
@@ -146,6 +154,14 @@ impl Clipboard for WindowsClipboard {
                 formats.extend(image::to_dib(png).map(|dib| (CF_DIB, dib)));
                 formats
             }
+            Clip::Files(files) => {
+                let names = files.iter().filter_map(|file| file.to_str());
+                // 1 is a copy.
+                vec![
+                    (CF_HDROP, drop_list::write(names)),
+                    (self.effect, 1u32.to_le_bytes().to_vec()),
+                ]
+            }
         };
         let Some(open) = Open::new() else {
             log::info!("another program kept the clipboard");
@@ -155,6 +171,41 @@ impl Clipboard for WindowsClipboard {
         unsafe { EmptyClipboard() };
         for (format, data) in &formats {
             open.set(*format, data);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::UI::Shell::DragQueryFileW;
+
+    use super::*;
+
+    /// On the clipboard of whoever runs it, so only where that is nobody.
+    #[test]
+    fn what_is_written_is_read_and_windows_finds_the_files() {
+        if std::env::var_os("CI").is_none() {
+            return;
+        }
+        let board = WindowsClipboard::new();
+        let picture = Clip::Png(image::png(1, 1, &[1, 2, 3, 255]).unwrap());
+        let names = [r"C:\Windows\win.ini", r"C:\a b\ü.txt"];
+        let files = Clip::Files(names.iter().map(Into::into).collect());
+        for clip in [Clip::Text("grüße\n字".into()), picture, files] {
+            let before = board.change();
+            board.write(&clip);
+            assert_ne!(board.change(), before);
+            assert!(board.read() == Some(clip), "it came out different");
+        }
+        let _open = Open::new().unwrap();
+        // SAFETY: the clipboard is open, and the buffer as long as it is said
+        // to be.
+        unsafe {
+            let list = GetClipboardData(CF_HDROP);
+            assert_eq!(DragQueryFileW(list, u32::MAX, std::ptr::null_mut(), 0), 2);
+            let mut name = [0; 260];
+            let length = DragQueryFileW(list, 1, name.as_mut_ptr(), 260) as usize;
+            assert_eq!(String::from_utf16_lossy(&name[..length]), names[1]);
         }
     }
 }

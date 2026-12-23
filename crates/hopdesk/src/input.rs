@@ -158,7 +158,7 @@ impl Host for Hands {
     }
 
     fn is_up(&self, peer: &str) -> bool {
-        self.links.is_up(peer)
+        self.links.is_heard(peer)
     }
 
     fn reliable(&mut self, peer: &str, frame: &Frame) {
@@ -469,6 +469,7 @@ impl Worker {
                 self.hands.oses.remove(&peer);
                 (self.hands.notes)(Note::Down(peer));
             }
+            LinkEvent::Quiet(peer) => self.session.on_quiet(&peer, &mut self.hands),
             LinkEvent::Frame(peer, Frame::Ping { echo, reliable, n, stamp }) => {
                 let ping = (echo, reliable, n, stamp);
                 on_ping(self.speed.as_mut(), &mut self.hands.links, &peer, ping);

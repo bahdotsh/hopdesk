@@ -1785,6 +1785,7 @@ dependencies = [
  "objc2-foundation",
  "png",
  "reis",
+ "serde",
  "tokio",
  "windows-sys 0.61.2",
  "x11rb",

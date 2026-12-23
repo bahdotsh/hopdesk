@@ -11,6 +11,7 @@ use hopdesk::phone::Touch;
 use hopdesk_core::gate::Gate;
 use hopdesk_core::wire::Os;
 use hopdesk_net::lan::PeerEntry;
+use hopdesk_net::LINKED_ALREADY;
 use hopdesk_platform::phone::Phone;
 use hopdesk_platform::{Clip, Clipboard, Shell};
 use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
@@ -90,6 +91,7 @@ impl Clipboard for Board {
                 Clip::Text(text) => {
                     ("write", "(Ljava/lang/String;)V", env.new_string(text)?.into())
                 }
+                Clip::Files(_) => return Ok(()), // none are sent to a phone
                 Clip::Png(png) => ("writePicture", "([B)V", env.byte_array_from_slice(png)?.into()),
             };
             env.call_method(board, name, kind, &[JValue::Object(&what)])?;
@@ -182,7 +184,12 @@ pub extern "system" fn Java_app_hopdesk_Native_act<'a>(
     let done = safely(|| {
         let Some(r) = running() else { return Some("hopdesk is not running".to_owned()) };
         match what.as_str() {
-            "link" => return r.app.use_code(&with).err(),
+            // The app then asks whether to leave the others.
+            "link" => {
+                let why = r.app.use_code(&with, false).err()?;
+                return Some(if why == LINKED_ALREADY { "leave?".to_owned() } else { why });
+            }
+            "leave and link" => return r.app.use_code(&with, true).err(),
             "unlink" => return r.app.unlink(&with).err(),
             "control" => r.app.control(&with),
             "back" => {

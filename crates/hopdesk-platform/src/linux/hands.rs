@@ -174,6 +174,7 @@ impl Hands {
 /// The thread that moves input holds one of these.
 pub struct EiInject {
     pub hands: Arc<Hands>,
+    pub shared: Arc<super::wayland::Shared>,
     pub asker: super::wayland::Asker,
 }
 
@@ -181,6 +182,7 @@ impl Inject for EiInject {
     fn watched(&mut self, watched: bool) {
         // The user may have moved the pointer since we last knew.
         lock(&self.hands.state).at = None;
+        self.shared.front.watched(watched);
         self.asker.ask(super::wayland::Do::Watched(watched));
     }
 
@@ -224,13 +226,10 @@ impl Inject for EiInject {
         }
         let mut lost = 0;
         for c in text.chars() {
-            match self.hands.keys.stroke(c) {
-                Some(stroke) => {
-                    for (code, down) in stroke.events(&state.held) {
-                        state.key(code, down);
-                    }
-                }
-                None => lost += 1,
+            let strokes = self.hands.keys.strokes(c);
+            lost += usize::from(strokes.is_empty());
+            for (code, down) in strokes.into_iter().flat_map(|s| s.events(&state.held)) {
+                state.key(code, down);
             }
         }
         if lost > 0 {

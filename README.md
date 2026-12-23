@@ -9,8 +9,8 @@ Android phone can be the trackpad and keyboard for any of them.
   devices you linked with a one-time code can send or receive it.
 - Cmd+C on a Mac is Ctrl+C on the others, and typed text is right whatever the two
   keyboard layouts are.
-- Copied text and pictures follow the pointer, up to 24 MB. Items a password
-  manager marks as secret stay.
+- Copied text and pictures follow the pointer, up to 24 MB, and files and folders
+  between computers, up to 1 GB. Items a password manager marks as secret stay.
 - Volume and play keys go where the pointer is.
 - If a connection drops, every key and button is let go on both sides, and it
   comes back by itself. **Ctrl+Alt+Shift+Esc** always brings the pointer back
@@ -110,16 +110,21 @@ and on again so that it starts this one.
   off and on again.
 - While a Mac has secure input on (a password field, or a terminal's Secure
   Keyboard Entry), its keyboard and mouse stay on it. The app says why.
-- A lost connection is noticed after about 3 seconds. The hotkey does not wait.
+- A lost connection is noticed after about a second. The hotkey does not wait.
 - Shortcuts go by the letter on the key when both devices have this version, and
   else by its place: then Ctrl+Z and Ctrl+Y trade places between a German and a
   US keyboard. Typed text is always right.
-- No dragging files between devices.
+- Files go by copy and paste, not by dragging. They leave when the pointer
+  crosses, and can be pasted when all of them are there: the settings page and the
+  menu say how far they are. Links inside a copied folder are left out, so a
+  copied Mac app may not open. hopdesk keeps the last two copies it received until
+  it ends. macOS may ask whether hopdesk may read the folder you copied from.
 
 - A phone controls computers but is not controlled. It lets go when its app is
   not in front.
-- A device that is linked cannot use another code. To add one more, make the
-  code on a linked computer and use it on the new device.
+- A device is in one group at a time. To add one more, make the code on a linked
+  computer and use it on the new device. A linked device that uses another
+  group's code has to leave its own, and hopdesk asks first.
 
 On Linux with Wayland, because the desktop allows no more:
 
@@ -127,11 +132,13 @@ On Linux with Wayland, because the desktop allows no more:
   45 to 48 ask again when the screens change. There, after a device moves to
   another side, the pointer does not cross within 100 pixels of a corner on that
   side until hopdesk starts again.
-- hopdesk cannot see which program is in front, so Cmd+C from a Mac is Ctrl+C in
-  a terminal too. Use Ctrl+Shift+C there.
+- Outside KDE, hopdesk knows which program is in front from what programs tell
+  screen readers. Some terminals tell nothing, such as kitty and Alacritty, and
+  Cmd+C from a Mac is Ctrl+C in those. Use Ctrl+Shift+C there.
 - Using the keyboard or mouse of a computer that another one controls does not
   take it back. Press the hotkey on the other.
-- A character that is not on the keyboard layout cannot be typed.
+- A character that the keyboard layout cannot make, also not with a dead key,
+  cannot be typed.
 - GNOME shows no tray icon without an extension. Open hopdesk from the apps
   instead, once it has run for the first time.
 

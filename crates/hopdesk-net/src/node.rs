@@ -4,6 +4,7 @@
 //! per LAN stream, and whoever calls a method of [`Node`]. The input thread
 //! never does.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -27,8 +28,9 @@ use crate::{lock, short};
 const APP_LABEL: &str = "hopdesk";
 const LINK_CODE_SECONDS: u32 = 600;
 const PROCESS_EVERY: Duration = Duration::from_millis(100);
-const LINKED_ALREADY: &str = "This device is already linked. To add another, make a code \
-    on a computer that is linked and use it on the new device.";
+/// Why a code was not used, when leaving the others would let it be.
+pub const LINKED_ALREADY: &str = "This device is already linked. To add another, make a code \
+    on a computer that is linked and use it on the new device. Or let this one leave the others.";
 /// What one message may carry, wrapping included.
 pub const MAX_MESSAGE: usize = 256 * 1024;
 
@@ -164,6 +166,8 @@ struct Shared {
     /// message and every offer, so it must not need the engine's lock.
     devices: RwLock<Vec<Device>>,
     lan: Mutex<Option<Lan>>,
+    /// Those a stream reaches now.
+    near: Arc<Mutex<BTreeSet<String>>>,
     sink: Sink,
 }
 
@@ -371,6 +375,7 @@ impl Node {
             address,
             devices: RwLock::default(),
             lan: Mutex::default(),
+            near: Arc::default(),
             sink,
         });
         shared.refresh_devices();
@@ -391,14 +396,17 @@ impl Node {
     fn start_network(&self) -> io::Result<()> {
         let (listen, peers, discovery) = &self.network;
         self.shared.core.set_status(TransportStatus::Available);
-        let sink = self.shared.sink.clone();
+        let (sink, known) = (self.shared.sink.clone(), self.shared.near.clone());
         let lan = Lan::start(
             self.shared.core.clone(),
             self.shared.address.clone(),
             *listen,
             peers,
             *discovery,
-            Box::new(move |near| sink(Event::Nearby(near))),
+            Box::new(move |near| {
+                *lock(&known) = near.iter().map(|n| n.peer.clone()).collect();
+                sink(Event::Nearby(near));
+            }),
         )?;
         *lock(&self.shared.lan) = Some(lan);
         Ok(())
@@ -449,8 +457,10 @@ impl Node {
     }
 
     /// Asks the device that made `code` to let this one in. The answer is an
-    /// [`Event::Linked`] or an [`Event::Refused`].
-    pub fn link_with_code(&self, code: &str) -> Result<String, String> {
+    /// [`Event::Linked`] or an [`Event::Refused`]. A device that is linked
+    /// already gets [`LINKED_ALREADY`], unless it may `leave` the others.
+    pub fn link_with_code(&self, code: &str, leave: bool) -> Result<String, String> {
+        let code = code.trim();
         let mut protocol = lock(&self.shared.core.protocol);
         // Making a code, or unlinking the last other device, leaves this one
         // in a group of its own, and the engine joins no second one.
@@ -458,9 +468,33 @@ impl Node {
         if let [only] = devices.as_slice() {
             protocol.unlink_device(&only.address).map_err(|e| e.to_string())?;
         } else if !devices.is_empty() {
-            return Err(LINKED_ALREADY.into());
+            // The engine looks at the code first and at the group last, so
+            // this says whether the code is any good.
+            let why = match protocol.link_device_with_code(code) {
+                Ok(maker) => return Ok(maker),
+                Err(error) => error.to_string(),
+            };
+            if !why.contains("already has a personal space") {
+                return Err(why);
+            }
+            let maker = code.split('.').nth(1).unwrap_or_default();
+            if devices.iter().any(|d| d.address == maker) {
+                return Err("These devices are linked with each other already.".into());
+            }
+            if !leave {
+                return Err(LINKED_ALREADY.into());
+            }
+            // Nothing is given up for a device that cannot answer.
+            if !lock(&self.shared.near).contains(maker) {
+                return Err("The device that made this code was not found on the network.".into());
+            }
+            protocol.unlink_device(&self.shared.address).map_err(|e| e.to_string())?;
         }
-        protocol.link_device_with_code(code.trim()).map_err(|e| e.to_string())
+        let asked = protocol.link_device_with_code(code).map_err(|e| e.to_string());
+        drop(protocol);
+        self.shared.refresh_devices();
+        (self.shared.sink)(Event::Devices);
+        asked
     }
 
     pub fn unlink(&self, address: &str) -> Result<(), String> {

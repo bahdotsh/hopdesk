@@ -148,8 +148,8 @@ class MainActivity : Activity() {
             val why = Native.act(what, with)
             runOnUiThread {
                 if (why != null) {
-                    if (what == "link") askedAt = 0
-                    say(why)
+                    if (what == "link" || what == "leave and link") askedAt = 0
+                    if (why == "leave?") askLeave(with) else say(why)
                 }
                 if (visible) refresh()
             }
@@ -278,10 +278,17 @@ class MainActivity : Activity() {
         return row
     }
 
-    private fun link(code: String) {
+    private fun link(code: String, how: String = "link") {
         askedAt = SystemClock.elapsedRealtime()
         told = ""
-        act("link", code)
+        act(how, code)
+    }
+
+    private fun askLeave(code: String) {
+        AlertDialog.Builder(this)
+            .setMessage("This phone is linked already. Leave those devices and link with this one?")
+            .setPositiveButton("Leave and link") { _, _ -> link(code, "leave and link") }
+            .setNegativeButton("Cancel", null).show()
     }
 
     private fun askCode() {

@@ -1,5 +1,7 @@
 //! This computer's keyboard, mouse, screens and clipboard.
 
+#[cfg(any(windows, test))]
+mod drop_list;
 pub mod fake;
 pub mod image;
 #[cfg(target_os = "linux")]
@@ -12,6 +14,7 @@ mod scan;
 #[cfg(windows)]
 pub mod windows;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hopdesk_core::layout::{Monitor, Side};
@@ -92,6 +95,8 @@ pub trait Shell: Send + Sync {
 pub enum Clip {
     Text(String),
     Png(Vec<u8>),
+    /// Files and folders on this computer.
+    Files(Vec<PathBuf>),
 }
 
 /// Never lets the clipboard reach a log.
@@ -100,6 +105,7 @@ impl std::fmt::Debug for Clip {
         f.write_str(match self {
             Clip::Text(_) => "Clip::Text(...)",
             Clip::Png(_) => "Clip::Png(...)",
+            Clip::Files(_) => "Clip::Files(...)",
         })
     }
 }

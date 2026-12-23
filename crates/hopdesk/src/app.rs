@@ -25,7 +25,7 @@ use hopdesk_platform::{Clip, Clipboard, Platform, Shell};
 use qrcode::{Color, EcLevel, QrCode};
 use serde_json::{json, Value};
 
-use crate::clips::{self, Clips, Job};
+use crate::clips::{self, Clips, Job, Moving};
 use crate::config::{make_private_dir, valid_places, Config};
 use crate::input::{Do, Input, Keys, Live, Note, Seat, Start, LOCKED};
 use crate::{lock, os};
@@ -75,6 +75,7 @@ pub struct App {
     node: Node,
     input: Input,
     clips: Sender<Job>,
+    moving: Arc<Mutex<Option<Moving>>>,
     state: Mutex<State>,
     todo: Sender<Msg>,
     name: String,
@@ -169,6 +170,7 @@ impl App {
             node,
             input,
             clips,
+            moving: Arc::default(),
             state: Mutex::new(state),
             todo,
             name,
@@ -180,12 +182,14 @@ impl App {
             may_elevate,
         });
         let (sender, asked) = (app.clone(), app.clone());
-        let sync = Clips::new(
+        let mut sync = Clips::new(
             app.platform.clipboard(),
             enabled,
             Box::new(move |peer, body| sender.node.send(peer, body)),
             Box::new(move || asked.input.controlling()),
+            app.root.join("received"),
         );
+        sync.moving = app.moving.clone();
         let working = app.clone();
         let spawn = |name: &str, work: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new().name(name.into()).spawn(work)
@@ -400,7 +404,10 @@ impl App {
         match note {
             Note::Up(peer) => {
                 let _ = self.clips.send(Job::Forget(peer.clone()));
-                self.send(&peer, json!({ "t": "able", "parts": 1 }));
+                self.send(
+                    &peer,
+                    json!({ "t": "able", "parts": 1, "files": !self.platform.os().is_phone() }),
+                );
                 let state = lock(&self.state);
                 let (places, why) = (places_body(&state.config), state.blocked.clone());
                 drop(state);
@@ -525,9 +532,11 @@ impl App {
         Ok(code)
     }
 
-    pub fn use_code(&self, code: &str) -> Result<(), String> {
+    /// Links this device with the maker of a code. One that is linked already
+    /// has to `leave` the others for it.
+    pub fn use_code(&self, code: &str, leave: bool) -> Result<(), String> {
         lock(&self.state).link_result = None;
-        self.node.link_with_code(code).map(|_| ())
+        self.node.link_with_code(code, leave).map(|_| ())
     }
 
     pub fn unlink(&self, address: &str) -> Result<(), String> {
@@ -673,6 +682,7 @@ impl App {
         let clip = match fake.board.read() {
             Some(Clip::Text(text)) => text,
             Some(Clip::Png(png)) => format!("a picture of {} bytes", png.len()),
+            Some(Clip::Files(files)) => format!("{} files", files.len()),
             None => String::new(),
         };
         Some(json!({
@@ -749,8 +759,25 @@ fn refused(reason: &str) -> String {
     .to_owned()
 }
 
-impl Shell for App {
-    fn status_line(&self) -> String {
+impl App {
+    /// How copied files are getting on, when there are any.
+    fn moving_line(&self) -> Option<String> {
+        let moving = lock(&self.moving).clone()?;
+        let state = lock(&self.state);
+        let files = |n| if n == 1 { "1 file".to_owned() } else { format!("{n} files") };
+        Some(match moving {
+            Moving::To(peer, n, done) => {
+                format!("Copying {} to {}: {done}%", files(n), self.device_name(&state, &peer))
+            }
+            Moving::From(peer, n, done) => {
+                format!("Copying {} from {}: {done}%", files(n), self.device_name(&state, &peer))
+            }
+            Moving::TooMuch => "The copied files are more than 1 GB and stay here".into(),
+            Moving::Failed => "The copied files did not get across".into(),
+        })
+    }
+
+    fn input_line(&self) -> String {
         let live = self.input.live();
         let state = lock(&self.state);
         if state.permission.is_some() {
@@ -780,6 +807,16 @@ impl Shell for App {
             0 => "No device connected".into(),
             1 => "1 device connected".into(),
             n => format!("{n} devices connected"),
+        }
+    }
+}
+
+impl Shell for App {
+    fn status_line(&self) -> String {
+        let line = self.input_line();
+        match self.moving_line() {
+            Some(moving) => format!("{line}. {moving}"),
+            None => line,
         }
     }
 

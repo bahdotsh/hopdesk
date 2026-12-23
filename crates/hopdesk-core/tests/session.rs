@@ -334,6 +334,32 @@ fn a_lost_move_is_repaired_and_a_click_lands_in_the_right_place() {
 }
 
 #[test]
+fn silence_brings_the_input_home_and_holds_nothing_down() {
+    let mut net = Net::new(2);
+    net.cross();
+    net.key(A, "X", true, 0);
+    net.button(A, true, 0);
+    net.settle();
+    assert_eq!(net.held(B), 2);
+    net.with(B, |s, w| s.on_quiet("a", w));
+    assert_eq!((net.role(B), net.held(B)), (Controlled, 0));
+    // Only one side heard nothing: the other goes on as if nothing was.
+    net.key(A, "X", false, 0);
+    net.button(A, false, 0);
+    net.key(A, "Q", true, 0);
+    net.settle();
+    assert_eq!(net.held(B), 1);
+    net.key(A, "Q", false, 0);
+    net.with(A, |s, w| s.on_quiet("b", w));
+    assert_eq!((net.role(A), net.bodies[A].grabbed), (Idle, false));
+    assert!(net.bodies[A].log.is_empty());
+    // What was on its way arrives once the network is back.
+    net.settle();
+    assert_eq!((net.role(B), net.held(B)), (Idle, 0));
+    net.cross();
+}
+
+#[test]
 fn a_shortcut_says_what_is_printed_on_its_key() {
     let mut net = Net::new(2);
     net.cross();

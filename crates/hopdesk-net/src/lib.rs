@@ -12,7 +12,7 @@ pub mod links;
 pub mod node;
 
 pub use links::{LinkEvent, Links};
-pub use node::{Device, Event, Node, Settings};
+pub use node::{Device, Event, Node, Settings, LINKED_ALREADY};
 pub use offline_protocol::realtime::{RealtimeBody, RealtimeSignal};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};

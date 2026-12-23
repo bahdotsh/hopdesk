@@ -1,6 +1,7 @@
 //! Linux: the desktop's portals under Wayland, the X server itself under X11.
 
 mod board;
+mod front;
 mod hands;
 mod keys;
 mod tray;
@@ -141,7 +142,7 @@ impl Platform for Wayland {
 
     fn injector(&self) -> Box<dyn Inject> {
         let (hands, asker) = (self.shared.hands.clone(), self.asker.clone());
-        Box::new(hands::EiInject { hands, asker })
+        Box::new(hands::EiInject { hands, shared: self.shared.clone(), asker })
     }
 
     fn typed(&self, usage: u16, shift: bool) -> String {
@@ -149,7 +150,7 @@ impl Platform for Wayland {
     }
 
     fn front_app(&self) -> String {
-        String::new() // Wayland tells no program about another
+        self.shared.front.app()
     }
 
     fn clipboard(&self) -> Arc<dyn Clipboard> {

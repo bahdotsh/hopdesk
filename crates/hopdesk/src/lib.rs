@@ -4,6 +4,7 @@ pub mod app;
 pub mod cli;
 mod clips;
 pub mod config;
+mod files;
 mod input;
 mod logfile;
 mod os;

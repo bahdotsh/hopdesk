@@ -32,6 +32,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::{sleep_until, Instant};
 
 use super::board::{self, Board};
+use super::front::Front;
 use super::hands::Hands;
 use super::keys::{Keys, Reader};
 use crate::lock;
@@ -88,6 +89,7 @@ pub struct Shared {
     pub keys: Arc<Keys>,
     pub hands: Arc<Hands>,
     pub board: Arc<Board>,
+    pub front: Front,
     pub state: Mutex<State>,
     folder: PathBuf,
 }
@@ -118,6 +120,7 @@ pub fn start(gate: Arc<Gate>, folder: &Path) -> Result<(Arc<Shared>, Asker), Str
         hands: Arc::new(Hands::new(keys.clone())),
         keys,
         board: Arc::new(Board::new(control)),
+        front: Front::start(folder)?,
         state: Mutex::default(),
         folder: folder.to_owned(),
     });

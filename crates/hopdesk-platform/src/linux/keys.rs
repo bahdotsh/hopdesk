@@ -20,6 +20,8 @@ struct Layout {
     /// Which of the user's layouts is in use.
     group: u32,
     compose: Option<compose::State>,
+    /// What dead keys do to the key after them.
+    table: Option<compose::Table>,
 }
 
 /// The layout, shared by the thread that reads keys and those that ask.
@@ -110,11 +112,13 @@ impl Keys {
 
     fn take(&self, context: &xkb::Context, keymap: xkb::Keymap) {
         let table = compose::Table::new_from_locale(context, &locale(), compose::COMPILE_NO_FLAGS);
+        let table = table.ok();
         *lock(&self.0) = Some(Layout {
             state: xkb::State::new(&keymap),
             keymap,
             group: 0,
-            compose: table.ok().map(|t| compose::State::new(&t, compose::STATE_NO_FLAGS)),
+            compose: table.as_ref().map(|t| compose::State::new(t, compose::STATE_NO_FLAGS)),
+            table,
         });
     }
 
@@ -196,25 +200,72 @@ impl Keys {
 
     /// The key that types `c` on the layout in use.
     pub fn stroke(&self, c: char) -> Option<Stroke> {
+        lock(&self.0).as_ref()?.stroke(c)
+    }
+
+    /// The keys that type `c` one after the other: one, or else a dead key and
+    /// the one it changes. Empty when there are none.
+    pub fn strokes(&self, c: char) -> Vec<Stroke> {
         let layout = lock(&self.0);
-        let layout = layout.as_ref()?;
+        let Some(layout) = layout.as_ref() else { return vec![] };
+        match layout.stroke(c) {
+            Some(stroke) => vec![stroke],
+            None => layout.composed(c).map_or_else(Vec::new, Vec::from),
+        }
+    }
+}
+
+impl Layout {
+    /// Every key that gives one symbol, and what it takes to get it. The usual
+    /// meaning of the first four levels, lower ones first.
+    fn all(&self) -> impl Iterator<Item = (Keysym, Stroke)> + '_ {
+        // The number pad depends on Num Lock.
+        let pad = |code: &u16| (71..=83).contains(code) || matches!(code, 55 | 96 | 98 | 117);
+        let levels = (0..4u32).flat_map(move |level| {
+            LINUX_CODES
+                .all()
+                .into_iter()
+                .filter(move |code| !pad(code))
+                .map(move |code| (level, code))
+        });
+        levels.filter_map(|(level, code)| {
+            let at = Keycode::new(u32::from(code) + XKB_OFFSET);
+            let [sym] = self.keymap.key_get_syms_by_level(at, self.group, level) else {
+                return None;
+            };
+            Some((*sym, Stroke { code, shift: level & 1 != 0, altgr: level & 2 != 0 }))
+        })
+    }
+
+    /// Caps Lock turns the case of a letter round.
+    fn with_caps(&self, c: char, mut stroke: Stroke) -> Stroke {
+        let caps = self.state.mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_LOCKED);
+        stroke.shift ^= caps && c.to_lowercase().ne(c.to_uppercase());
+        stroke
+    }
+
+    fn stroke(&self, c: char) -> Option<Stroke> {
         let want = c.to_string();
-        // Caps Lock turns the case of a letter round.
-        let caps = layout.state.mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_LOCKED);
-        let turned = caps && c.to_lowercase().ne(c.to_uppercase());
-        // The usual meaning of the first four levels. Lower ones first.
-        for level in 0..4u32 {
-            for code in LINUX_CODES.all() {
-                let at = Keycode::new(u32::from(code) + XKB_OFFSET);
-                let syms = layout.keymap.key_get_syms_by_level(at, layout.group, level);
-                // The number pad depends on Num Lock.
-                let pad = (71..=83).contains(&code) || matches!(code, 55 | 96 | 98 | 117);
-                if !pad && matches!(syms, [sym] if text_of(*sym).as_ref() == Some(&want)) {
-                    return Some(Stroke {
-                        code,
-                        shift: (level & 1 != 0) != turned,
-                        altgr: level & 2 != 0,
-                    });
+        let found = self.all().find(|(sym, _)| text_of(*sym).as_ref() == Some(&want));
+        found.map(|(_, stroke)| self.with_caps(c, stroke))
+    }
+
+    fn composed(&self, c: char) -> Option<[Stroke; 2]> {
+        let mut state = compose::State::new(self.table.as_ref()?, compose::STATE_NO_FLAGS);
+        let want = c.to_string();
+        let keys: Vec<_> = self.all().collect();
+        let dead = |sym: &Keysym| xkb::keysym_get_name(*sym).starts_with("dead_");
+        for (first, accent) in keys.iter().filter(|(sym, _)| dead(sym)) {
+            for (second, letter) in &keys {
+                let Some(typed) = text_of(*second) else { continue };
+                state.reset();
+                state.feed(*first);
+                state.feed(*second);
+                if state.status() == compose::Status::Composed
+                    && state.utf8().as_ref() == Some(&want)
+                {
+                    let letter = self.with_caps(typed.chars().next()?, *letter);
+                    return Some([*accent, letter]);
                 }
             }
         }
@@ -340,6 +391,28 @@ mod tests {
         assert_eq!(de.stroke('@'), stroke(code("Q"), false, true));
         assert_eq!(de.stroke('1'), stroke(code("1"), false, false)); // not the pad
         assert_eq!(de.stroke('字'), None);
+    }
+
+    #[test]
+    fn a_character_without_a_key_is_made_with_a_dead_one() {
+        let fr = keys("fr");
+        for c in ['ê', 'Ê', 'ï', 'Ü'] {
+            let strokes = fr.strokes(c);
+            assert_eq!(strokes.len(), 2, "{c}");
+            // Typing them gives the character back.
+            let mut typed = String::new();
+            for stroke in strokes {
+                fr.set_state(u32::from(stroke.shift) | u32::from(stroke.altgr) << 7, 0, 0, 0);
+                typed += &fr.translate(stroke.code, false).0;
+            }
+            assert_eq!(typed, c.to_string());
+        }
+        fr.set_state(0, 0, 0, 0);
+        assert_eq!(fr.strokes('é'), [fr.stroke('é').unwrap()], "it has a key of its own");
+        fr.set_state(0, 0, 2, 0);
+        let [accent, letter] = fr.strokes('ê')[..] else { panic!() };
+        assert_eq!((accent.shift, letter.shift), (false, true), "with Caps Lock on");
+        assert!(keys("us").strokes('ê').is_empty() && fr.strokes('字').is_empty());
     }
 
     #[test]

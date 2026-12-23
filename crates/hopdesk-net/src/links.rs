@@ -38,6 +38,9 @@ const RETRY: [Duration; 5] = [
 ];
 /// When there is no address to open from; a change of network wakes it sooner.
 const NO_ADDRESS_WAIT: Duration = Duration::from_secs(1);
+/// An open link carries something each quarter of a second, if only a sign of
+/// life. The link itself waits three seconds before it gives up.
+const QUIET: Duration = Duration::from_secs(1);
 const MAX_LINKS: usize = 16;
 const RECEIVE_BUFFER: usize = 256 * 1024;
 
@@ -45,6 +48,8 @@ const RECEIVE_BUFFER: usize = 256 * 1024;
 pub enum LinkEvent {
     Up(String),
     Down(String, &'static str),
+    /// Nothing came from the peer for a while. The link may yet recover.
+    Quiet(String),
     Frame(String, Frame),
 }
 
@@ -60,6 +65,10 @@ struct Link {
     /// Why it ended, when this side knows better than the link does.
     reason: Option<&'static str>,
     due: Option<Instant>,
+    /// Where the peer is, once it said so, and when it was last heard.
+    theirs: Option<SocketAddr>,
+    heard: Instant,
+    quiet: bool,
     /// For tests: sends nothing more.
     muted: bool,
 }
@@ -69,7 +78,9 @@ impl Link {
         let Some(theirs) = read(description) else {
             return false;
         };
-        urgent(&self.socket, SocketAddr::new(theirs.host, theirs.port));
+        let at = SocketAddr::new(theirs.host, theirs.port);
+        self.theirs = Some(at);
+        urgent(&self.socket, at);
         self.link.connect(&theirs, Instant::now()).is_ok()
     }
 }
@@ -270,6 +281,12 @@ impl Links {
         self.up.contains_key(peer)
     }
 
+    /// Whether it is connected and was heard just now.
+    pub fn is_heard(&self, peer: &str) -> bool {
+        let link = self.up.get(peer).and_then(|token| self.links.get(token));
+        link.is_some_and(|link| !link.quiet)
+    }
+
     pub fn is_nearby(&self, peer: &str) -> bool {
         self.nearby.contains_key(peer)
     }
@@ -282,9 +299,11 @@ impl Links {
     pub fn next_timeout(&self) -> Option<Instant> {
         let links =
             self.links.values().flat_map(|l| [l.due, l.offered_at.map(|at| at + ANSWER_WAIT)]);
+        let quiet = self.up.values().filter_map(|token| self.links.get(token));
+        let quiet = quiet.filter(|l| !l.quiet).map(|l| l.heard + QUIET);
         let opens = self.wanted().map(|peer| self.retry.get(peer).and_then(|r| r.at));
         // A peer never tried is due already.
-        links.flatten().chain(opens.map(|at| at.unwrap_or_else(Instant::now))).min()
+        links.flatten().chain(quiet).chain(opens.map(|at| at.unwrap_or_else(Instant::now))).min()
     }
 
     // -- sending ---------------------------------------------------------------
@@ -398,6 +417,10 @@ impl Links {
             };
             match link.socket.recv_from(&mut self.buffer) {
                 Ok((size, source)) => {
+                    if link.theirs == Some(source) {
+                        link.heard = Instant::now();
+                        link.quiet = false;
+                    }
                     link.link.handle_datagram(Instant::now(), source, &self.buffer[..size]);
                     self.pump(token);
                 }
@@ -423,6 +446,14 @@ impl Links {
             } else if link.due.is_some_and(|due| now >= due) {
                 link.link.handle_timeout(now);
                 self.pump(token);
+            }
+        }
+        for (peer, token) in &self.up {
+            let Some(link) = self.links.get_mut(token) else { continue };
+            if !link.quiet && now >= link.heard + QUIET {
+                link.quiet = true;
+                log::info!("nothing comes from {}", short(peer));
+                self.events.push_back(LinkEvent::Quiet(peer.clone()));
             }
         }
         let due: Vec<String> = self
@@ -477,6 +508,9 @@ impl Links {
                 offered_at: ours.then_some(now),
                 reason: None,
                 due: None,
+                theirs: None,
+                heard: now,
+                quiet: false,
                 muted: false,
             },
         );
@@ -627,6 +661,9 @@ impl Links {
         }
         log::info!("connected to {}", short(&peer));
         self.retry.remove(&peer);
+        if let Some(link) = self.links.get_mut(&token) {
+            link.heard = Instant::now();
+        }
         self.up.insert(peer.clone(), token);
         self.events.push_back(LinkEvent::Up(peer));
     }

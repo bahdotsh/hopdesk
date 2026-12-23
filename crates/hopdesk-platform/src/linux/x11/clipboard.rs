@@ -17,7 +17,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::CURRENT_TIME;
 
-use super::super::board::{bytes_of, choose, clip_of, MOST, PATIENCE, PNG, TEXT};
+use super::super::board::{bytes_of, choose, clip_of, kinds_of, MOST, PATIENCE};
 use super::Failed;
 use crate::{lock, Clip, Clipboard};
 
@@ -168,9 +168,13 @@ impl Desk {
         let names = asked.into_iter().filter_map(|cookie| cookie.reply().ok());
         let offered: Vec<String> =
             names.map(|r| String::from_utf8_lossy(&r.name).into_owned()).collect();
-        let Some(kind) = choose(&offered) else { return Ok(None) };
-        let data = self.convert(self.atom(kind)?)?;
-        Ok(data.and_then(|data| clip_of(kind, data)))
+        for kind in choose(&offered) {
+            let data = self.convert(self.atom(kind)?)?;
+            if let Some(clip) = data.and_then(|data| clip_of(kind, data)) {
+                return Ok(Some(clip));
+            }
+        }
+        Ok(None)
     }
 
     // -- answering ----------------------------------------------------------
@@ -183,11 +187,7 @@ impl Desk {
     ) -> Result<(), Failed> {
         // Old programs leave the property out and mean the target.
         let property = if ask.property == x11rb::NONE { ask.target } else { ask.property };
-        let kinds: &[&str] = match ours {
-            Some(Clip::Text(_)) => &TEXT,
-            Some(Clip::Png(_)) => &[PNG],
-            None => &[],
-        };
+        let kinds = ours.map_or(&[][..], kinds_of);
         let mut given = false;
         if ask.target == self.atoms.TARGETS {
             let mut all = vec![self.atoms.TARGETS];
