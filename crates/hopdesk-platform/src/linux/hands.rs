@@ -224,13 +224,10 @@ impl Inject for EiInject {
         }
         let mut lost = 0;
         for c in text.chars() {
-            match self.hands.keys.stroke(c) {
-                Some(stroke) => {
-                    for (code, down) in stroke.events(&state.held) {
-                        state.key(code, down);
-                    }
-                }
-                None => lost += 1,
+            let strokes = self.hands.keys.strokes(c);
+            lost += usize::from(strokes.is_empty());
+            for (code, down) in strokes.into_iter().flat_map(|s| s.events(&state.held)) {
+                state.key(code, down);
             }
         }
         if lost > 0 {

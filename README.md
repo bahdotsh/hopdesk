@@ -132,7 +132,8 @@ On Linux with Wayland, because the desktop allows no more:
   a terminal too. Use Ctrl+Shift+C there.
 - Using the keyboard or mouse of a computer that another one controls does not
   take it back. Press the hotkey on the other.
-- A character that is not on the keyboard layout cannot be typed.
+- A character that the keyboard layout cannot make, also not with a dead key,
+  cannot be typed.
 - GNOME shows no tray icon without an extension. Open hopdesk from the apps
   instead, once it has run for the first time.
 
