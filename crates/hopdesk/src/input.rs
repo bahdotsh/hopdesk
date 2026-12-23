@@ -120,6 +120,33 @@ impl Asker {
     }
 }
 
+/// An answer that the thread waits for. Dropped without one, as when the
+/// system's side of it failed or never ran, it gives the other answer itself.
+struct Owed {
+    asker: Asker,
+    otherwise: Mutex<Option<Do>>,
+}
+
+impl Owed {
+    fn new(asker: Asker, otherwise: Do) -> Owed {
+        Owed { asker, otherwise: Mutex::new(Some(otherwise)) }
+    }
+
+    fn give(&self, answer: Do) {
+        lock(&self.otherwise).take();
+        self.asker.ask(answer);
+    }
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        if let Some(otherwise) = lock(&self.otherwise).take() {
+            log::error!("the system gave no answer about a drag");
+            self.asker.ask(otherwise);
+        }
+    }
+}
+
 /// What the thread starts from, made first so that events may queue.
 pub struct Seat {
     poll: Poll,
@@ -275,7 +302,8 @@ impl Host for Hands {
                 false
             }
         };
-        let done = move |files| asker.ask(Do::DragTaken(files));
+        let owed = Owed::new(asker, Do::DragTaken(None));
+        let done = move |files| owed.give(Do::DragTaken(files));
         self.platform.take_drag(Box::new(may), Box::new(done));
     }
 
@@ -304,13 +332,17 @@ impl Host for Hands {
             return asker.ask(Do::DragStep(Dragging::Failed));
         };
         self.drag_from = at;
-        let step = move |step| asker.ask(Do::DragStep(step));
+        let owed = Owed::new(asker, Do::DragStep(Dragging::Failed));
+        let step = move |step| match step {
+            Dragging::Press => owed.asker.ask(Do::DragStep(step)),
+            Dragging::Began | Dragging::Failed => owed.give(Do::DragStep(step)),
+        };
         self.platform.start_drag(files, at, own, Arc::new(step));
     }
 
     fn cancel_drag(&mut self) {
-        let asker = self.asker.clone();
-        self.platform.cancel_drag(Box::new(move || asker.ask(Do::DragCancelled)));
+        let owed = Owed::new(self.asker.clone(), Do::DragCancelled);
+        self.platform.cancel_drag(Box::new(move || owed.give(Do::DragCancelled)));
     }
 
     fn keep_files(&mut self) {
@@ -648,5 +680,31 @@ impl Worker {
             let (x, y) = *lock(&self.hands.home);
             self.hands.ungrab(x, y);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_about_a_drag_comes_once_also_when_nobody_gives_it() {
+        let seat = Seat::new().unwrap();
+        let owed = || Owed::new(seat.asker.clone(), Do::DragTaken(None));
+        let answers = || seat.waiting.try_iter().collect::<Vec<_>>();
+
+        owed().give(Do::DragTaken(Some(vec![])));
+        assert!(matches!(answers()[..], [Do::DragTaken(Some(_))]));
+
+        drop(owed()); // as when the thread for it was not made
+        assert!(matches!(answers()[..], [Do::DragTaken(None)]));
+
+        let lost = owed();
+        let failed = std::thread::spawn(move || {
+            let _lost = lost;
+            panic!("on purpose");
+        });
+        assert!(failed.join().is_err());
+        assert!(matches!(answers()[..], [Do::DragTaken(None)]));
     }
 }
