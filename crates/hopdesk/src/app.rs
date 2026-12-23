@@ -525,9 +525,11 @@ impl App {
         Ok(code)
     }
 
-    pub fn use_code(&self, code: &str) -> Result<(), String> {
+    /// Links this device with the maker of a code. One that is linked already
+    /// has to `leave` the others for it.
+    pub fn use_code(&self, code: &str, leave: bool) -> Result<(), String> {
         lock(&self.state).link_result = None;
-        self.node.link_with_code(code).map(|_| ())
+        self.node.link_with_code(code, leave).map(|_| ())
     }
 
     pub fn unlink(&self, address: &str) -> Result<(), String> {

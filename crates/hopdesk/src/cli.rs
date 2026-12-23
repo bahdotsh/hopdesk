@@ -41,6 +41,7 @@ Usage: hopdesk [--profile NAME] [COMMAND]
   status               show the devices and who has control
   code                 make a code that links another device
   link CODE            link this device with a code from another
+      --leave            leave the devices it is linked with now
   unlink DEVICE        unlink a device
   lock | unlock        keep the pointer on this device, or let it go again
   back                 bring the pointer back to this device
@@ -65,6 +66,7 @@ struct Args {
     background: bool,
     /// Started by the task that runs it as administrator.
     by_task: bool,
+    leave: bool,
     seconds: f64,
 }
 
@@ -82,6 +84,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Args>, String> {
         verbose: false,
         background: false,
         by_task: false,
+        leave: false,
         seconds: 10.0,
     };
     let mut parser = lexopt::Parser::from_iter(args);
@@ -124,6 +127,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Args>, String> {
             }
             Long("verbose") => out.verbose = true,
             Long("background") => out.background = true,
+            Long("leave") => out.leave = true,
             Long("by-task") => out.by_task = true,
             Long("seconds") => {
                 out.seconds =
@@ -396,7 +400,10 @@ fn ask(args: &Args) -> Result<(), String> {
             eprintln!("On the other device: hopdesk link CODE. It works once, for ten minutes.");
         }
         "link" => {
-            call("link", json!({ "code": word.ok_or("link needs the code")? }))?;
+            call(
+                "link",
+                json!({ "code": word.ok_or("link needs the code")?, "leave": args.leave }),
+            )?;
             println!("Asked the other device. `hopdesk status` shows it once it is linked.");
         }
         "unlink" => {

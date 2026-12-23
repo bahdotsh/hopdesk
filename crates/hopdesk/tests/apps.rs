@@ -126,7 +126,7 @@ fn desk(root: &Path) -> (Side, Side) {
     let pc = Side::start(root, Os::Windows, &[&mac]);
     within(SETUP, "they meet", || pc.app.state()["nearby"] == 1);
     let code = mac.app.new_code().unwrap();
-    within(SETUP, "the code is taken", || pc.app.use_code(&code).is_ok());
+    within(SETUP, "the code is taken", || pc.app.use_code(&code, false).is_ok());
     within(SETUP, "both connect", || mac.is_up() && pc.is_up());
     let both = |side: &Side| side.app.state()["desk"].as_object().unwrap().len() == 2;
     until("both know both screens", || both(&mac) && both(&pc));
@@ -210,7 +210,7 @@ fn a_phone_works_a_computer_that_has_no_other_device() {
     let touch = Touch::new(gate);
     within(SETUP, "they meet", || phone.state()["nearby"] == 1);
     let code = pc.app.new_code().unwrap();
-    within(SETUP, "the code is taken", || phone.use_code(&code).is_ok());
+    within(SETUP, "the code is taken", || phone.use_code(&code, false).is_ok());
     until("the phone knows the PC", || phone.state()["desk"][pc.app.address()].is_object());
     until("the PC knows the phone", || {
         let state = pc.app.state();
@@ -261,7 +261,7 @@ fn nothing_is_placed_beside_screens_not_known_yet() {
         let b = Side::with(dir.path(), Os::Linux, &[&a], screen(Os::Linux));
         within(SETUP, "they meet", || b.app.state()["nearby"] == 1);
         let code = a.app.new_code().unwrap();
-        within(SETUP, "the code is taken", || b.app.use_code(&code).is_ok());
+        within(SETUP, "the code is taken", || b.app.use_code(&code, false).is_ok());
         within(SETUP, "both connect", || a.is_up() && b.is_up());
         std::thread::sleep(Duration::from_millis(500)); // enough for a wrong place
         let late = if blind == Os::Macos { &a } else { &b };
@@ -294,12 +294,14 @@ fn a_dead_link_lets_go_of_everything_on_both_sides_and_comes_back() {
     let cut = Instant::now();
     mac.app.mute();
     pc.app.mute();
-    until("both let go", || mac.role() == Role::Idle && pc.role() == Role::Idle);
+    until("both let go", || {
+        mac.role() == Role::Idle && pc.seen().keys.is_empty() && pc.seen().buttons.is_empty()
+    });
     println!("noticed after {:?}", cut.elapsed());
-    assert!(cut.elapsed() < Duration::from_secs(8));
-    assert!(pc.seen().keys.is_empty() && pc.seen().buttons.is_empty());
+    assert!(cut.elapsed() < Duration::from_millis(2500), "the link itself ends after 3 s");
     assert!(!mac.fake.grabbed() && !mac.gate.remote());
     assert_eq!(mac.app.live().notice.as_deref(), Some("the connection was lost"));
+    until("the link ends", || pc.role() == Role::Idle);
     until("it comes back", || mac.is_up() && pc.is_up());
 }
 
@@ -378,7 +380,7 @@ fn unlinking_ends_control_and_forgets_the_device() {
     let dir = tempfile::tempdir().unwrap();
     let (mac, pc) = desk(dir.path());
     let code = mac.app.new_code().unwrap();
-    assert!(pc.app.use_code(&code).unwrap_err().contains("already linked"));
+    assert!(pc.app.use_code(&code, false).unwrap_err().contains("each other already"));
     cross(&mac, &pc);
     mac.key("A", true, 0, "a");
     until("a key is held", || !pc.seen().keys.is_empty());
@@ -391,7 +393,7 @@ fn unlinking_ends_control_and_forgets_the_device() {
     // Either may invite the other again, also when both made a code.
     for (from, to) in [(&mac, &pc), (&pc, &mac)] {
         let (code, _) = (from.app.new_code().unwrap(), to.app.new_code().unwrap());
-        within(SETUP, "the code is taken", || to.app.use_code(&code).is_ok());
+        within(SETUP, "the code is taken", || to.app.use_code(&code, false).is_ok());
         within(SETUP, "both connect again", || mac.is_up() && pc.is_up());
         to.app.unlink(from.app.address()).unwrap();
         until("both forget again", || !mac.is_up() && !pc.is_up());

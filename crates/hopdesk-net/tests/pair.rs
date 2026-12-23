@@ -121,6 +121,7 @@ fn start(store: &Store, name: &str, peers: &[&Side]) -> Side {
                 let mut seen = sees.lock().unwrap();
                 match event {
                     LinkEvent::Up(_) => seen.links.push("up".into()),
+                    LinkEvent::Quiet(_) => seen.links.push("quiet".into()),
                     LinkEvent::Down(_, why) => seen.links.push(format!("down: {why}")),
                     LinkEvent::Frame(peer, Frame::Ping { echo: false, reliable, n, stamp }) => {
                         let echo = Frame::Ping { echo: true, reliable, n, stamp };
@@ -208,7 +209,7 @@ fn link(a: &Side, b: &Side) {
         }
         assert!(Instant::now() < end, "never linked: {last}; linked on a, on b: {sides:?}");
         if !sides.1 {
-            if let Err(error) = b.node.link_with_code(&code) {
+            if let Err(error) = b.node.link_with_code(&code, false) {
                 last = error.to_string();
             }
         }
@@ -242,6 +243,46 @@ fn a_dropped_link_reports_down_once_and_comes_back() {
     until("up, down, up", || a.link_log().len() == 3 && b.link_log().len() == 3);
     both_up(&a, &b);
     assert_eq!(b.link_log().iter().filter(|l| l.starts_with("down")).count(), 1);
+}
+
+#[test]
+fn silence_is_noticed_before_the_link_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = pair(dir.path());
+    link(&a, &b);
+    both_up(&a, &b);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!((a.link_log(), b.link_log()), (vec!["up".into()], vec!["up".into()]), "idle");
+    let since = Instant::now();
+    b.job(Links::mute);
+    until("quiet", || a.link_log().len() == 2);
+    assert!(since.elapsed() < Duration::from_secs(2), "{:?}", since.elapsed());
+    until("lost", || a.link_log().len() >= 3);
+    assert_eq!(a.link_log()[1..3], ["quiet", "down: lost"]);
+}
+
+#[test]
+fn a_linked_device_can_leave_for_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = pair(dir.path());
+    link(&a, &b);
+    both_up(&a, &b);
+    let c = start(&Store::new(dir.path(), "c"), "c", &[&a, &b]);
+    let code = c.node.create_link_code().unwrap();
+    assert!(b.node.link_with_code(&code, false).unwrap_err().contains("already linked"));
+    // A code that cannot work costs nothing.
+    let gone = format!("{}x", &code[..code.len() - 5]);
+    assert!(b.node.link_with_code(&gone, true).is_err());
+    let own = a.node.create_link_code().unwrap();
+    assert!(b.node.link_with_code(&own, true).unwrap_err().contains("each other"));
+    assert!(b.node.is_linked(a.node.address()) && a.node.is_linked(b.node.address()));
+
+    within(SETUP, "it left", || b.node.link_with_code(&code, true).is_ok());
+    within(SETUP, "linked with the other", || {
+        b.node.is_linked(c.node.address()) && c.node.is_linked(b.node.address())
+    });
+    within(SETUP, "the first one knows", || !a.node.is_linked(b.node.address()));
+    assert!(!b.node.is_linked(a.node.address()) && !c.node.is_linked(a.node.address()));
 }
 
 #[test]
@@ -285,8 +326,8 @@ fn messages_come_only_from_linked_devices_and_no_link_opens_without_linking() {
 fn a_wrong_code_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = pair(dir.path());
-    assert!(b.node.link_with_code("not a code").is_err());
-    assert!(a.node.link_with_code(&a.node.create_link_code().unwrap()).is_err());
+    assert!(b.node.link_with_code("not a code", false).is_err());
+    assert!(a.node.link_with_code(&a.node.create_link_code().unwrap(), false).is_err());
 }
 
 #[test]

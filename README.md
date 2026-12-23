@@ -110,7 +110,7 @@ and on again so that it starts this one.
   off and on again.
 - While a Mac has secure input on (a password field, or a terminal's Secure
   Keyboard Entry), its keyboard and mouse stay on it. The app says why.
-- A lost connection is noticed after about 3 seconds. The hotkey does not wait.
+- A lost connection is noticed after about a second. The hotkey does not wait.
 - Shortcuts go by the letter on the key when both devices have this version, and
   else by its place: then Ctrl+Z and Ctrl+Y trade places between a German and a
   US keyboard. Typed text is always right.
@@ -118,8 +118,9 @@ and on again so that it starts this one.
 
 - A phone controls computers but is not controlled. It lets go when its app is
   not in front.
-- A device that is linked cannot use another code. To add one more, make the
-  code on a linked computer and use it on the new device.
+- A device is in one group at a time. To add one more, make the code on a linked
+  computer and use it on the new device. A linked device that uses another
+  group's code has to leave its own, and hopdesk asks first.
 
 On Linux with Wayland, because the desktop allows no more:
 
