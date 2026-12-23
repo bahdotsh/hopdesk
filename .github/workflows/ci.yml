@@ -1,7 +1,21 @@
 name: ci
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths-ignore: ["**.md"]
+  # Run it by hand to get the apps from a branch.
+  workflow_dispatch:
 permissions:
   contents: read
+# A new push to a pull request stops the run for the old one.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  # Nobody debugs these builds, and without it they are faster and cache smaller.
+  CARGO_PROFILE_DEV_DEBUG: 0
 jobs:
   test:
     strategy:
@@ -12,23 +26,29 @@ jobs:
     env:
       AWS_LC_SYS_PREBUILT_NASM: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev xvfb
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Pull requests can read the cache of main, but not of each other.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - if: runner.os != 'Linux'
         run: cargo test --workspace --locked
       - if: runner.os == 'Linux'
         run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --workspace --locked
-      - if: runner.os == 'macOS'
+      # The release build is half of the time, so pull requests go without it.
+      - if: github.event_name != 'pull_request' && runner.os == 'macOS'
         run: |
           scripts/build-mac-app.sh
           ditto -c -k --keepParent target/hopdesk.app target/hopdesk-mac.zip
-      - if: runner.os != 'macOS'
+      - if: github.event_name != 'pull_request' && runner.os != 'macOS'
         run: cargo build --release --locked -p hopdesk
-      - uses: actions/upload-artifact@v4
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
         with:
           name: hopdesk-${{ runner.os }}
           path: |
@@ -39,17 +59,21 @@ jobs:
   android:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
+          cache: gradle
       - run: rustup toolchain install stable --profile minimal --target aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo install cargo-ndk --locked
       - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "platforms;android-36" > /dev/null
       - run: ./gradlew assembleDebug testDebugUnitTest lintDebug
         working-directory: android
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hopdesk-android
           path: android/app/build/outputs/apk/debug/app-debug.apk
