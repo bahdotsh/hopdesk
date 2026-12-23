@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -33,6 +33,10 @@ use crate::{lock, os};
 const POLL: Duration = Duration::from_millis(500);
 /// A wall-clock jump this long between two polls means the computer slept.
 const SLEPT: Duration = Duration::from_secs(10);
+/// A new address that is still there after this long is here to stay.
+const SETTLE: Duration = Duration::from_millis(100);
+/// One that went may come back, as when Wi-Fi roams.
+const ROAM: Duration = Duration::from_secs(2);
 const CODE_LIFE: Duration = Duration::from_secs(600);
 /// How long to wait before each try to join a network again.
 const RETRY: [u64; 5] = [0, 2, 5, 10, 20];
@@ -262,14 +266,16 @@ impl App {
     }
 
     fn work(&self, waiting: &Receiver<Msg>) {
-        let mut network = local_addresses();
-        let mut settled = network.clone();
+        let mut network = Network::new(local_addresses().unwrap_or_default(), Instant::now());
+        let mut look = Instant::now() + POLL;
+        // Whether the next try starts all of the network again.
+        let mut whole = false;
         let (mut last, mut woke) = (SystemTime::now(), None::<Instant>);
         let mut retry: Option<(usize, Instant)> = None;
         let mut next = Instant::now() + POLL;
         let mut count = 0u32;
         loop {
-            let due = retry.map_or(next, |(_, at)| at.min(next));
+            let due = retry.map_or(next, |(_, at)| at.min(next)).min(look);
             match waiting.recv_timeout(due.saturating_duration_since(Instant::now())) {
                 Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                 Ok(Msg::Net(event)) => self.on_net(event),
@@ -280,15 +286,31 @@ impl App {
                         woke = Some(Instant::now());
                         log::info!("reconnecting: the computer woke");
                         self.input.ask(Do::EndLinks);
-                        retry = Some((0, Instant::now()));
+                        (retry, whole) = (Some((0, Instant::now())), true);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
             let now = Instant::now();
+            if now >= look {
+                if local_addresses().is_some_and(|held| network.changed(held, now)) {
+                    log::info!("the network changed");
+                    self.input.ask(Do::Moved(network.held.clone()));
+                    retry = Some((0, now));
+                }
+                look = now + if network.is_new() { SETTLE } else { POLL };
+            }
             if let Some((tries, at)) = retry.filter(|(_, at)| *at <= now) {
-                retry = match self.node.restart_network() {
-                    Ok(()) => None,
+                let done = if whole {
+                    self.node.restart_network()
+                } else {
+                    self.node.follow_network(&network.held)
+                };
+                retry = match done {
+                    Ok(()) => {
+                        whole = false;
+                        None
+                    }
                     Err(error) => {
                         log::info!("the network is not ready: {error}");
                         let wait = RETRY[(tries + 1).min(RETRY.len() - 1)];
@@ -312,15 +334,6 @@ impl App {
             }
             self.try_capture();
             self.look_monitors();
-            // Two readings that agree: an address goes and comes as Wi-Fi roams.
-            let seen = local_addresses();
-            if seen == network && seen != settled {
-                settled.clone_from(&seen);
-                log::info!("reconnecting: the network changed");
-                self.input.ask(Do::EndLinks);
-                retry = Some((0, Instant::now()));
-            }
-            network = seen;
         }
     }
 
@@ -727,11 +740,52 @@ fn cut(text: &str, most: usize) -> String {
     text.chars().take(most).collect()
 }
 
-/// Which addresses this computer has. The newer kind comes and goes by itself,
-/// so it says nothing about a change of network.
-fn local_addresses() -> BTreeSet<std::net::IpAddr> {
-    let all = if_addrs::get_if_addrs().unwrap_or_default();
-    all.iter().map(if_addrs::Interface::ip).filter(|ip| ip.is_ipv4()).collect()
+/// Which addresses this computer has, unless the system does not say.
+fn local_addresses() -> Option<BTreeSet<IpAddr>> {
+    let all = if_addrs::get_if_addrs().ok()?;
+    Some(all.iter().map(if_addrs::Interface::ip).collect())
+}
+
+/// Tells a change of network from an address that only comes and goes.
+struct Network {
+    /// As last read.
+    held: BTreeSet<IpAddr>,
+    /// Since when it is like that, by its IPv4 addresses. The newer kind comes
+    /// and goes by itself, so it says nothing about a change of network.
+    since: Instant,
+    /// What the rest of the app knows of.
+    settled: BTreeSet<IpAddr>,
+}
+
+impl Network {
+    fn new(held: BTreeSet<IpAddr>, now: Instant) -> Network {
+        let settled = v4(&held);
+        Network { held, since: now, settled }
+    }
+
+    /// Whether it has an address that the rest of the app does not know of.
+    fn is_new(&self) -> bool {
+        !v4(&self.held).is_subset(&self.settled)
+    }
+
+    /// Takes a reading, and says whether to act on a change now.
+    fn changed(&mut self, held: BTreeSet<IpAddr>, now: Instant) -> bool {
+        if v4(&held) != v4(&self.held) {
+            self.since = now;
+        }
+        self.held = held;
+        let wait = if self.is_new() { SETTLE } else { ROAM };
+        let seen = v4(&self.held);
+        let act = seen != self.settled && now.duration_since(self.since) >= wait;
+        if act {
+            self.settled = seen;
+        }
+        act
+    }
+}
+
+fn v4(all: &BTreeSet<IpAddr>) -> BTreeSet<IpAddr> {
+    all.iter().filter(|ip| ip.is_ipv4()).copied().collect()
 }
 
 /// A QR code for a phone's camera: its rows, with a 1 for each dark square.
@@ -841,5 +895,44 @@ impl Shell for App {
 
     fn on_wake(&self) {
         let _ = self.todo.send(Msg::Wake);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_address_counts_soon_and_a_lost_one_may_come_back() {
+        let held = |all: &[&str]| -> BTreeSet<IpAddr> {
+            all.iter().map(|ip| ip.parse().unwrap()).collect()
+        };
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (home, away) = (held(&["127.0.0.1", "192.168.1.5"]), held(&["127.0.0.1"]));
+        let mut network = Network::new(home.clone(), start);
+
+        // Gone for a moment, and back: nothing happened.
+        assert!(!network.changed(away.clone(), at(500)));
+        assert!(!network.changed(away.clone(), at(2000)));
+        assert!(!network.changed(home.clone(), at(2400)));
+        assert!(!network.changed(home.clone(), at(9000)));
+
+        // Gone for longer, and told once.
+        assert!(!network.changed(away.clone(), at(10_000)));
+        assert!(network.changed(away.clone(), at(12_000)));
+        assert!(!network.changed(away.clone(), at(20_000)));
+
+        // Back: soon, but not from one reading.
+        assert!(!network.changed(home.clone(), at(21_000)));
+        assert!(network.is_new());
+        assert!(network.changed(home.clone(), at(21_100)));
+        assert!(!network.is_new());
+
+        // The newer kind says nothing, but is known.
+        let more = held(&["127.0.0.1", "192.168.1.5", "2001:db8::1"]);
+        assert!(!network.changed(more.clone(), at(30_000)));
+        assert!(!network.changed(more.clone(), at(40_000)));
+        assert_eq!(network.held, more);
     }
 }

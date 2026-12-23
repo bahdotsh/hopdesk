@@ -8,7 +8,7 @@
 //! Lock order: the table here, then the engine. Holding the table while the
 //! engine hears of a stream keeps "up" and "down" in the order they happened.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -38,6 +38,9 @@ const RETRY_LONGEST: Duration = Duration::from_secs(30);
 const EAGER: Duration = Duration::from_secs(60);
 const EAGER_TIMEOUT: Duration = Duration::from_secs(1);
 const EAGER_WAIT: Duration = Duration::from_millis(500);
+/// For this long after a change of network, a device found before it is still
+/// looked for where it was. By then it is found again, or it is not here.
+const FOUND_BEFORE: Duration = Duration::from_secs(60);
 /// How often a stream that waits looks whether it was ended.
 #[cfg(windows)]
 const LOOK_EVERY: Duration = Duration::from_millis(250);
@@ -45,6 +48,9 @@ const REFUSED_LONGEST: Duration = Duration::from_secs(600);
 /// A peer that takes no byte for this long is gone.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_QUEUED: usize = 4 * 1024 * 1024;
+
+/// What the keys of devices that discovery found start with.
+pub(crate) const FOUND: &str = "dns-sd:";
 
 /// Somewhere to connect, and who should be there.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +113,10 @@ struct Connector {
     entries: Vec<PeerEntry>,
     /// Its record is gone: keep the stream, but do not open another.
     retired: bool,
+    /// It retires by itself then, unless it is found again.
+    until: Option<Instant>,
+    /// The thread it belongs to. One with another number ends.
+    run: u64,
 }
 
 #[derive(Default)]
@@ -119,6 +129,21 @@ struct Table {
 }
 
 impl Table {
+    fn number(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    /// Whether a stream reaches one of `entries` now.
+    fn reaches(&self, entries: &[PeerEntry]) -> bool {
+        entries.iter().any(|entry| {
+            entry.expected.as_ref().is_some_and(|peer| self.by_peer.contains_key(peer))
+                || self.rows.values().any(|row| {
+                    row.outbound && row.peer.is_some() && row.remote == canonical(entry.at)
+                })
+        })
+    }
+
     fn near(&self) -> Vec<Near> {
         self.by_peer
             .iter()
@@ -143,6 +168,7 @@ pub(crate) struct Inner {
 pub(crate) struct Lan {
     inner: Arc<Inner>,
     port: u16,
+    discover: bool,
     discovery: Option<Discovery>,
 }
 
@@ -212,27 +238,31 @@ impl Lan {
     ) -> io::Result<Lan> {
         let listener = listen(at)?;
         let port = listener.local_addr()?.port();
-        let inner = Arc::new(Inner {
-            core,
-            me: me.clone(),
-            table: Mutex::default(),
-            changed: Condvar::new(),
-            on_near,
-        });
+        let inner =
+            Arc::new(Inner { core, me, table: Mutex::default(), changed: Condvar::new(), on_near });
         let accepting = inner.clone();
         spawn("lan-listen", move || accepting.accept(&listener));
         for peer in peers {
             inner.connect_to(format!("peer:{}", peer.at), vec![peer.clone()]);
         }
-        let discovery = if discover {
+        let mut lan = Lan { inner, port, discover, discovery: None };
+        lan.discover();
+        Ok(lan)
+    }
+
+    /// Looks for devices, and lets them find this one.
+    pub(crate) fn discover(&mut self) {
+        if self.discover && self.discovery.is_none() {
             // Without it, configured devices still work.
-            Discovery::start(&me, port, inner.clone())
+            self.discovery = Discovery::start(&self.inner.me, self.port, self.inner.clone())
                 .inspect_err(|e| log::warn!("devices on this network cannot be found: {e}"))
-                .ok()
-        } else {
-            None
-        };
-        Ok(Lan { inner, port, discovery })
+                .ok();
+        }
+    }
+
+    /// What a change of network is about, to be used without holding this.
+    pub(crate) fn parts(&mut self) -> (Arc<Inner>, Option<Discovery>) {
+        (self.inner.clone(), self.discovery.take())
     }
 
     pub(crate) fn port(&self) -> u16 {
@@ -300,6 +330,43 @@ impl Lan {
 }
 
 impl Inner {
+    /// This computer now has the addresses `held`. Streams from another one
+    /// are dead, and the rest go on. Devices that no stream reaches are tried
+    /// at once, by new threads: the old ones may be waiting for an answer to
+    /// an address that is gone.
+    pub(crate) fn moved(self: &Arc<Self>, held: &BTreeSet<IpAddr>) {
+        let gone: Vec<u64> = {
+            let table = lock(&self.table);
+            let gone = table.rows.iter().filter(|(_, row)| !held.contains(&row.local.ip()));
+            gone.map(|(id, _)| *id).collect()
+        };
+        for id in gone {
+            self.end(id, "its address is gone");
+        }
+        let mut table = lock(&self.table);
+        if table.stopped {
+            return;
+        }
+        let until = Instant::now() + FOUND_BEFORE;
+        for key in table.connectors.keys().cloned().collect::<Vec<_>>() {
+            let reached = table.reaches(&table.connectors[&key].entries);
+            let run = table.number();
+            let Some(connector) = table.connectors.get_mut(&key) else { continue };
+            if key.starts_with(FOUND) {
+                // Discovery takes a lost address of this computer for the end
+                // of every device. One that ended would have closed its stream.
+                connector.retired = false;
+                connector.until.get_or_insert(until);
+            }
+            if !reached {
+                connector.run = run;
+                let inner = self.clone();
+                spawn("lan-out", move || inner.keep_connected(&key, run, true));
+            }
+        }
+        self.changed.notify_all();
+    }
+
     fn stopped(&self) -> bool {
         lock(&self.table).stopped
     }
@@ -335,13 +402,16 @@ impl Inner {
         if table.stopped {
             return;
         }
-        let connector = Connector { entries, retired: false };
-        if table.connectors.insert(key.clone(), connector).is_some() {
+        if let Some(connector) = table.connectors.get_mut(&key) {
+            (connector.entries, connector.retired, connector.until) = (entries, false, None);
             return;
         }
+        let run = table.number();
+        let connector = Connector { entries, retired: false, until: None, run };
+        table.connectors.insert(key.clone(), connector);
         drop(table);
         let inner = self.clone();
-        spawn("lan-out", move || inner.keep_connected(&key));
+        spawn("lan-out", move || inner.keep_connected(&key, run, false));
     }
 
     pub(crate) fn retire(&self, key: &str) {
@@ -351,20 +421,20 @@ impl Inner {
         self.changed.notify_all();
     }
 
-    fn keep_connected(self: &Arc<Self>, key: &str) {
+    fn keep_connected(self: &Arc<Self>, key: &str, run: u64, hurry: bool) {
         let mut delay = RETRY_FIRST;
         let mut refusals = 0u32;
         let mut reached: Option<String> = None;
-        let mut eager: Option<Instant> = None;
+        let mut eager = hurry.then(|| Instant::now() + EAGER);
         loop {
             // Wait while the device is reached another way.
             let entries = {
                 let mut table = lock(&self.table);
                 loop {
-                    let Some(connector) = table.connectors.get(key) else {
+                    let Some(connector) = table.connectors.get(key).filter(|c| c.run == run) else {
                         return;
                     };
-                    if connector.retired {
+                    if connector.retired || connector.until.is_some_and(|at| at <= Instant::now()) {
                         table.connectors.remove(key);
                         return;
                     }
@@ -406,15 +476,15 @@ impl Inner {
             } else {
                 delay = (delay * 2).min(RETRY_LONGEST);
             }
-            self.pause(key, wait.min(REFUSED_LONGEST));
+            self.pause(key, run, wait.min(REFUSED_LONGEST));
         }
     }
 
     /// Sleeps, unless this connector is dropped meanwhile.
-    fn pause(&self, key: &str, wait: Duration) {
+    fn pause(&self, key: &str, run: u64, wait: Duration) {
         let until = Instant::now() + wait;
         let mut table = lock(&self.table);
-        while table.connectors.contains_key(key) {
+        while table.connectors.get(key).is_some_and(|c| c.run == run) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return;
@@ -449,8 +519,7 @@ impl Inner {
             {
                 return done;
             }
-            table.next += 1;
-            let id = table.next;
+            let id = table.number();
             table.rows.insert(
                 id,
                 Row {
