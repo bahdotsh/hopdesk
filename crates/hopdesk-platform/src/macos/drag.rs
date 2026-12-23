@@ -265,12 +265,13 @@ impl Drags {
         if count == self.before.load(Ordering::SeqCst) {
             return done(None);
         }
-        let files = autoreleasepool(|_| files_on(&board()));
-        if files.is_empty() {
-            return done(None);
-        }
         let before = self.before.clone();
         spawn(move || {
+            // Here, for the app that drags may take its time to say them.
+            let files = autoreleasepool(|_| files_on(&board()));
+            if files.is_empty() {
+                return done(None);
+            }
             let yes = may(&files);
             // It may have taken a while, as when macOS asked the user first.
             // SAFETY: a plain call.

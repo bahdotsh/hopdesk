@@ -441,6 +441,30 @@ fn dragged_files_cross_with_the_pointer_and_back() {
 }
 
 #[test]
+fn a_drag_that_the_system_never_begins_does_not_hold_the_pointer() {
+    for silent in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mac, pc) = desk(dir.path());
+        for side in [&mac, &pc] {
+            side.app.change_settings(&json!({ "drag": true }));
+        }
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        pc.fake.break_drags(silent);
+        let before = pc.fake.board.change();
+        std::thread::sleep(Duration::from_millis(300)); // for the setting
+        mac.gate.button(1, true, 0);
+        mac.fake.drag(vec![file]);
+        cross(&mac, &pc);
+        until("the files are kept", || pc.fake.board.change() != before);
+        let at = pc.seen().pointer;
+        mac.gate.moved(0.0, 0.0, 30.0, 0.0);
+        until("the pointer moves", || pc.seen().pointer != at);
+        assert!(pc.seen().buttons.is_empty());
+    }
+}
+
+#[test]
 fn a_locked_pointer_stays_and_settings_last() {
     let dir = tempfile::tempdir().unwrap();
     let (mac, pc) = desk(dir.path());

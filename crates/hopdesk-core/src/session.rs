@@ -72,8 +72,9 @@ pub trait Host: Here {
     /// If so it ends that drag without a drop and keeps them for
     /// [`Host::haul`]. The answer comes by [`Session::on_drag_taken`].
     fn take_drag(&mut self, to: &str);
-    /// The main button, held here, is now held on another device.
-    fn button_away(&mut self);
+    /// The main button, held here, is now held on another device. Says no when
+    /// it was let go meanwhile.
+    fn button_away(&mut self) -> bool;
     /// Sends what [`Host::take_drag`] took to a device, which knows it by the
     /// session.
     fn haul(&mut self, to: &str, session: u32);
@@ -244,6 +245,10 @@ impl Session {
             (event, Role::Controlled) => self.maybe_take_back(event, now, host),
             (Event::Move { x, y, dx, dy }, Role::Idle) => {
                 let Some(to) = self.over_edge(x, y, dx, dy, host) else { return };
+                if let Some(why) = host.blocked() {
+                    return self.say(Some(&why), host);
+                }
+                self.leave_from(x, y, host);
                 // Files carried here, and not let go of, go on with it.
                 let on = self.drop.take_if(|d| d.up.is_none() && !d.spoiled);
                 if let Some(Drop { from, stage, .. }) = on {
@@ -255,7 +260,10 @@ impl Session {
                 self.take(to, host);
             }
             (Event::Drag { x, y, dx, dy }, Role::Idle) if self.held && self.may_ask(now) => {
-                if let Some(to) = self.over_edge(x, y, dx, dy, host) {
+                // It may be no drag of files at all, so nothing is said of a block.
+                let to = self.over_edge(x, y, dx, dy, host);
+                if let Some(to) = to.filter(|_| host.blocked().is_none()) {
+                    self.leave_from(x, y, host);
                     let device = to.device.clone();
                     self.asked = Some(now);
                     self.want = Some(to);
@@ -272,20 +280,17 @@ impl Session {
 
     /// Where a push on this device ends, if that is on another which can be
     /// controlled.
-    fn over_edge(&mut self, x: f64, y: f64, dx: f64, dy: f64, host: &mut dyn Host) -> Option<Spot> {
+    fn over_edge(&self, x: f64, y: f64, dx: f64, dy: f64, host: &dyn Host) -> Option<Spot> {
         let unit = self.desk.scale(&self.me);
         let to = self.desk.step(&Spot::new(&*self.me, x, y), dx / unit, dy / unit, false);
-        if to.device == self.me || !host.is_up(&to.device) {
-            return None;
-        }
-        if let Some(why) = host.blocked() {
-            self.say(Some(&why), host);
-            return None;
-        }
+        (to.device != self.me && host.is_up(&to.device)).then_some(to)
+    }
+
+    /// The pointer comes back to where it left this device.
+    fn leave_from(&mut self, x: f64, y: f64, host: &mut dyn Host) {
         if let Some(here) = nearest(self.desk.monitors(&self.me), x, y) {
             self.set_home(here.clamp(x, y, 3), host);
         }
-        Some(to)
     }
 
     fn may_ask(&self, now: Instant) -> bool {
@@ -806,8 +811,8 @@ impl Session {
                 host.reliable(&self.peer, &Frame::Drag { session, step, device });
             }
             Role::Idle if self.held => {
-                if let Some(to) = want.filter(|to| host.is_up(&to.device)) {
-                    host.button_away();
+                let want = want.filter(|to| host.is_up(&to.device));
+                if let Some(to) = want.filter(|_| host.button_away()) {
                     self.carry = Some(self.me.clone());
                     self.take(to, host);
                 }
@@ -834,6 +839,13 @@ impl Session {
             let at = if self.role == Role::Controlled { self.last } else { host.pointer() };
             self.begin_drag(at, host);
         }
+    }
+
+    /// The files of a session will not come. Whether somebody waited for them.
+    pub fn on_files_lost(&mut self, from: &str, session: u32) -> bool {
+        let waits =
+            |d: &mut Drop| d.session == session && d.from == from && d.stage == Stage::Coming;
+        self.drop.take_if(waits).is_some_and(|d| !d.spoiled)
     }
 
     fn begin_drag(&mut self, at: (i32, i32), host: &mut dyn Host) {
@@ -885,6 +897,9 @@ impl Session {
 
     /// The button that holds the files was let go.
     fn let_drop(&mut self, at: (i32, i32), host: &mut dyn Host) {
+        if self.drop.as_ref().is_some_and(|d| d.from == self.me) {
+            self.giving = None; // they are where they were, and stay
+        }
         match &mut self.drop {
             Some(drop) if drop.stage == Stage::Live => {
                 self.drop = None;

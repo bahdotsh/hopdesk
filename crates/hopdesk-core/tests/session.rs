@@ -134,8 +134,8 @@ impl Host for World<'_> {
     fn take_drag(&mut self, to: &str) {
         self.body.drag.push(format!("take for {to}"));
     }
-    fn button_away(&mut self) {
-        self.body.gate.send_button_away();
+    fn button_away(&mut self) -> bool {
+        self.body.gate.send_button_away()
     }
     fn haul(&mut self, to: &str, session: u32) {
         self.body.drag.push(format!("haul {to} {session}"));
@@ -921,4 +921,61 @@ fn files_go_nowhere_once_they_are_not_carried_any_more() {
     }
     net.give(B, A, haul(3));
     assert!(net.drag(B).is_empty(), "another drag, or none, was between");
+}
+
+#[test]
+fn a_release_that_overtakes_the_answer_keeps_the_pointer_here() {
+    let mut net = Net::new(3);
+    net.bodies[A].gate.set_drags(true);
+    net.button(A, true, 0);
+    net.push(A, 999., 400., 11., 0.);
+    // The hook knows of it, and the session does not yet.
+    net.bodies[A].gate.button(1, false, 0);
+    net.with(A, |s, w| s.on_drag_taken(true, w));
+    assert_eq!(net.role(A), Idle);
+    assert!(net.bodies[A].gate.held_away().1.is_empty());
+}
+
+#[test]
+fn files_that_will_not_come_are_not_waited_for() {
+    let mut net = Net::new(3);
+    net.carry();
+    let lost = |net: &mut Net, from, session| {
+        let mut waited = false;
+        net.with(B, |s, _| waited = s.on_files_lost(from, session));
+        waited
+    };
+    assert!(!lost(&mut net, "c", 1) && !lost(&mut net, "a", 2));
+    assert!(lost(&mut net, "a", 1));
+    net.files(B, A, 1);
+    net.button(A, false, 0);
+    net.settle();
+    assert!(net.drag(B).is_empty() && net.held(B) == 0);
+}
+
+#[test]
+fn a_push_with_the_button_held_says_nothing_of_a_block() {
+    let mut net = Net::new(3);
+    net.bodies[A].gate.set_drags(true);
+    net.bodies[A].why = Some("locked");
+    net.button(A, true, 0);
+    net.push(A, 999., 400., 11., 0.);
+    assert!(net.drag(A).is_empty() && net.sessions[A].notice().is_none());
+    net.button(A, false, 0);
+    net.push(A, 999., 400., 11., 0.);
+    assert_eq!(net.sessions[A].notice(), Some("locked"));
+}
+
+#[test]
+fn files_dropped_where_they_were_go_nowhere_after() {
+    let mut net = fetched();
+    net.push(A, 999., 400., 11., 0.);
+    net.settle();
+    net.started(B);
+    net.button(A, false, 0);
+    net.settle();
+    net.drag(B);
+    let haul = Frame::Drag { session: 2, step: DragStep::Haul, device: "c".into() };
+    net.give(B, A, haul);
+    assert!(net.drag(B).is_empty());
 }

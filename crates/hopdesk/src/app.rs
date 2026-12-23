@@ -201,6 +201,10 @@ impl App {
         sync.dropped = Box::new(move |peer, session, files| {
             told.input.ask(Do::Files(peer.to_owned(), session, files));
         });
+        let told = app.clone();
+        sync.lost = Box::new(move |peer, session| {
+            told.input.ask(Do::FilesLost(peer.to_owned(), session));
+        });
         let working = app.clone();
         let spawn = |name: &str, work: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new().name(name.into()).spawn(work)

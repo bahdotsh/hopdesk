@@ -50,6 +50,8 @@ struct State {
     secure: Option<String>,
     stopped: bool,
     broken: bool,
+    /// No drag begins; whether the answer is kept.
+    no_drags: Option<bool>,
 }
 
 pub struct Fake {
@@ -92,6 +94,12 @@ impl Fake {
     /// What a person who drags files here has on the pointer.
     pub fn drag(&self, files: Vec<PathBuf>) {
         lock(&self.state.0).seen.dragged = files;
+    }
+
+    /// From now on no drag begins here, and nobody is told: the answer is
+    /// dropped or, when `silent`, kept for ever.
+    pub fn break_drags(&self, silent: bool) {
+        lock(&self.state.0).no_drags = Some(silent);
     }
 
     /// Makes the next typed text panic, to see what the app does then.
@@ -294,6 +302,11 @@ impl Platform for Fake {
     }
 
     fn start_drag(&self, files: Vec<PathBuf>, _at: (i32, i32), _own: bool, step: Step) {
+        match lock(&self.state.0).no_drags {
+            Some(true) => return std::mem::forget(step),
+            Some(false) => return,
+            None => {}
+        }
         step(Dragging::Press);
         lock(&self.state.0).seen.dragged = files;
         step(Dragging::Began);

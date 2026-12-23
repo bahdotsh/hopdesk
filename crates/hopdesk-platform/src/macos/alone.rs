@@ -37,23 +37,24 @@ pub fn app() -> String {
 /// Starts this program again, in the same process, with permissions of its own
 /// if it has another app's. Only the app: a bare program has no name that
 /// macOS could keep a permission under for longer than one build. Returns when
-/// there is nothing to do, or it cannot.
+/// there is nothing to do, or, with the error, when it cannot. There is no log
+/// yet to write that to.
 ///
 /// Must be called while this process has one thread.
-pub fn stand_alone() {
+pub fn stand_alone() -> Option<std::io::Error> {
     let me = std::process::id() as i32;
-    let Ok(program) = std::env::current_exe() else { return };
+    let program = std::env::current_exe().ok()?;
     let bundled = program.parent().is_some_and(|dir| dir.ends_with("Contents/MacOS"));
     if !bundled || std::env::var_os(TRIED).is_some() || responsible().is_none_or(|pid| pid == me) {
-        return;
+        return None;
     }
     type Disclaim = extern "C" fn(*mut libc::posix_spawnattr_t, i32) -> i32;
-    let Some(disclaim) = find(c"responsibility_spawnattrs_setdisclaim") else { return };
+    let disclaim = find(c"responsibility_spawnattrs_setdisclaim")?;
     // SAFETY: the function has this type.
     let disclaim = unsafe { std::mem::transmute::<*mut c_void, Disclaim>(disclaim) };
 
     let text = |s: &std::ffi::OsStr| CString::new(s.as_bytes()).ok();
-    let Some(path) = text(program.as_os_str()) else { return };
+    let path = text(program.as_os_str())?;
     let args: Vec<CString> = std::env::args_os().filter_map(|arg| text(&arg)).collect();
     let mut env: Vec<CString> = std::env::vars_os()
         .filter_map(|(name, value)| {
@@ -79,5 +80,5 @@ pub fn stand_alone() {
         libc::posix_spawnattr_destroy(&mut how);
         error
     };
-    log::warn!("hopdesk has the permissions of the app that started it: error {error}");
+    Some(std::io::Error::from_raw_os_error(error))
 }

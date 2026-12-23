@@ -92,6 +92,7 @@ fn trouble_in(error: &io::Error, folder: Option<&'static str>) -> Moving {
 pub type Able = Arc<Mutex<HashMap<String, bool>>>;
 
 type Dropped = Box<dyn Fn(&str, u32, Vec<PathBuf>) + std::marker::Send>;
+type Lost = Box<dyn Fn(&str, u32) + std::marker::Send>;
 type Send = Box<dyn Fn(&str, Value) -> Result<(), String> + std::marker::Send>;
 
 pub struct Clips {
@@ -115,6 +116,8 @@ pub struct Clips {
     /// Told of files that were dragged to this device: from which, and in which
     /// session.
     pub dropped: Dropped,
+    /// Told when files that a session dragged here from a device will not come.
+    pub lost: Lost,
 }
 
 enum Out {
@@ -213,6 +216,7 @@ impl Clips {
             kept: Vec::new(),
             moving: Arc::default(),
             dropped: Box::new(|_, _, _| ()),
+            lost: Box::new(|_, _| ()),
         }
     }
 
@@ -253,18 +257,21 @@ impl Clips {
             Job::Forget(peer) => {
                 self.sent.remove(&peer);
                 lock(&self.able).remove(&peer);
-                let came = self.coming.remove(&peer).is_some();
+                let came = self.coming.remove(&peer);
                 let left = self.leaving.take_if(|l| l.peer == peer).is_some();
-                if came || left {
+                if came.is_some() || left {
                     self.show(None);
                 }
+                self.lose(&peer, came.and_then(|c| c.drag));
             }
             Job::Enable(on) => {
                 self.enabled = on;
                 if !on {
                     self.leaving = None;
-                    self.coming.clear();
                     self.show(None);
+                    for (peer, coming) in std::mem::take(&mut self.coming) {
+                        self.lose(&peer, coming.drag);
+                    }
                 }
             }
             Job::Stop => {}
@@ -273,6 +280,12 @@ impl Clips {
 
     fn show(&self, moving: Option<Moving>) {
         *lock(&self.moving) = moving;
+    }
+
+    fn lose(&self, peer: &str, drag: Option<u32>) {
+        if let Some(session) = drag {
+            (self.lost)(peer, session);
+        }
     }
 
     /// Ends a copy that is on its way out, and lets the other device know. It
@@ -287,10 +300,14 @@ impl Clips {
 
     fn on_gave_up(&mut self, peer: &str, body: &Value) {
         if body["mine"] == true {
+            // One that could not even begin only says which drag it was for.
+            let mut drag = body["drag"].as_u64().and_then(|n| u32::try_from(n).ok());
             let same = self.coming.get(peer).is_some_and(|c| body["id"] == c.id);
-            if same && self.coming.remove(peer).is_some() {
+            if same {
+                drag = self.coming.remove(peer).and_then(|c| c.drag);
                 self.show(None);
             }
+            self.lose(peer, drag);
         } else if self.leaving.take_if(|l| l.peer == peer && body["id"] == l.id).is_some() {
             self.show(Some(Moving::Failed));
         }
@@ -356,23 +373,27 @@ impl Clips {
     }
 
     fn haul(&mut self, peer: &str, session: u32, paths: &[PathBuf]) {
+        // Somebody waits there to drop them.
+        let not_coming = json!({ "t": "stop", "mine": true, "drag": session });
         if !self.enabled {
+            let _ = (self.send)(peer, not_coming);
             return;
         }
         self.give_up();
         self.show(None);
-        if lock(&self.able).get(peer) != Some(&true) {
-            return self.show(Some(Moving::Failed));
-        }
         let folder = paths.first().and_then(|path| guarded(path));
-        match Packer::new(paths) {
-            Ok(packer) => {
-                self.begin(peer, Out::Files(packer), Some(session), folder);
+        let trouble = if lock(&self.able).get(peer) != Some(&true) {
+            Moving::Failed
+        } else {
+            match Packer::new(paths) {
+                Ok(packer) => {
+                    return self.begin(peer, Out::Files(packer), Some(session), folder);
+                }
+                Err(error) => trouble_in(&error, folder),
             }
-            Err(error) => {
-                self.show(Some(trouble_in(&error, folder)));
-            }
-        }
+        };
+        self.show(Some(trouble));
+        let _ = (self.send)(peer, not_coming);
     }
 
     fn begin(&mut self, peer: &str, out: Out, drag: Option<u32>, folder: Option<&'static str>) {
@@ -385,7 +406,9 @@ impl Clips {
     fn post(&mut self, peer: &str, body: Value) {
         if let Err(error) = (self.send)(peer, body) {
             self.sent.remove(peer);
-            self.leaving = None;
+            if self.leaving.take().is_some_and(|l| l.drag.is_some()) {
+                self.show(Some(Moving::Failed));
+            }
             log::info!("the clipboard was not sent: {error}");
         }
     }
@@ -446,6 +469,7 @@ impl Clips {
         let Ok(data) = BASE64_STANDARD.decode(data) else {
             return;
         };
+        let drag = number("drag").and_then(|n| u32::try_from(n).ok());
         if n == 0 {
             // One that was on its way is replaced, with what came of it.
             self.coming.remove(&peer);
@@ -455,13 +479,12 @@ impl Clips {
                         let count = number("count").unwrap_or(0) as usize;
                         In::Files(unpacker, folder, count)
                     }
-                    Err(error) => return self.refuse(&peer, id, &error),
+                    Err(error) => return self.refuse(&peer, id, drag, &error),
                 }
             } else {
                 In::Bytes(Vec::new())
             };
             let (of, change) = (of as usize, self.board.change());
-            let drag = number("drag").and_then(|n| u32::try_from(n).ok());
             self.coming.insert(peer.clone(), Coming { id, of, parts: 0, into, change, drag });
         }
         let Some(coming) = self.coming.get_mut(&peer).filter(|c| c.id == id) else {
@@ -485,7 +508,7 @@ impl Clips {
             }
         };
         if let Err(error) = taken {
-            return self.refuse(&peer, id, &error);
+            return self.refuse(&peer, id, drag, &error);
         }
         coming.parts += 1;
         let whole = coming.parts >= coming.of;
@@ -506,12 +529,13 @@ impl Clips {
     }
 
     /// Drops what came of a copy, and tells the other device to stop.
-    fn refuse(&mut self, peer: &str, id: u64, error: &io::Error) {
+    fn refuse(&mut self, peer: &str, id: u64, drag: Option<u32>, error: &io::Error) {
         log::info!("what another device copied was not taken: {}", error.kind());
         if self.coming.remove(peer).is_some_and(|c| matches!(c.into, In::Files(..))) {
             self.show(Some(Moving::Failed));
         }
         let _ = (self.send)(peer, json!({ "t": "stop", "id": id, "mine": false }));
+        self.lose(peer, drag);
     }
 
     fn on_whole(&mut self, peer: &str, kind: Option<&str>) {
@@ -534,7 +558,10 @@ impl Clips {
                         }
                         Clip::Files(paths)
                     }
-                    Err(_) => return self.show(Some(Moving::Failed)),
+                    Err(_) => {
+                        self.show(Some(Moving::Failed));
+                        return self.lose(peer, drag);
+                    }
                 }
             }
             _ if newer => return,
@@ -832,6 +859,42 @@ mod tests {
         to_a.lock().unwrap().clear();
         b.offer("a");
         assert!(to_a.lock().unwrap().is_empty(), "they were sent back");
+    }
+
+    #[test]
+    fn whoever_waits_for_dragged_files_hears_that_they_will_not_come() {
+        // Not there any more, stopped half way, the sender started again,
+        // refused here, and switched off here.
+        for how in 0..5 {
+            let (place, clip, [(mut a, _, to_b), (mut b, _, to_a)]) = with_files();
+            let Clip::Files(mut files) = clip else { panic!() };
+            let lost = Arc::new(Mutex::new(Vec::new()));
+            let all = lost.clone();
+            b.lost = Box::new(move |from, session| lock(&all).push((from.to_owned(), session)));
+            if how == 0 {
+                files = vec![place.path().join("gone")];
+            }
+            a.act(Job::Haul("b".into(), 7, files));
+            if how == 3 {
+                lock(&to_b)[0].1["data"] = "AAAA".into();
+                lock(&to_b)[0].1["n"] = 0.into();
+                lock(&to_b)[1].1["n"] = 9.into();
+            }
+            deliver(&to_b, "a", &mut b);
+            match how {
+                1 => a.give_up(),
+                2 => b.act(Job::Forget("a".into())),
+                4 => b.act(Job::Enable(false)),
+                _ => {}
+            }
+            deliver(&to_b, "a", &mut b);
+            assert_eq!(*lock(&lost), [("a".to_owned(), 7)], "case {how}");
+            assert!(b.coming.is_empty());
+            deliver(&to_a, "b", &mut a);
+            if how == 0 || how == 3 {
+                assert_eq!(moving(&a), Some(Moving::Failed));
+            }
+        }
     }
 
     #[cfg(unix)]
