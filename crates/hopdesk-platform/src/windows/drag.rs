@@ -24,14 +24,14 @@ use windows_sys::Win32::System::Ole::{
     DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, VK_LBUTTON, VK_RBUTTON,
 };
 use windows_sys::Win32::UI::Shell::{
     BHID_DataObject, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::inject::{mouse, press_and_release};
+use super::inject::mouse;
 use crate::{drop_list, Dragging, May, Step, Taken};
 
 const SIZE: i32 = 160;
@@ -479,9 +479,8 @@ fn taken(may: May) -> Option<Vec<PathBuf>> {
         }
     }
     if files.is_some() {
-        press_and_release(VK_ESCAPE);
-        pump(END, || false);
-        // Over this window still, which takes no drop.
+        // At once, while it is over this window, which takes no drop. Escape
+        // would end it too, but may reach the app in front.
         mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0);
         pump(END, || false);
     }
