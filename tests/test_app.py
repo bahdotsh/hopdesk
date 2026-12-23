@@ -4,6 +4,7 @@ and a Windows PC, joined by the real SDK over real sockets."""
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 
 import aiohttp
@@ -161,7 +162,8 @@ async def test_the_settings_page_turns_away_other_sites(tmp_path) -> None:
             assert await status("POST", "/api/nothing", good, json={}) == 404
             async with http.post(base + "/api/code", headers=good, json={}) as answer:
                 assert (await answer.json())["code"]["text"].startswith("oplink1.")
-        assert (tmp_path / "a" / "runtime.json").stat().st_mode & 0o777 == 0o600
+        if sys.platform != "win32":  # there the folder's access list does this
+            assert (tmp_path / "a" / "runtime.json").stat().st_mode & 0o777 == 0o600
     finally:
         await web.stop()
         await app.shut()
