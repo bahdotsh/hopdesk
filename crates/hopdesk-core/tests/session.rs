@@ -544,3 +544,31 @@ fn the_hotkey_is_an_event_of_its_own_and_a_key_goes_nowhere_after_it() {
     let now = net.now;
     net.with(A, |s, w| s.on_local(Event::Activity, now, w)); // harmless when idle
 }
+
+#[test]
+fn a_phone_takes_a_device_without_an_edge_and_finds_the_pointer_where_it_was() {
+    let mut net = Net::new(3);
+    let control = |net: &mut Net, peer| {
+        net.with(A, |s, w| s.control(peer, w));
+        net.settle();
+    };
+    control(&mut net, "c");
+    assert_eq!((net.role(A), net.role(C)), (Controlling, Controlled));
+    assert_eq!(net.bodies[C].pointer, (500, 500));
+    net.push(A, 0.0, 0.0, 30.0, 0.0);
+    net.settle();
+    net.with(A, |s, w| s.release(None, w));
+    net.settle();
+    assert_eq!((net.role(A), net.role(C)), (Idle, Idle));
+    control(&mut net, "c");
+    assert_eq!(net.bodies[C].pointer, (530, 500));
+
+    net.key(A, "LShift", true, SHIFT);
+    net.settle();
+    control(&mut net, "b"); // straight from one to the other
+    assert_eq!((net.role(B), net.role(C), net.held(C)), (Controlled, Idle, 0));
+
+    net.disconnect(A, C);
+    control(&mut net, "c");
+    assert_eq!(net.sessions[A].peer(), Some("b"), "it is not connected");
+}

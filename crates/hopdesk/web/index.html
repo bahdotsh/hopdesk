@@ -37,6 +37,9 @@
         <h3>Link another device to this one</h3>
         <button data-do="code">Make a code</button>
         <div id="code" hidden>
+          <p class="hint">On a phone, open hopdesk and scan this:</p>
+          <svg id="qr" role="img" aria-label="The link code as a QR code"><path></path></svg>
+          <p class="hint">On a computer, paste this:</p>
           <textarea readonly rows="2" aria-label="Link code"></textarea>
           <button id="copy">Copy</button>
           <span class="hint" id="code-life"></span>

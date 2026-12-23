@@ -50,3 +50,4 @@ label.block input { margin-top: 5px; }
 #screen pre { margin: 0; padding: 14px; font: 15px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 #screen i { position: absolute; width: 14px; height: 14px; margin: -7px; border-radius: 50%; border: 3px solid var(--accent); }
 #screen i.down { background: var(--accent); }
+#qr { display: block; width: 14rem; max-width: 100%; background: #fff; border-radius: 6px; } /* light in the dark theme too, or cameras miss it */

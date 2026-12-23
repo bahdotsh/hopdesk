@@ -31,6 +31,9 @@ pub enum Os {
     Macos,
     Windows,
     Linux,
+    /// A phone or tablet. It has no screen to put a pointer on: it only
+    /// controls others.
+    Android,
 }
 
 impl Os {
@@ -39,6 +42,7 @@ impl Os {
             Os::Macos => "macos",
             Os::Windows => "windows",
             Os::Linux => "linux",
+            Os::Android => "android",
         }
     }
 
@@ -47,11 +51,16 @@ impl Os {
         self == Os::Macos
     }
 
+    pub fn is_phone(self) -> bool {
+        self == Os::Android
+    }
+
     pub fn from_name(name: &str) -> Option<Os> {
         match name {
             "macos" => Some(Os::Macos),
             "windows" => Some(Os::Windows),
             "linux" => Some(Os::Linux),
+            "android" => Some(Os::Android),
             _ => None,
         }
     }
@@ -290,7 +299,8 @@ fn hello(body: &[u8]) -> Option<Hello> {
     type Row = (f64, f64, f64, f64, f64);
     let (os, name, session, rows): (String, String, u32, Vec<Row>) =
         serde_json::from_slice(body).ok()?;
-    if !(1..=16).contains(&rows.len()) {
+    let os = Os::from_name(&os)?;
+    if rows.len() > 16 || rows.is_empty() != os.is_phone() {
         return None;
     }
     let mut monitors = Vec::with_capacity(rows.len());
@@ -305,10 +315,5 @@ fn hello(body: &[u8]) -> Option<Hello> {
         }
         monitors.push(Screen { x: x as i32, y: y as i32, w: w as i32, h: h as i32, scale });
     }
-    Some(Hello {
-        os: Os::from_name(&os)?,
-        name: name.chars().take(64).collect(),
-        session,
-        monitors,
-    })
+    Some(Hello { os, name: name.chars().take(64).collect(), session, monitors })
 }

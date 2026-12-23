@@ -5,6 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 const SERVICE: &str = "hopdesk";
 
 fn from_hex(text: &str) -> Option<[u8; 32]> {
@@ -30,6 +31,7 @@ pub fn store_key(profile: &str) -> io::Result<[u8; 32]> {
 }
 
 /// The program that runs with no console.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn program() -> io::Result<PathBuf> {
     let me = std::env::current_exe()?;
     if cfg!(windows) {

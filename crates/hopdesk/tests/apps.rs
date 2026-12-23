@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hopdesk::app::{App, Options};
+use hopdesk::phone::Touch;
 use hopdesk::web::Web;
 use hopdesk_core::gate::Gate;
 use hopdesk_core::keymap::named;
@@ -15,7 +16,8 @@ use hopdesk_core::layout::Monitor;
 use hopdesk_core::session::Role;
 use hopdesk_core::wire::{Key, Os, CTRL, GUI, SHIFT};
 use hopdesk_net::lan::PeerEntry;
-use hopdesk_platform::fake::{Fake, Seen};
+use hopdesk_platform::fake::{Did, Fake, FakeClipboard, Seen};
+use hopdesk_platform::phone::Phone;
 use hopdesk_platform::{Clip, Clipboard, Shell};
 use serde_json::{json, Value};
 
@@ -185,6 +187,100 @@ fn a_mac_works_a_pc_and_the_pc_works_back() {
     until("Ctrl+C is Cmd+C there", || mac.seen().keys == keys(&["LGui", "C"]));
     pc.app.on_sleep(); // the PC goes to sleep with both held
     until("the Mac lets go", || mac.seen().keys.is_empty() && mac.role() == Role::Idle);
+}
+
+#[test]
+fn a_phone_works_a_computer_that_has_no_other_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let pc = Side::start(dir.path(), Os::Windows, &[]);
+    let (gate, board) = (Arc::new(Gate::default()), Arc::new(FakeClipboard::default()));
+    let port = pc.app.listen_port().unwrap();
+    let phone = App::start(Options {
+        platform: Arc::new(Phone::new(Os::Android, board.clone())),
+        gate: gate.clone(),
+        root: dir.path().join("phone"),
+        key: [9; 32],
+        profile: "phone".into(),
+        name: "phone".into(),
+        listen: ([127, 0, 0, 1], 0).into(),
+        peers: vec![PeerEntry::parse(&format!("127.0.0.1:{port}")).unwrap()],
+        discovery: false,
+    })
+    .unwrap();
+    let touch = Touch::new(gate);
+    within(SETUP, "they meet", || phone.state()["nearby"] == 1);
+    let code = pc.app.new_code().unwrap();
+    within(SETUP, "the code is taken", || phone.use_code(&code).is_ok());
+    until("the phone knows the PC", || phone.state()["desk"][pc.app.address()].is_object());
+    until("the PC knows the phone", || {
+        let state = pc.app.state();
+        state["devices"].as_array().unwrap().iter().any(|d| d["os"] == "android")
+    });
+    assert_eq!(pc.app.state()["desk"].as_object().unwrap().len(), 1, "a phone has no screen");
+    let before = std::fs::read(pc.app.root().join("config.json")).ok();
+
+    board.copy(Clip::Text("from the phone".into()), false);
+    until("the phone takes the PC", || {
+        phone.control(pc.app.address());
+        pc.role() == Role::Controlled
+    });
+    assert_eq!(pc.seen().pointer, (1920, 1080));
+    until("the text arrives", || pc.pasted("from the phone"));
+    touch.moved(10.0, -5.0);
+    until("it moves by the point", || pc.seen().pointer == (1940, 1070));
+    touch.text("Hé, 字 hello there\n");
+    until("typing arrives", || pc.seen().screen == "Hé, 字 hello there\n");
+    touch.key("LCtrl", true);
+    touch.text("c");
+    until("a shortcut arrives", || pc.seen().log.contains(&Did::Key(named("C").unwrap(), true)));
+    assert_eq!(pc.seen().keys, keys(&["LCtrl"]));
+    touch.let_go();
+    touch.scrolled(0.0, 240.0);
+    touch.button(1, true);
+    until("the wheel and a button", || {
+        let seen = pc.seen();
+        seen.scrolled == (0, 240) && seen.buttons.len() == 1 && seen.keys.is_empty()
+    });
+
+    pc.copy("from the pc");
+    phone.on_sleep(); // the phone goes into a pocket
+    until("the PC lets go", || pc.role() == Role::Idle && pc.seen().buttons.is_empty());
+    until("the text comes along", || board.read() == Some(Clip::Text("from the pc".into())));
+    let after = std::fs::read(pc.app.root().join("config.json")).ok();
+    assert_eq!(before, after, "the PC arranged something");
+    phone.stop();
+}
+
+/// A Wayland desktop says what its screens are only once it has permission.
+#[test]
+fn nothing_is_placed_beside_screens_not_known_yet() {
+    for blind in [Os::Macos, Os::Linux] {
+        let dir = tempfile::tempdir().unwrap();
+        let screen = |os| if os == blind { vec![] } else { vec![Side::screen(os)] };
+        let a = Side::with(dir.path(), Os::Macos, &[], screen(Os::Macos));
+        let b = Side::with(dir.path(), Os::Linux, &[&a], screen(Os::Linux));
+        within(SETUP, "they meet", || b.app.state()["nearby"] == 1);
+        let code = a.app.new_code().unwrap();
+        within(SETUP, "the code is taken", || b.app.use_code(&code).is_ok());
+        within(SETUP, "both connect", || a.is_up() && b.is_up());
+        std::thread::sleep(Duration::from_millis(500)); // enough for a wrong place
+        let late = if blind == Os::Macos { &a } else { &b };
+        late.fake.set_monitors(vec![Side::screen(blind)]);
+
+        // Whichever has the lower address stands on the left.
+        let (left, right) = match a.app.address() < b.app.address() {
+            true => (a.app.address(), b.app.address()),
+            false => (b.app.address(), a.app.address()),
+        };
+        let wide = if left == a.app.address() { 1500.0 } else { 1920.0 };
+        for side in [&a, &b] {
+            until("they stand side by side", || {
+                let desk = &side.app.state()["desk"];
+                desk[left]["place"] == json!([0.0, 0.0])
+                    && desk[right]["place"] == json!([wide, 0.0])
+            });
+        }
+    }
 }
 
 #[test]

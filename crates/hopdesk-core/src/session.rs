@@ -24,6 +24,7 @@ const NUDGE_PAUSE: Duration = Duration::from_millis(500);
 pub const LOST: &str = "the connection was lost";
 pub const TAKEN: &str = "another device took control";
 pub const GONE: &str = "that screen is gone";
+pub const NOT_YET: &str = "that device has not said what its screens are yet";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -166,6 +167,36 @@ impl Session {
         }
         if let Some(here) = nearest(self.desk.monitors(&self.me), x, y) {
             self.set_home(here.clamp(x, y, 3), host);
+        }
+        self.take(to, host);
+    }
+
+    /// Takes control of a device without an edge to cross, as a phone does.
+    pub fn control(&mut self, peer: &str, host: &mut dyn Host) {
+        let there = self.role == Role::Controlling && self.peer == peer;
+        if there || peer == self.me || !host.is_up(peer) {
+            return;
+        }
+        if let Some(why) = host.blocked() {
+            return self.say(Some(&why), host);
+        }
+        let Some(main) = nearest(self.desk.monitors(peer), 0.0, 0.0) else {
+            return self.say(Some(NOT_YET), host);
+        };
+        // Where it was left, or else the middle of the main screen.
+        let to = match self.spot.device == peer {
+            true => self.spot.clone(),
+            false => {
+                let middle = |at: i32, size: i32| (at + size / 2) as f64;
+                Spot::new(peer, middle(main.x, main.w), middle(main.y, main.h))
+            }
+        };
+        match self.role {
+            Role::Controlling => {
+                host.reliable(&self.peer, &Frame::Leave { session: self.claim.0 });
+            }
+            Role::Controlled => self.let_go(host),
+            Role::Idle => {}
         }
         self.take(to, host);
     }

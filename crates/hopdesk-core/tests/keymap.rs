@@ -486,3 +486,35 @@ fn linux_and_windows_name_the_same_places() {
         }
     }
 }
+
+#[test]
+fn a_phone_sends_characters_and_the_key_for_them_is_found_here() {
+    // On this layout the key that is Q elsewhere types an A.
+    struct French;
+    impl Here for French {
+        fn typed(&self, usage: u16, shift: bool) -> String {
+            let char = if Some(usage) == named("Q") { "a" } else { "" };
+            if shift {
+                char.to_uppercase()
+            } else {
+                char.into()
+            }
+        }
+        fn in_terminal(&self) -> bool {
+            false
+        }
+    }
+    let mut t = Translator::new(Os::Android, Os::Macos, true);
+    let mut key = |name: &str, down, mods, char: &str| {
+        let usage = named(name).unwrap();
+        let key = Key { usage, down, repeat: false, dead: false, mods, char: char.into() };
+        t.key(&key, &French)
+    };
+    let press = |name, down| Out::Press { usage: named(name).unwrap(), down, repeat: false };
+    // Ctrl stays Ctrl on a Mac too: the phone shows the Mac's own keys.
+    assert_eq!(key("LCtrl", true, CTRL, ""), [press("LCtrl", true)]);
+    assert_eq!(key("A", true, CTRL, "a"), [press("Q", true)]);
+    assert_eq!(key("A", false, CTRL, ""), [press("Q", false)]);
+    assert_eq!(key("LCtrl", false, 0, ""), [press("LCtrl", false)]);
+    assert_eq!(key("A", true, 0, "a"), [Out::Text("a".into())]);
+}

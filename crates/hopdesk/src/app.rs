@@ -21,6 +21,7 @@ use hopdesk_core::wire::Hello;
 use hopdesk_net::lan::PeerEntry;
 use hopdesk_net::{short, Device, Event, Node, Settings};
 use hopdesk_platform::{Clip, Clipboard, Platform, Shell};
+use qrcode::{Color, EcLevel, QrCode};
 use serde_json::{json, Value};
 
 use crate::clips::{self, Clips, Job};
@@ -57,6 +58,7 @@ enum Msg {
 /// What the settings page shows, and the menu.
 struct State {
     config: Config,
+    phone: bool,
     monitors: Vec<Monitor>,
     hellos: HashMap<String, Hello>,
     permission: Option<String>,
@@ -84,7 +86,7 @@ pub struct App {
 /// Every linked device whose screens are known, connected or not, after this
 /// one.
 fn screens(me: &str, state: &State, linked: &[Device]) -> Vec<(String, Vec<Monitor>)> {
-    let mine = match state.monitors.is_empty() {
+    let mine = match state.monitors.is_empty() && !state.phone {
         true => vec![Monitor::new(0, 0, 1280, 800, 1.0)],
         false => state.monitors.clone(),
     };
@@ -127,6 +129,7 @@ impl App {
         )?;
         let me = node.address().to_owned();
         let state = State {
+            phone: platform.os().is_phone(),
             monitors: platform.monitors(),
             config,
             hellos: HashMap::new(),
@@ -394,7 +397,8 @@ impl App {
             }
             Note::Hello(peer, hello) => {
                 let mut state = lock(&self.state);
-                if state.config.screens.get(&peer) != Some(&hello.monitors) {
+                let screens = state.config.screens.get(&peer);
+                if !hello.os.is_phone() && screens != Some(&hello.monitors) {
                     state.config.screens.insert(peer.clone(), hello.monitors.clone());
                     self.save(&state.config);
                 }
@@ -441,8 +445,11 @@ impl App {
             return;
         }
         let (me, places) = (self.node.address(), &state.config.places);
-        let new = |p: &String| (!places.contains_key(p) || !places.contains_key(me)) && *me < **p;
-        if state.hellos.keys().any(new) {
+        let new = |(p, hello): (&String, &Hello)| {
+            let placed = places.contains_key(p) && places.contains_key(me);
+            !hello.os.is_phone() && !placed && *me < **p
+        };
+        if state.hellos.iter().any(new) {
             let desk = self.full_desk(state);
             let places = desk.names().filter_map(|d| Some((d.to_owned(), desk.place(d)?)));
             self.arrange(state, places.collect());
@@ -539,6 +546,11 @@ impl App {
         self.save(config);
     }
 
+    /// Takes control of a device, as a phone does: it has no edge to cross.
+    pub fn control(&self, address: &str) {
+        self.input.ask(Do::Control(address.to_owned()));
+    }
+
     pub fn ask_permission(&self) {
         self.platform.ask_permission();
     }
@@ -579,7 +591,14 @@ impl App {
             } else {
                 (self.device_name(state, &d.address), "offline")
             };
-            json!({ "address": d.address, "name": name, "this": d.this_device, "state": how })
+            let os = state.hellos.get(&d.address).map(|hello| hello.os.name());
+            json!({
+                "address": d.address,
+                "name": name,
+                "this": d.this_device,
+                "state": how,
+                "os": os,
+            })
         });
         let desk = self.full_desk(state);
         let screens: BTreeMap<&str, Value> = desk
@@ -597,7 +616,7 @@ impl App {
         });
         let code = state.code.as_ref().map(|(text, until)| {
             let until = until.duration_since(UNIX_EPOCH).unwrap_or_default();
-            json!({ "text": text, "expires": until.as_secs_f64() })
+            json!({ "text": text, "expires": until.as_secs_f64(), "squares": squares(text) })
         });
         json!({
             "me": me,
@@ -654,7 +673,9 @@ fn placed_desk(me: &str, state: &State, linked: &[Device], away: bool) -> Desk {
     places.entry(me.to_owned()).or_insert((0.0, 0.0));
     let mut screens = screens(me, state, linked);
     screens.retain(|(d, _)| {
-        d == me || ((away || state.hellos.contains_key(d)) && places.contains_key(d))
+        // A computer places the others beside itself; a phone may be there first.
+        let placed = places.contains_key(d) || state.phone;
+        d == me || ((away || state.hellos.contains_key(d)) && placed)
     });
     Desk::new(&screens, &places)
 }
@@ -678,6 +699,14 @@ fn cut(text: &str, most: usize) -> String {
 fn local_addresses() -> BTreeSet<std::net::IpAddr> {
     let all = if_addrs::get_if_addrs().unwrap_or_default();
     all.iter().map(if_addrs::Interface::ip).filter(|ip| ip.is_ipv4()).collect()
+}
+
+/// A QR code for a phone's camera: its rows, with a 1 for each dark square.
+fn squares(text: &str) -> Vec<String> {
+    let Ok(code) = QrCode::with_error_correction_level(text, EcLevel::L) else { return vec![] };
+    let dots = code.to_colors();
+    let row = |row: &[Color]| row.iter().map(|c| c.select('1', '0')).collect();
+    dots.chunks(code.width()).map(row).collect()
 }
 
 fn refused(reason: &str) -> String {

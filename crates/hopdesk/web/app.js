@@ -47,6 +47,7 @@ function show(next) {
   $("#code").hidden = !next.code;
   if (next.code) {
     $("#code textarea").value = next.code.text;
+    drawSquares(next.code.squares);
     $("#code-life").textContent = `Works once, for ${Math.max(1, Math.ceil((next.code.expires - Date.now() / 1000) / 60))} more min`;
   }
   const told = JSON.stringify(next.link_result);
@@ -56,6 +57,12 @@ function show(next) {
   $("#autostart").checked = next.autostart;
   if (document.activeElement !== $("#terminals")) $("#terminals").value = next.settings.terminals.join(", ");
   drawVirtual(next.virtual);
+}
+
+function drawSquares(rows) {
+  const dark = rows.flatMap((row, y) => [...row].map((dot, x) => dot === "1" ? `M${x + 4} ${y + 4}h1v1h-1z` : ""));
+  $("#qr").setAttribute("viewBox", `0 0 ${rows.length + 8} ${rows.length + 8}`); // four empty ones around it
+  $("#qr path").setAttribute("d", dark.join(""));
 }
 
 function drawDevices(before) {

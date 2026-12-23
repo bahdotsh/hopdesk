@@ -6,6 +6,7 @@ pub mod image;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod phone;
 #[cfg(any(windows, test))]
 mod scan;
 #[cfg(windows)]

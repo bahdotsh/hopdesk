@@ -398,6 +398,8 @@ enum Did {
 pub struct Translator {
     /// Source and target, unless shortcuts are left alone.
     pair: Option<(Os, Os)>,
+    /// The source has no keys, only characters: find the key that types them.
+    by_char: bool,
     target: Os,
     source_mods: BTreeSet<u16>,
     target_mods: BTreeSet<u16>,
@@ -409,7 +411,9 @@ pub struct Translator {
 impl Translator {
     pub fn new(source: Os, target: Os, shortcuts: bool) -> Translator {
         Translator {
-            pair: shortcuts.then_some((source, target)),
+            // A phone shows the keys of the device it controls.
+            pair: (shortcuts && !source.is_phone()).then_some((source, target)),
+            by_char: source.is_phone(),
             target,
             source_mods: BTreeSet::new(),
             target_mods: BTreeSet::new(),
@@ -589,6 +593,11 @@ impl Translator {
                 out.push(Out::Text(key.char.clone()));
             }
             return;
+        }
+        if self.by_char && !key.char.is_empty() {
+            // Ctrl+A is the key that types an A here, wherever that is.
+            let char = key.char.to_lowercase();
+            usage = (0x04..=0x38).find(|u| here.typed(*u, false) == char).unwrap_or(usage);
         }
         if self.pair.is_some_and(|(from, to)| !from.uses_cmd() && to.uses_cmd())
             && key.char.is_empty()

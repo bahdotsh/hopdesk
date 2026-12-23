@@ -54,6 +54,16 @@ fn the_bytes_are_the_ones_version_one_has_always_had() {
 }
 
 #[test]
+fn only_a_phone_has_no_screens() {
+    let hello = |os, monitors| {
+        Frame::decode(&Frame::Hello(Hello { os, name: "x".into(), session: 0, monitors }).encode()?)
+    };
+    let one = || vec![Screen { x: 0, y: 0, w: 10, h: 10, scale: 1.0 }];
+    assert!(hello(Os::Android, vec![]).is_some() && hello(Os::Linux, one()).is_some());
+    assert!(hello(Os::Android, one()).is_none() && hello(Os::Linux, vec![]).is_none());
+}
+
+#[test]
 fn a_cut_or_newer_frame_is_dropped_not_guessed() {
     for frame in frames() {
         let mut data = frame.encode().unwrap();

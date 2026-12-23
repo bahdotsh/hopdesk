@@ -18,6 +18,7 @@ if-addrs = "0.15"
 lexopt = "0.3"
 log = { workspace = true }
 mio = { workspace = true }
+qrcode = { version = "0.14", default-features = false }
 serde_json = { workspace = true }
 tiny_http = { version = "0.12", default-features = false }
 

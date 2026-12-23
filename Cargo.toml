@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/hopdesk", "crates/hopdesk-core", "crates/hopdesk-net", "crates/hopdesk-platform"]
+members = ["crates/hopdesk", "crates/hopdesk-android", "crates/hopdesk-core", "crates/hopdesk-net", "crates/hopdesk-platform"]
 
 [workspace.package]
 version = "0.2.0"

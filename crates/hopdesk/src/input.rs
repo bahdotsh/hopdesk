@@ -39,6 +39,7 @@ pub enum Do {
     Keys(Keys),
     CheckBlocked,
     Release,
+    Control(String),
     /// Lets go of everything, then says so.
     End(SyncSender<()>),
     EndLinks,
@@ -422,6 +423,7 @@ impl Worker {
             }
             Do::CheckBlocked => self.session.check_blocked(hands),
             Do::Release => self.session.release(None, hands),
+            Do::Control(peer) => self.session.control(&peer, hands),
             Do::End(done) => {
                 self.session.end(hands);
                 let _ = done.send(());
