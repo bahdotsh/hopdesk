@@ -38,6 +38,9 @@ const RETRY_LONGEST: Duration = Duration::from_secs(30);
 const EAGER: Duration = Duration::from_secs(60);
 const EAGER_TIMEOUT: Duration = Duration::from_secs(1);
 const EAGER_WAIT: Duration = Duration::from_millis(500);
+/// How often a stream that waits looks whether it was ended.
+#[cfg(windows)]
+const LOOK_EVERY: Duration = Duration::from_millis(250);
 const REFUSED_LONGEST: Duration = Duration::from_secs(600);
 /// A peer that takes no byte for this long is gone.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -173,6 +176,23 @@ fn tune(socket: &TcpStream) {
         .with_retries(3);
     let _ = SockRef::from(socket).set_tcp_keepalive(&keepalive);
     let _ = socket.set_nodelay(true);
+}
+
+/// Whether a read would return now, waiting up to `wait` for that.
+///
+/// Ending a stream shuts its socket down. Elsewhere that wakes a thread that
+/// is reading it. Windows leaves the thread there until the peer answers,
+/// which one that is gone never does. A read with a time limit would be
+/// simpler, but on Windows it can lose what arrives as it runs out.
+#[cfg(windows)]
+fn readable(socket: &TcpStream, wait: Duration) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, WSAPOLLFD};
+    let mut asked =
+        WSAPOLLFD { fd: socket.as_raw_socket() as usize, events: POLLRDNORM, revents: 0 };
+    // SAFETY: one live entry, and the socket outlives the call. An error
+    // counts as readable, and the read then says what it is.
+    unsafe { WSAPoll(&mut asked, 1, wait.as_millis() as i32) != 0 }
 }
 
 fn spawn(name: &str, run: impl FnOnce() + Send + 'static) {
@@ -493,6 +513,12 @@ impl Inner {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() {
                     return "no preamble in time".into();
+                }
+            }
+            #[cfg(windows)]
+            while done.announced && !readable(socket, LOOK_EVERY) {
+                if !lock(&self.table).rows.contains_key(&id) {
+                    return "it was ended".into();
                 }
             }
             let read = match reader.read(&mut buffer) {
