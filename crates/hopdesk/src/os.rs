@@ -695,6 +695,21 @@ pub mod autostart {
         Some(folder("XDG_CONFIG_HOME", ".config")?.join("autostart/hopdesk.desktop"))
     }
 
+    /// Puts hopdesk among the desktop's apps, where a click opens its settings:
+    /// GNOME has no place for a tray icon.
+    pub fn add_to_apps() -> io::Result<()> {
+        let Some(data) = folder("XDG_DATA_HOME", ".local/share") else { return Ok(()) };
+        let path = data.join("applications/hopdesk.desktop");
+        let text = desktop(&super::program()?.to_string_lossy(), "open");
+        if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+            return Ok(());
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, text)
+    }
+
     pub fn enabled() -> bool {
         entry().is_some_and(|path| path.exists())
     }

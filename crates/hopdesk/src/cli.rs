@@ -36,6 +36,7 @@ Usage: hopdesk [--profile NAME] [COMMAND]
                          try hopdesk on one machine
       --virtual-os OS    windows (the default), macos or linux
       --verbose          say more in the log
+  open                 open the settings page, and start the app if need be
   settings             open the settings page
   status               show the devices and who has control
   code                 make a code that links another device
@@ -143,7 +144,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
             eprintln!("{why}\nTry: hopdesk --help");
             return ExitCode::from(2);
         }
-        Ok(Some(args)) if matches!(args.command.as_str(), "" | "run") => run(args),
+        Ok(Some(args)) if matches!(args.command.as_str(), "" | "run" | "open") => run(args),
         // What the settings page starts with an administrator's rights.
         Ok(Some(Args { command, word: Some(user), .. })) if command == "as-admin" => {
             os::admin::install_for(&user).map_err(|e| e.to_string())
@@ -221,6 +222,12 @@ fn run(args: Args) -> Result<(), String> {
     if plain && profile == "default" && !args.by_task && os::admin::hand_over() {
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if profile == "default" && !args.pretend {
+        if let Err(error) = os::autostart::add_to_apps() {
+            log::warn!("hopdesk is not among the desktop's apps: {error}");
+        }
+    }
 
     let gate = Arc::new(Gate::default());
     let platform: Arc<dyn Platform> = if args.pretend {
@@ -257,7 +264,7 @@ fn run(args: Args) -> Result<(), String> {
         log::warn!("Ctrl+C will not stop it cleanly: {error}");
     }
     log::info!("hopdesk {} is running; `hopdesk settings` opens it", env!("CARGO_PKG_VERSION"));
-    if first && !args.background {
+    if (first || args.command == "open") && !args.background {
         app.open_settings();
     }
     platform.run(app.clone());
