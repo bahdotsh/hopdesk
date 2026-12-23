@@ -141,7 +141,7 @@ impl Owed {
 impl Drop for Owed {
     fn drop(&mut self) {
         if let Some(otherwise) = lock(&self.otherwise).take() {
-            log::error!("the system gave no answer about a drag");
+            log::warn!("the system gave no answer about a drag");
             self.asker.ask(otherwise);
         }
     }
