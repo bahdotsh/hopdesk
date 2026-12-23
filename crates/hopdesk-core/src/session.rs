@@ -347,13 +347,14 @@ impl Session {
         let session = self.claim.0;
         host.reliable(&device, &Frame::Enter { session, x, y });
         self.say(None, host);
-        host.crossed(&from, &device);
         if let Some(source) = self.carry.clone() {
             self.buttons.insert(1);
             let step = DragStep::Carry;
             host.reliable(&device, &Frame::Drag { session, step, device: source.clone() });
             self.send_for(&source, &device, host);
         }
+        // After the files in hand: what was copied may have to wait for the user.
+        host.crossed(&from, &device);
     }
 
     /// Has the files that `source` took from a drag sent to a device.
@@ -888,6 +889,8 @@ impl Session {
         match &mut self.drop {
             Some(drop) if drop.stage == Stage::Live => {
                 self.drop = None;
+                // This device's own mouse may have carried them since they began.
+                host.move_to(at.0, at.1);
                 host.button(1, false);
             }
             Some(drop) => drop.up = Some(at),

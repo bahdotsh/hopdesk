@@ -782,7 +782,10 @@ fn files_are_dragged_home_from_the_device_that_is_controlled() {
     net.files(A, B, 1);
     assert_eq!(net.drag(A), ["start 900 400 false"]);
     net.started(A);
+    net.bodies[A].pointer = (300, 200); // carried on by the mouse that is here
+    net.bodies[A].log.clear();
     net.button(A, false, 0);
+    assert_eq!(net.bodies[A].log, ["move 300 200", "button 1 false"]);
     assert_eq!(net.held(A), 0);
     assert!(net.drag(A).is_empty());
 }
