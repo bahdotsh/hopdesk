@@ -30,5 +30,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- For an app that pastes a picture copied on a computer. -->
+        <provider
+            android:name=".Pictures"
+            android:authorities="app.hopdesk.pictures"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

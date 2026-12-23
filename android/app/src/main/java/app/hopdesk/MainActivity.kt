@@ -247,7 +247,7 @@ class MainActivity : Activity() {
         val hint = "On the computer, open the hopdesk settings, choose “Make a code”, then scan it here."
         list.addView(text(hint, 14f, FAINT), gap(8))
         val clipboard = CheckBox(this).apply {
-            text = "Copied text goes along"
+            text = "Copied text and pictures go along"
             isChecked = state.optJSONObject("settings")?.optBoolean("clipboard") ?: true
             setOnCheckedChangeListener { _, on -> act("clipboard", if (on) "on" else "off") }
         }
