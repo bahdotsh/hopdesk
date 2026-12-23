@@ -102,32 +102,38 @@ and on again so that it starts this one.
 
 ## Limits
 
-- Windows programs running as administrator, the sign-in screen and UAC prompts
-  cannot be controlled. While such a program is in front, the pointer cannot
-  leave that PC either. The app says so on both computers; click another window
-  there to go on.
+- The Windows sign-in screen and UAC prompts cannot be controlled, nor, unless
+  you allow it in the settings on that PC, programs running as administrator.
+  While one of those is in front, the pointer cannot leave that PC either. The
+  app says so on both computers; click another window there to go on. Allowing
+  it lets linked devices change anything on that PC. After an update, switch it
+  off and on again.
 - While a Mac has secure input on (a password field, or a terminal's Secure
   Keyboard Entry), its keyboard and mouse stay on it. The app says why.
 - A lost connection is noticed after about 3 seconds. The hotkey does not wait.
-- Shortcuts go by the place of the key, so between a German and a US keyboard
-  Ctrl+Z and Ctrl+Y trade places. Typed text is always right.
+- Shortcuts go by the letter on the key when both devices have this version, and
+  else by its place: then Ctrl+Z and Ctrl+Y trade places between a German and a
+  US keyboard. Typed text is always right.
 - No dragging files between devices.
 
 - A phone controls computers but is not controlled. It lets go when its app is
-  not in front. Only text is copied to and from it, not pictures.
+  not in front.
 - A device that is linked cannot use another code. To add one more, make the
   code on a linked computer and use it on the new device.
 
 On Linux with Wayland, because the desktop allows no more:
 
 - Most desktops ask whether hopdesk may capture input each time it starts. GNOME
-  45 to 48 ask again when a device moves to another side of the screen.
+  45 to 48 ask again when the screens change. There, after a device moves to
+  another side, the pointer does not cross within 100 pixels of a corner on that
+  side until hopdesk starts again.
 - hopdesk cannot see which program is in front, so Cmd+C from a Mac is Ctrl+C in
   a terminal too. Use Ctrl+Shift+C there.
 - Using the keyboard or mouse of a computer that another one controls does not
   take it back. Press the hotkey on the other.
 - A character that is not on the keyboard layout cannot be typed.
-- GNOME shows no tray icon without an extension. Use `hopdesk settings`.
+- GNOME shows no tray icon without an extension. Open hopdesk from the apps
+  instead, once it has run for the first time.
 
 A device with a version from before Linux and phones were supported does not work
 properly with either. Update it.
