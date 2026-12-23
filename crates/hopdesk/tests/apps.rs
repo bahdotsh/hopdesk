@@ -233,7 +233,7 @@ fn a_phone_works_a_computer_that_has_no_other_device() {
     touch.key("LCtrl", true);
     touch.text("c");
     until("a shortcut arrives", || pc.seen().log.contains(&Did::Key(named("C").unwrap(), true)));
-    assert_eq!(pc.seen().keys, keys(&["LCtrl"]));
+    until("only Ctrl stays held", || pc.seen().keys == keys(&["LCtrl"]));
     touch.let_go();
     touch.scrolled(0.0, 240.0);
     touch.button(1, true);
