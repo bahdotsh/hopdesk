@@ -7,13 +7,15 @@ version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
-publish = false
+repository = "https://github.com/bahdotsh/hopdesk"
 
 [workspace.dependencies]
-hopdesk-core = { path = "crates/hopdesk-core" }
-hopdesk-net = { path = "crates/hopdesk-net" }
-hopdesk-platform = { path = "crates/hopdesk-platform" }
+hopdesk-core = { path = "crates/hopdesk-core", version = "=0.2.0" }
+hopdesk-net = { path = "crates/hopdesk-net", version = "=0.2.0" }
+hopdesk-platform = { path = "crates/hopdesk-platform", version = "=0.2.0" }
 # Cargo.lock starts from the SDK's own: a later loro-internal does not build.
+# hopdesk uses what came after SDK 0.35.1, and crates.io takes no git
+# dependency. So hopdesk can go there only when these name a published version.
 offline-protocol = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "96f97fee", default-features = false, features = ["data", "file-store"] }
 offline-protocol-core = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "96f97fee" }
 offline-protocol-mls = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "96f97fee" }
