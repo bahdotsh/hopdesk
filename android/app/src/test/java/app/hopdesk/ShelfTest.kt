@@ -79,4 +79,38 @@ class ShelfTest {
         shelf.put(text("b"))
         assertEquals(1 to 2, one to two)
     }
+
+    @Test
+    fun filesTheClipboardHasNoRoomForAreListedAllTheSame() {
+        shelf.put(text("a"))
+        val many = Clip.Files("1", listOf("folder"), Files.MOST_LISTED + 1, 5, true, 0)
+        assertEquals(false, many.fits)
+        shelf.put(many, many.fits)
+        assertSame(many, shelf.seen.clips[0])
+        assertSame(shelf.seen.clips[1], shelf.seen.current)
+        val large = Clip.Files("2", listOf("b"), 1, Shelf.MOST_FILES, true, 0)
+        assertEquals(listOf(large), Shelf.kept(listOf(large, many)))
+    }
+
+    @Test
+    fun aClipboardHoldsUpToTheMostListed() {
+        val fits = listOf(0, 1, Files.MOST_LISTED, Files.MOST_LISTED + 1).map { Clip.Files("1", listOf("a"), it, 5, true, 0).fits }
+        assertEquals(listOf(false, true, true, false), fits)
+    }
+
+    @Test
+    fun whatTheClipboardStillHoldsStaysWhenALargeOneComesThatItCannotHold() {
+        val held = Clip.Files("1", listOf("a"), 1, 5, true, 0)
+        fun large(id: String) = Clip.Files(id, listOf("b"), Files.MOST_LISTED + 1, Shelf.MOST_FILES, true, 0)
+        shelf.put(held)
+        repeat(Shelf.MOST) { shelf.put(large("2$it"), false) }
+        assertEquals(listOf("2${Shelf.MOST - 1}", "1"), shelf.seen.clips.map { (it as Clip.Files).id })
+        assertSame(held, shelf.seen.current)
+        // Also when it is the oldest of too many.
+        repeat(Shelf.MOST) { shelf.put(Clip.Files("3$it", listOf("c"), 0, 0, true, 0), false) }
+        assertSame(held, shelf.seen.clips.last())
+        // Once the clipboard holds another, it goes like any other.
+        shelf.put(large("4"), true)
+        assertEquals(false, held in shelf.seen.clips)
+    }
 }

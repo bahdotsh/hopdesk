@@ -1,5 +1,7 @@
-//! What a phone's touch screen and keyboard do to the device it controls.
+//! What a phone's touch screen and keyboard do to the device it controls, and
+//! how its app and hopdesk hand files to each other.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use hopdesk_core::gate::Gate;
@@ -10,6 +12,23 @@ use crate::lock;
 
 /// What one key frame may carry.
 const MOST: usize = 8;
+
+/// What lies in a folder, but not deeper. None when it is empty or gone.
+pub fn within(folder: &Path) -> Option<Vec<PathBuf>> {
+    let all: std::io::Result<Vec<_>> =
+        std::fs::read_dir(folder).ok()?.map(|e| e.map(|e| e.path())).collect();
+    let mut all = all.ok().filter(|all| !all.is_empty())?;
+    all.sort();
+    Some(all)
+}
+
+/// The folder that the app may take over with these files in it: one of those
+/// in `received`, where each copy that comes has its own.
+pub fn folder_of<'a>(files: &'a [PathBuf], received: &Path) -> Option<&'a Path> {
+    let folder = files.first()?.parent()?;
+    let own = folder.parent() == Some(received) && folder.file_name().is_some();
+    (own && files.iter().all(|file| file.parent() == Some(folder))).then_some(folder)
+}
 
 pub struct Touch {
     gate: Arc<Gate>,
@@ -89,4 +108,37 @@ impl Touch {
 
 fn mods(held: &[u16]) -> u8 {
     held.iter().fold(0, |all, usage| all | kind(*usage))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_gives_what_lies_in_it() {
+        let place = tempfile::tempdir().unwrap();
+        assert_eq!(within(place.path()), None);
+        assert_eq!(within(&place.path().join("gone")), None);
+        std::fs::create_dir(place.path().join("b")).unwrap();
+        std::fs::write(place.path().join("b/deep.txt"), "").unwrap();
+        std::fs::write(place.path().join("a.txt"), "").unwrap();
+        let all = ["a.txt", "b"].map(|name| place.path().join(name));
+        assert_eq!(within(place.path()), Some(all.to_vec()));
+    }
+
+    #[test]
+    fn only_a_folder_of_received_files_is_handed_over() {
+        let received = Path::new("root/received");
+        let of = |files: &[&str]| {
+            let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+            folder_of(&files, received).map(Path::to_owned)
+        };
+        let own = Some(received.join("7"));
+        assert_eq!(of(&["root/received/7/a.txt", "root/received/7/photos"]), own);
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&["root/received/a.txt"]), None);
+        assert_eq!(of(&["root/received/../a.txt"]), None);
+        assert_eq!(of(&["home/photos/a.txt"]), None);
+        assert_eq!(of(&["root/received/7/a.txt", "root/received/8/b.txt"]), None);
+    }
 }

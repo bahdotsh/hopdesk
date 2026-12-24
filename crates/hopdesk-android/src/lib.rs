@@ -3,11 +3,11 @@
 //! Empty on other systems, so that the workspace builds everywhere.
 #![cfg(target_os = "android")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use hopdesk::app::{App, Options};
-use hopdesk::phone::Touch;
+use hopdesk::app::{App, Options, RECEIVED};
+use hopdesk::phone::{folder_of, within, Touch};
 use hopdesk_core::gate::Gate;
 use hopdesk_core::wire::Os;
 use hopdesk_net::lan::PeerEntry;
@@ -46,6 +46,8 @@ fn string(env: &mut JNIEnv, text: &JString) -> String {
 struct Board {
     vm: JavaVM,
     board: GlobalRef,
+    /// Where files from other devices come in.
+    received: PathBuf,
 }
 
 impl Board {
@@ -78,10 +80,15 @@ impl Clipboard for Board {
                 return Ok(Some(Clip::Text(text)));
             }
             let png = env.call_method(board, "readPicture", "()[B", &[])?.l()?;
-            if png.is_null() {
+            if !png.is_null() {
+                return Ok(Some(Clip::Png(env.convert_byte_array(JByteArray::from(png))?)));
+            }
+            let folder = env.call_method(board, "readFiles", "()Ljava/lang/String;", &[])?.l()?;
+            if folder.is_null() {
                 return Ok(None);
             }
-            Ok(Some(Clip::Png(env.convert_byte_array(JByteArray::from(png))?)))
+            let folder: String = env.get_string(&JString::from(folder))?.into();
+            Ok(within(Path::new(&folder)).map(Clip::Files))
         })?
     }
 
@@ -91,7 +98,15 @@ impl Clipboard for Board {
                 Clip::Text(text) => {
                     ("write", "(Ljava/lang/String;)V", env.new_string(text)?.into())
                 }
-                Clip::Files(_) => return Ok(()), // none are sent to a phone
+                // What comes has a folder of its own, which the app takes over.
+                Clip::Files(files) => {
+                    let Some(folder) = folder_of(files, &self.received) else {
+                        log::warn!("files that did not come from another device were left alone");
+                        return Ok(());
+                    };
+                    let folder = env.new_string(folder.to_string_lossy())?;
+                    ("writeFiles", "(Ljava/lang/String;)V", folder.into())
+                }
                 Clip::Png(png) => ("writePicture", "([B)V", env.byte_array_from_slice(png)?.into()),
             };
             env.call_method(board, name, kind, &[JValue::Object(&what)])?;
@@ -136,15 +151,17 @@ fn start(
     let key = key.try_into().map_err(|_| "the key has the wrong length")?;
     let (peers, name) = (string(env, peers), string(env, name));
     let peers = peers.split_whitespace().map(PeerEntry::parse).collect::<Result<_, _>>();
+    let root = PathBuf::from(string(env, root));
     let board = Board {
         vm: env.get_java_vm().map_err(|e| e.to_string())?,
         board: env.new_global_ref(board).map_err(|e| e.to_string())?,
+        received: root.join(RECEIVED),
     };
     let gate = Arc::new(Gate::default());
     let app = App::start(Options {
         platform: Arc::new(Phone::new(Os::Android, Arc::new(board))),
         gate: gate.clone(),
-        root: PathBuf::from(string(env, root)),
+        root,
         key,
         profile: "default".into(),
         name,

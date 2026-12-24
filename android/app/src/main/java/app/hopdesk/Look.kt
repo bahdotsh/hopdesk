@@ -219,7 +219,7 @@ class Corners(context: Context, private val look: Look) : View(context) {
 /** A small sign, drawn as large as its place allows. */
 @SuppressLint("ViewConstructor")
 class Mark(context: Context, look: Look, private val shape: Shape, color: Int) : View(context) {
-    enum class Shape { BACK, OPEN, COPY, DONE, BOARD }
+    enum class Shape { BACK, OPEN, COPY, DONE, BOARD, FILE }
 
     private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -251,6 +251,9 @@ class Mark(context: Context, look: Look, private val shape: Shape, color: Int) :
                 line(4.5f, 16f, 3f, 16f, 3f, 3f, 16f, 3f, 16f, 4.5f)
             }
             Shape.DONE -> line(4f, 12.5f, 9.5f, 18f, 20f, 6.5f)
+            Shape.FILE -> {
+                line(14f, 2.5f, 5f, 2.5f, 5f, 21.5f, 19f, 21.5f, 19f, 7.5f, 14f, 2.5f, 14f, 7.5f, 19f, 7.5f)
+            }
             Shape.BOARD -> {
                 box(4f, 4f, 20f, 22f)
                 box(8.5f, 2f, 15.5f, 6f)

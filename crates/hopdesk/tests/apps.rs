@@ -246,6 +246,32 @@ fn a_phone_works_a_computer_that_has_no_other_device() {
     phone.on_sleep(); // the phone goes into a pocket
     until("the PC lets go", || pc.role() == Role::Idle && pc.seen().buttons.is_empty());
     until("the text comes along", || board.read() == Some(Clip::Text("from the pc".into())));
+
+    // Files go both ways.
+    let file = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        Clip::Files(vec![path])
+    };
+    let has = |clip: Option<Clip>, name: &str| match clip {
+        Some(Clip::Files(files)) => {
+            files.len() == 1
+                && files[0].file_name() == Some(name.as_ref())
+                && !files[0].starts_with(dir.path().join(name))
+                && std::fs::read(&files[0]).is_ok_and(|data| data == name.as_bytes())
+        }
+        _ => false,
+    };
+    board.copy(file("from the phone.txt"), false);
+    until("the phone takes the PC again", || {
+        phone.control(pc.app.address());
+        pc.role() == Role::Controlled
+    });
+    until("its file arrives", || has(pc.fake.board.read(), "from the phone.txt"));
+    pc.fake.board.copy(file("from the pc.txt"), false);
+    phone.on_sleep();
+    until("the file of the PC comes along", || has(board.read(), "from the pc.txt"));
+
     let after = std::fs::read(pc.app.root().join("config.json")).ok();
     assert_eq!(before, after, "the PC arranged something");
     phone.stop();

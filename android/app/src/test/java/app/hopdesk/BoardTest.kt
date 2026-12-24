@@ -11,6 +11,8 @@ class BoardTest {
         assertEquals(Long::class.javaPrimitiveType, gives("change"))
         assertEquals(String::class.java, gives("read"))
         assertEquals(ByteArray::class.java, gives("readPicture"))
+        assertEquals(String::class.java, gives("readFiles"))
+        assertEquals(Void.TYPE, gives("writeFiles", String::class.java))
         assertEquals(Void.TYPE, gives("write", String::class.java))
         assertEquals(Void.TYPE, gives("writePicture", ByteArray::class.java))
     }

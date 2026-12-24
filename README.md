@@ -10,7 +10,7 @@ Android phone can be the trackpad and keyboard for any of them.
 - Cmd+C on a Mac is Ctrl+C on the others, and typed text is right whatever the two
   keyboard layouts are.
 - Copied text and pictures follow the pointer, up to 24 MB, and files and folders
-  between computers, up to 1 GB. Items a password manager marks as secret stay.
+  up to 1 GB. Items a password manager marks as secret stay.
 - Files can be dragged from a Mac or a Windows PC to the other, and back, once you
   turn that on in the settings of both.
 - Volume and play keys go where the pointer is.
@@ -85,7 +85,9 @@ the pointer, a tap clicks, two fingers scroll or right-click, and a tap followed
 by a finger that stays down drags. **Keyboard** types with the phone's own
 keyboard, in any language it has. Ctrl and the like stay held until the next key
 or click. **Clipboard** lists what was copied lately, on the phone or on a
-computer, and a tap copies it again. The list goes when the app ends.
+computer, and a tap copies it again. Files can also be saved or shared from
+there. The list goes when the app ends. To copy a file on the phone, choose
+“Copy to clipboard” in its file manager: a plain “Copy” may never leave that app.
 
 `hopdesk --help` lists the rest. `hopdesk speedtest` measures your own network,
 and `hopdesk lock` keeps the pointer on this device, as for a game. On a Mac the
@@ -143,7 +145,8 @@ and on again so that it starts this one.
   let it see what is dragged, so files cannot be dragged off that one.
 
 - A phone controls computers but is not controlled. It lets go when its app is
-  not in front.
+  not in front, and files may then stop on their way: keep it open until they
+  are there.
 - A device is in one group at a time. To add one more, make the code on a linked
   computer and use it on the new device. A linked device that uses another
   group's code has to leave its own, and hopdesk asks first.

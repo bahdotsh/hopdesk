@@ -41,6 +41,9 @@ const CODE_LIFE: Duration = Duration::from_secs(600);
 /// How long to wait before each try to join a network again.
 const RETRY: [u64; 5] = [0, 2, 5, 10, 20];
 
+/// The folder in [`Options::root`] that files from other devices come in.
+pub const RECEIVED: &str = "received";
+
 pub struct Options {
     pub platform: Arc<dyn Platform>,
     pub gate: Arc<Gate>,
@@ -193,7 +196,7 @@ impl App {
             enabled,
             Box::new(move |peer, body| sender.node.send(peer, body)),
             Box::new(move || asked.input.controlling()),
-            app.root.join("received"),
+            app.root.join(RECEIVED),
         );
         sync.moving = app.moving.clone();
         sync.able = able;
@@ -428,10 +431,7 @@ impl App {
         match note {
             Note::Up(peer) => {
                 let _ = self.clips.send(Job::Forget(peer.clone()));
-                self.send(
-                    &peer,
-                    json!({ "t": "able", "parts": 1, "files": !self.platform.os().is_phone() }),
-                );
+                self.send(&peer, json!({ "t": "able", "parts": 1, "files": true }));
                 let state = lock(&self.state);
                 let (places, why) = (places_body(&state.config), state.blocked.clone());
                 drop(state);

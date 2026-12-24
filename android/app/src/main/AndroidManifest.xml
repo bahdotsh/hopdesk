@@ -36,5 +36,11 @@
             android:authorities="app.hopdesk.pictures"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <!-- The same for files. -->
+        <provider
+            android:name=".Files"
+            android:authorities="app.hopdesk.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
