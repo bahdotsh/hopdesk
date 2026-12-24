@@ -1,23 +1,80 @@
 # hopdesk
 
 [![ci](https://github.com/bahdotsh/hopdesk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/bahdotsh/hopdesk/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-One keyboard and mouse for all your devices. Push the pointer off the edge of
-one screen and it lands on the next. Your typing and whatever you copied follow
-it.
+**One keyboard and mouse for all your computers.** Push the pointer off the edge
+of one screen and it lands on the next. Your typing follows it, and so does
+whatever you copied.
 
-hopdesk is a software KVM for macOS, Windows and Linux. It works over your own
-network, with no server and no account. An Android phone can be the trackpad and
-keyboard for any of your computers.
+```text
+        MacBook                    Windows PC                 Linux PC
+  ┌─────────────────┐         ┌─────────────────┐       ┌─────────────────┐
+  │                 │         │                 │       │                 │
+  │             ↖ ──┼── ── ──▶│ ↖ ── ── ── ── ──┼── ──▶ │ ↖               │
+  │                 │         │                 │       │                 │
+  └─────────────────┘         └─────────────────┘       └─────────────────┘
+     you type here       ...and the letters appear where the pointer is
+```
 
+hopdesk is a software KVM: a program that does the job of a keyboard and mouse
+switch, with no switch and no cables. It runs on macOS, Windows and Linux, and
+an Android phone can be a trackpad and keyboard for any of them. Everything goes
+straight from one device to the other over your own network, encrypted. There is
+no server, no account and nothing to set up on a router.
+
+> [!NOTE]
+> hopdesk is young. The version is 0.2.0, there are no ready-made downloads yet,
+> and you [build it from source](#install). macOS and Windows have had the most
+> use. Linux and Android have had less testing on real devices.
+
+[What it is like](#what-it-is-like-to-use) ·
 [Features](#features) ·
 [Platforms](#platforms) ·
 [Install](#install) ·
 [Get started](#get-started) ·
+[How it works](#how-it-works) ·
 [Security](#security-and-privacy) ·
 [Troubleshooting](#troubleshooting) ·
 [Known limits](#known-limits) ·
 [Contributing](#contributing)
+
+## What it is like to use
+
+Say you have a MacBook and a Windows PC side by side on your desk.
+
+1. You start hopdesk on both. They find each other on the network.
+2. You link them once: one shows a code, and you paste it on the other.
+3. On the settings page you drag the two screens to where they stand on the
+   desk, the PC to the right of the Mac.
+4. You push the Mac's pointer off the right edge of its screen. It appears on
+   the PC. The Mac's keyboard now types on the PC.
+5. You copy some text on the PC, push the pointer back to the left, and paste it
+   on the Mac.
+
+That is all there is to it. Nothing shows the other computer's screen: each
+computer keeps its own display, and hopdesk only moves the keyboard and mouse
+between them.
+
+If you know [Deskflow](https://github.com/deskflow/deskflow), Synergy, Barrier,
+Mouse Without Borders or Apple's Universal Control, hopdesk does the same job.
+What is different:
+
+- Neither computer is the "server". Either keyboard can take over at any time.
+- You type no IP addresses and exchange no certificates. A one-time code links
+  two devices.
+- Shortcuts and keyboard layouts are translated between systems, so muscle
+  memory keeps working.
+
+## Words this page uses
+
+| Word | Meaning |
+| --- | --- |
+| **Device** | A computer or phone that runs hopdesk |
+| **Linked** | Two devices that have exchanged a code. Only linked devices can control each other |
+| **Group** | All the devices that are linked with each other. A device is in one group at a time |
+| **Has control** | The device whose keyboard and mouse are in use right now. One device has control at a time |
+| **Settings page** | hopdesk's own page in your browser, served only to your own computer. This is where you link devices and place screens |
 
 ## Features
 
@@ -38,8 +95,6 @@ keyboard for any of your computers.
   computer (Option is Alt on a Mac).
 
 ## Platforms
-
-hopdesk is young: the version is 0.2.0 and there is no release yet.
 
 | System | Controls others | Can be controlled | Needs |
 | --- | --- | --- | --- |
@@ -196,6 +251,75 @@ hopdesk --profile virtual settings       # the settings page of the pretend PC
 ```
 
 Link the two as above. What you do to the pretend PC shows on its settings page.
+
+## How it works
+
+You do not need this section to use hopdesk. It is here for the curious, and for
+anybody who wants to know what runs on their computer.
+
+```mermaid
+flowchart LR
+    subgraph A["Device with control (say, the Mac)"]
+        hook["Hook on the keyboard<br>and mouse"] --> gateA["Is the pointer<br>here or away?"]
+    end
+    subgraph B["Device being controlled (say, the PC)"]
+        translate["Translate keys for<br>this system and layout"] --> inject["Act as the keyboard<br>and mouse"]
+    end
+    gateA == "input: real-time link (UDP)" ==> translate
+    A <-. "clipboard, files, settings: sealed messages (TCP)" .-> B
+```
+
+**Finding each other.** Each device announces itself on the local network with
+DNS-SD (also called mDNS or Bonjour), and listens for the others. That is why
+there are no addresses to type. Where a network blocks discovery, you can name a
+device by address instead: see [Troubleshooting](#troubleshooting).
+
+**Linking.** A device has an identity: a key that hopdesk makes the first time it
+runs and keeps in the system's key store (the Keychain, Windows Credential
+Manager, or a Linux keyring). A link code lets two devices learn each other's
+identity. The code works once and expires. After that the devices know each
+other for good, and input from a device that is not linked is never accepted.
+
+**Crossing an edge.** hopdesk knows where you placed the screens. When the
+pointer is pushed past an edge that leads to another device, this device takes
+control: it hides and holds its own pointer, and from then on sends what the
+keyboard and mouse do to the other device instead of to its own apps. The other
+device acts it out as if a keyboard and mouse were plugged into it. Push back
+over the edge, or press **Ctrl+Alt+Shift+Esc**, and control comes home.
+
+**Two ways across the network.** Input and everything else travel apart, so that
+a large copied file never makes the pointer stutter:
+
+- *Input* goes over a real-time link: encrypted UDP, straight between the two
+  devices. Pointer and scroll positions are sent as "latest wins": if one is
+  lost, the next replaces it, and nothing waits for a resend. Key presses and
+  clicks are sent reliably and in order, so none is lost or doubled.
+- *The clipboard, files and screen layout* go as ordinary encrypted messages over
+  TCP. They can take their time.
+
+**Who has control.** One device has control at a time. If two take over at the
+same moment, a rule both follow picks the same winner on each, so they never
+fight over the pointer. Input that belongs to an older claim is ignored.
+
+**Keys.** A key travels as its place on the keyboard, together with what it
+typed. The device being controlled decides what to do with it, because only it
+knows its own layout and which app is in front:
+
+- Typed text comes out as the same character, even between different keyboard
+  layouts.
+- A shortcut becomes the one the receiving system uses: Cmd+C from a Mac is
+  Ctrl+C on Windows, and Ctrl+Shift+C in a terminal, where Ctrl+C means "stop".
+
+**When things go wrong.** A lost connection is noticed in about a second. Both
+sides then let go of every key and button, so nothing stays held down, and
+hopdesk opens a new link by itself.
+
+**In the code.** One thread does nothing but move input. It never waits for
+encryption of messages, the clipboard, the disk or the settings page. The
+networking is built on the
+[Offline Protocol SDK](https://github.com/Offline-Protocol/offline-protocol-sdk),
+which provides the identities, the linking and the encrypted links. See
+[How the code is laid out](#how-the-code-is-laid-out).
 
 ## Security and privacy
 
@@ -368,6 +492,10 @@ and Android. For a larger change, please open an issue first.
 | `crates/hopdesk` | The app, its settings page and the command line |
 | `crates/hopdesk-android` | The same app, as a library for the Android one |
 | `android` | The screens of the Android app, in Kotlin |
+
+The crates depend on each other from the top of this table down: `hopdesk-core`
+knows nothing of networks or systems, which is why all of it can be tested
+directly.
 
 One thread moves input and never waits for the rest: not for the encryption of
 messages, the clipboard, the disk or the settings page. Please keep it that way.

@@ -1,6 +1,6 @@
 [package]
 name = "hopdesk"
-description = "One keyboard and mouse for all your devices, over your own network"
+description = "A software KVM: one keyboard and mouse for all your computers, over your own network"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

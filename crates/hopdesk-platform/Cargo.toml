@@ -1,6 +1,6 @@
 [package]
 name = "hopdesk-platform"
-description = "This computer's keyboard, mouse, screens and clipboard"
+description = "hopdesk's view of one computer: its keyboard, mouse, screens and clipboard on macOS, Windows and Linux"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

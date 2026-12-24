@@ -1,6 +1,6 @@
 [package]
 name = "hopdesk-android"
-description = "hopdesk inside the Android app"
+description = "hopdesk as a library for the Android app, which makes a phone a trackpad and keyboard"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

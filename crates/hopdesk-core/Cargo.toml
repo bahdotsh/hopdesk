@@ -1,6 +1,6 @@
 [package]
 name = "hopdesk-core"
-description = "What hopdesk decides, with no input or output of its own"
+description = "hopdesk's decisions: who has control, where the screens stand and what a key means, with no input or output"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

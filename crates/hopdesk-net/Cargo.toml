@@ -1,6 +1,6 @@
 [package]
 name = "hopdesk-net"
-description = "Finding, linking and reaching the user's other devices"
+description = "hopdesk's networking: finds, links and reaches your other devices on the Offline Protocol SDK"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
