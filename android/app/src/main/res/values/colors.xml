@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- As Look.kt has them: what shows before the app has drawn. -->
+    <color name="ground">#F4F5F2</color>
+    <color name="accent">#0B6E63</color>
+    <color name="icon_ground">#15191F</color>
+</resources>

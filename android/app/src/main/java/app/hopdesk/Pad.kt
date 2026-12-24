@@ -1,8 +1,11 @@
 package app.hopdesk
 
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.PointF
 import android.icu.text.BreakIterator
 import android.os.SystemClock
 import android.text.InputType
@@ -15,19 +18,41 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 
 /** The trackpad, and what the phone's keyboard types into. */
-class Pad(context: Context, private val typed: () -> Unit) : View(context) {
+@SuppressLint("ViewConstructor")
+class Pad(context: Context, private val look: Look, private val typed: () -> Unit) : View(context) {
     private val dp = resources.displayMetrics.density
     private val late: Runnable = Runnable { fingers.late(SystemClock.uptimeMillis()) }
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF6B7783.toInt()
+        color = look.soft
         textSize = 14 * resources.displayMetrics.scaledDensity
         textAlign = Paint.Align.CENTER
     }
+    private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = look.line
+        strokeWidth = look.dp(2f)
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val touch = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var dots = FloatArray(0)
+
+    // What is drawn under the fingers. None of it waits for, or holds up, what is sent.
+    private var points = emptyList<PointF>()
+    private val last = PointF()
+    private var down = false
+    private var clickedAt = 0L
+    private val clicked = PointF()
+    private var usedAt = 0L
     private val fingers: Fingers = Fingers(object : Fingers.Hands {
         override fun moved(dx: Double, dy: Double) = Native.moved(dx, dy)
         override fun scrolled(dx: Double, dy: Double) = Native.scrolled(dx, dy)
         override fun button(button: Int, down: Boolean) {
             Native.button(button.toByte(), down)
+            this@Pad.down = down
+            if (down) {
+                clicked.set(last)
+                clickedAt = SystemClock.uptimeMillis()
+            }
+            invalidate()
             if (!down) typed()
         }
         override fun wake(at: Long) {
@@ -40,7 +65,7 @@ class Pad(context: Context, private val typed: () -> Unit) : View(context) {
         isFocusable = true
         isFocusableInTouchMode = true
         contentDescription = "Trackpad"
-        setBackgroundColor(0xFF1A2027.toInt())
+        background = look.plate(look.panel, look.line, 22)
     }
 
     fun cancel() = fingers.cancel()
@@ -55,11 +80,58 @@ class Pad(context: Context, private val typed: () -> Unit) : View(context) {
         }
     }
 
-    override fun onDraw(canvas: Canvas) {
-        val lines = listOf("Tap to click, with two fingers to right-click", "Two fingers scroll", "Tap, then hold, to drag")
-        lines.forEachIndexed { i, line ->
-            canvas.drawText(line, width / 2f, height / 2f + (i - 1) * ink.textSize * 1.7f, ink)
+    override fun onSizeChanged(w: Int, h: Int, oldW: Int, oldH: Int) {
+        val (step, edge) = look.dp(26f) to look.dp(22f)
+        val across = ((w - 2 * edge) / step).toInt()
+        val along = ((h - 2 * edge) / step).toInt()
+        if (across < 1 || along < 1) return
+        val (left, top) = (w - across * step) / 2 to (h - along * step) / 2
+        dots = FloatArray((across + 1) * (along + 1) * 2)
+        var i = 0
+        for (row in 0..along) for (column in 0..across) {
+            dots[i++] = left + column * step
+            dots[i++] = top + row * step
         }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val now = SystemClock.uptimeMillis()
+        val moves = ValueAnimator.areAnimatorsEnabled()
+        var more = false
+        canvas.drawPoints(dots, dot)
+        // How to use it, until it is used.
+        val told = when {
+            usedAt == 0L -> 1f
+            !moves -> 0f
+            else -> 1f - (now - usedAt) / FADE
+        }
+        if (told > 0f) {
+            ink.alpha = (told * 255).toInt()
+            HINTS.forEachIndexed { i, line ->
+                canvas.drawText(line, width / 2f, height / 2f + (i - 1.2f) * ink.textSize * 1.8f, ink)
+            }
+            more = usedAt != 0L
+        }
+        val wide = look.dp(24f)
+        for (point in points) {
+            touch.style = Paint.Style.FILL
+            touch.color = look.faint(look.accent, if (down) 0x66 else 0x2E)
+            canvas.drawCircle(point.x, point.y, wide, touch)
+            touch.style = Paint.Style.STROKE
+            touch.strokeWidth = look.dp(1.5f)
+            touch.color = look.faint(look.accent, 0xB0)
+            canvas.drawCircle(point.x, point.y, wide, touch)
+        }
+        // A click, as a ring that grows from where it was.
+        val since = (now - clickedAt) / RING
+        if (moves && clickedAt != 0L && since < 1f) {
+            touch.style = Paint.Style.STROKE
+            touch.strokeWidth = look.dp(2f)
+            touch.color = look.faint(look.accent, ((1f - since) * 0xC0).toInt())
+            canvas.drawCircle(clicked.x, clicked.y, wide + since * look.dp(30f), touch)
+            more = true
+        }
+        if (more) postInvalidateOnAnimation()
     }
 
     // A trackpad has no single thing to press, so there is no click to perform.
@@ -74,6 +146,10 @@ class Pad(context: Context, private val typed: () -> Unit) : View(context) {
         val here = (0 until e.pointerCount).filter { it != gone }
         fun middle(at: (Int) -> Float) =
             if (here.isEmpty()) 0f else here.map(at).average().toFloat() / dp
+        points = if (e.actionMasked == MotionEvent.ACTION_CANCEL) emptyList() else here.map { PointF(e.getX(it), e.getY(it)) }
+        if (points.isNotEmpty()) last.set(points.map { it.x }.average().toFloat(), points.map { it.y }.average().toFloat())
+        if (usedAt == 0L) usedAt = SystemClock.uptimeMillis()
+        invalidate()
         when (e.actionMasked) {
             MotionEvent.ACTION_CANCEL -> fingers.cancel()
             MotionEvent.ACTION_MOVE -> {
@@ -165,6 +241,12 @@ class Pad(context: Context, private val typed: () -> Unit) : View(context) {
     }
 
     companion object {
+        private const val FADE = 250f
+        private const val RING = 280f
+        private val HINTS = listOf(
+            "Tap to click", "Tap with two fingers to right-click",
+            "Move two fingers to scroll", "Tap, then hold, to drag",
+        )
         private val KEYS = mapOf(
             KeyEvent.KEYCODE_DEL to "Backspace",
             KeyEvent.KEYCODE_FORWARD_DEL to "Delete",

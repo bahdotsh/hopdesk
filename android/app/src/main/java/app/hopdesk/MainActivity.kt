@@ -5,27 +5,33 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.drawable.ColorDrawable
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.WindowManager
 import android.widget.Button
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -36,6 +42,7 @@ class MainActivity : Activity() {
     /** Asking the Rust half anything but to move may wait, so it is done here. */
     private val work = Executors.newSingleThreadExecutor()
     private lateinit var root: FrameLayout
+    private lateinit var look: Look
     private lateinit var locks: List<Pair<() -> Unit, () -> Unit>>
     private var page: Page? = null
     private var shown = ""
@@ -46,12 +53,12 @@ class MainActivity : Activity() {
     /** When a link code was sent, until the computer answers. */
     private var askedAt = 0L
     private var told = ""
-    private val look = Runnable(::refresh)
+    private val again = Runnable(::refresh)
 
     // The pad page.
     private var pad: Pad? = null
     private var title: TextView? = null
-    private val modifiers = mutableMapOf<String, Button>()
+    private val modifiers = mutableMapOf<String, TextView>()
     private var held = mutableSetOf<String>()
 
     override fun onCreate(saved: Bundle?) {
@@ -63,6 +70,8 @@ class MainActivity : Activity() {
             insets
         }
         setContentView(root)
+        look = Look(this)
+        dress()
         val wifi = applicationContext.getSystemService(WifiManager::class.java)
         val heard = wifi.createMulticastLock("hopdesk")
         val mode = if (Build.VERSION.SDK_INT >= 29) {
@@ -105,11 +114,37 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         visible = false
-        root.removeCallbacks(look)
+        root.removeCallbacks(again)
         leftAt = SystemClock.elapsedRealtime()
         locks.forEach { it.second() }
         if (page == Page.SCAN) go(Page.DEVICES)
         super.onStop()
+    }
+
+    /** Light or dark, as the phone is. */
+    override fun onConfigurationChanged(now: Configuration) {
+        super.onConfigurationChanged(now)
+        val was = look.dark
+        look = Look(this)
+        if (look.dark == was) return
+        dress()
+        page?.let(::go)
+    }
+
+    private fun dress() {
+        root.setBackgroundColor(look.ground)
+        window.setBackgroundDrawable(ColorDrawable(look.ground))
+        if (Build.VERSION.SDK_INT < 35) {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = look.ground
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = look.ground
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            val light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (look.dark) 0 else light, light)
+        }
     }
 
     override fun onDestroy() {
@@ -157,15 +192,15 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
-        root.removeCallbacks(look)
+        root.removeCallbacks(again)
         if (!visible) return
         work.execute {
             val text = Native.state()
             runOnUiThread {
                 show(text)
                 if (visible) {
-                    root.removeCallbacks(look)
-                    root.postDelayed(look, LOOK_EVERY)
+                    root.removeCallbacks(again)
+                    root.postDelayed(again, LOOK_EVERY)
                 }
             }
         }
@@ -227,9 +262,14 @@ class MainActivity : Activity() {
     }
 
     private fun drawDevices(state: JSONObject, problem: String?) {
-        val list = column().apply { setPadding(dp(20), dp(24), dp(20), dp(24)) }
-        list.addView(text("hopdesk", 28f))
+        val list = column().apply { setPadding(dp(24), dp(28), dp(24), dp(28)) }
+        list.addView(text("hopdesk", 30f).apply {
+            typeface = look.medium
+            letterSpacing = -0.02f
+        })
+        // Those that can be controlled now come first.
         val others = devices(state).filter { !it.optBoolean("this") }
+            .sortedBy { it.optString("state") != "connected" }
         val result = state.optJSONObject("link_result")?.optString("reason").orEmpty()
         val status = when {
             problem != null -> problem
@@ -237,21 +277,28 @@ class MainActivity : Activity() {
             askedAt != 0L -> "Linking…"
             told.isNotEmpty() -> told
             result.isNotEmpty() -> result
-            others.isEmpty() -> "Link a computer that has hopdesk on it."
+            others.isEmpty() -> "No computer is linked yet."
             else -> state.optString("status")
         }
-        list.addView(text(status, 15f, FAINT), gap(4))
-        for (device in others) list.addView(row(device), gap(12))
-        list.addView(button("Scan a link code") { askCamera() }, gap(24))
-        list.addView(button("Type a link code") { askCode() }, gap(8))
-        val hint = "On the computer, open the hopdesk settings, choose “Make a code”, then scan it here."
-        list.addView(text(hint, 14f, FAINT), gap(8))
-        val clipboard = CheckBox(this).apply {
+        list.addView(text(status, 15f, if (problem != null) look.bad else look.soft), gap(2))
+        others.forEachIndexed { i, device -> list.addView(row(device), gap(if (i == 0) 24 else 10)) }
+        list.addView(text("Link a computer", 18f).apply { typeface = look.medium }, gap(36))
+        val hint = "On the computer, open the hopdesk settings and choose “Make a code”."
+        list.addView(text(hint, 14f, look.soft), gap(6))
+        list.addView(button("Scan a link code", Kind.FILLED) { askCamera() }, gap(18))
+        list.addView(button("Type a link code", Kind.OUTLINED) { askCode() }, gap(10))
+        list.addView(View(this).apply { setBackgroundColor(look.line) }, gap(28).apply { height = dp(1) })
+        val clipboard = Switch(this).apply {
             text = "Copied text and pictures go along"
+            textSize = 16f
+            setTextColor(look.ink)
+            minimumHeight = dp(48)
+            thumbTintList = look.thumb()
+            trackTintList = look.track()
             isChecked = state.optJSONObject("settings")?.optBoolean("clipboard") ?: true
             setOnCheckedChangeListener { _, on -> act("clipboard", if (on) "on" else "off") }
         }
-        list.addView(clipboard, gap(24))
+        list.addView(clipboard, gap(12))
         root.removeAllViews()
         root.addView(ScrollView(this).apply { addView(list) }, MATCH_PARENT, MATCH_PARENT)
     }
@@ -262,18 +309,40 @@ class MainActivity : Activity() {
         val ready = state == "connected"
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(PANEL)
-            setPadding(dp(16), dp(8), dp(8), dp(8))
+            val edge = if (ready) look.accent else look.line
+            background = look.pressed(look.plate(look.panel, edge, 16, if (ready) 1.5f else 1f), 16)
+            setPadding(dp(16), dp(12), dp(4), dp(12))
         }
+        row.addView(Glyph(this, look, device.optString("os"), state))
         val about = column()
-        about.addView(text(name, 18f))
-        about.addView(text(if (ready) "Tap to control" else state.replaceFirstChar(Char::uppercase), 14f, FAINT))
-        row.addView(about, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        row.addView(button("Unlink") {
-            AlertDialog.Builder(this).setMessage("Unlink $name?")
-                .setPositiveButton("Unlink") { _, _ -> act("unlink", address) }
-                .setNegativeButton("Cancel", null).show()
+        about.addView(text(name, 17f, if (state == "offline") look.soft else look.ink).apply {
+            typeface = look.medium
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         })
+        val how = when (state) {
+            "connected" -> "Tap to control"
+            "connecting" -> "Connecting…"
+            else -> state.replaceFirstChar(Char::uppercase)
+        }
+        about.addView(text(how, 14f, if (ready) look.accent else look.soft), gap(1))
+        row.addView(about, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(14) })
+        val more = button("⋮") {}.apply {
+            textSize = 22f
+            contentDescription = "More for $name"
+            setPadding(0, 0, 0, 0)
+        }
+        more.setOnClickListener {
+            PopupMenu(this, more).apply {
+                menu.add("Unlink").setOnMenuItemClickListener {
+                    AlertDialog.Builder(this@MainActivity).setMessage("Unlink $name?")
+                        .setPositiveButton("Unlink") { _, _ -> act("unlink", address) }
+                        .setNegativeButton("Cancel", null).show()
+                    true
+                }
+            }.show()
+        }
+        row.addView(more, dp(48), dp(48))
         if (ready) row.setOnClickListener { act("control", address) }
         return row
     }
@@ -321,7 +390,7 @@ class MainActivity : Activity() {
     }
 
     private fun drawScan() {
-        val all = column()
+        val all = column().apply { setPadding(dp(24), dp(28), dp(24), dp(24)) }
         val scanner = Scanner(this, found = {
             go(Page.DEVICES)
             link(it)
@@ -329,17 +398,27 @@ class MainActivity : Activity() {
             go(Page.DEVICES)
             say("The camera did not start. Type the code instead.")
         })
-        all.addView(text("Point the camera at the code on the computer", 16f).apply { setPadding(dp(20), dp(20), dp(20), dp(16)) })
-        all.addView(scanner, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        all.addView(button("Cancel") { go(Page.DEVICES) }, gap(12))
+        all.addView(text("Scan the code", 24f).apply { typeface = look.medium })
+        all.addView(text("Point the camera at the code on the computer’s settings page.", 15f, look.soft), gap(6))
+        val frame = FrameLayout(this).apply {
+            background = look.plate(look.panel, radius = 22)
+            clipToOutline = true
+        }
+        frame.addView(scanner, MATCH_PARENT, WRAP_CONTENT)
+        frame.addView(Corners(this, look), MATCH_PARENT, MATCH_PARENT)
+        all.addView(frame, gap(24))
+        all.addView(button("Cancel", Kind.OUTLINED) { go(Page.DEVICES) }, gap(20))
         root.addView(all, MATCH_PARENT, MATCH_PARENT)
     }
 
     private fun drawPad() {
         val all = column()
-        val touch = Pad(this, ::letGo)
-        val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        val name = text("", 15f, FAINT).apply {
+        val touch = Pad(this, look, ::letGo)
+        val top = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        val name = text("", 14f, look.soft).apply {
             gravity = Gravity.CENTER
             maxLines = 2
         }
@@ -347,16 +426,18 @@ class MainActivity : Activity() {
         top.addView(name, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         top.addView(button("Keyboard") { touch.toggleKeyboard() })
         all.addView(top)
-        all.addView(touch, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        val keys = LinearLayout(this)
+        all.addView(touch, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { setMargins(dp(12), dp(2), dp(12), dp(4)) })
+        val keys = LinearLayout(this).apply { setPadding(dp(12), dp(8), dp(12), dp(10)) }
         for ((label, key) in KEYS) {
-            val one = button(label) { if (key in MODIFIERS) toggle(key) else touch.press(key) }
-            one.minWidth = dp(52)
-            one.minimumWidth = dp(52)
+            val one = button(label, Kind.KEY) { if (key in MODIFIERS) toggle(key) else touch.press(key) }
             if (key in MODIFIERS) modifiers[key] = one else one.setOnLongClickListener { repeat(one, touch, key) }
-            keys.addView(one)
+            val room = if (keys.childCount == 0) 0 else if (key in GROUPS) 18 else 6
+            keys.addView(one, LinearLayout.LayoutParams(WRAP_CONTENT, dp(46)).apply { leftMargin = dp(room) })
         }
-        all.addView(HorizontalScrollView(this).apply { addView(keys) })
+        all.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(keys)
+        })
         root.addView(all, MATCH_PARENT, MATCH_PARENT)
         pad = touch
         title = name
@@ -364,7 +445,7 @@ class MainActivity : Activity() {
     }
 
     /** Presses again and again while the button is held. */
-    private fun repeat(button: Button, pad: Pad, key: String): Boolean {
+    private fun repeat(button: View, pad: Pad, key: String): Boolean {
         button.post(object : Runnable {
             override fun run() {
                 if (!button.isPressed || !button.isAttachedToWindow) return
@@ -394,7 +475,6 @@ class MainActivity : Activity() {
 
     private fun markModifiers() = modifiers.forEach { (key, button) ->
         button.isSelected = key in held
-        button.setTextColor(if (key in held) ACCENT else BRIGHT)
     }
 
     private fun nameModifiers(mac: Boolean) {
@@ -409,17 +489,39 @@ class MainActivity : Activity() {
 
     private fun gap(above: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(above) }
 
-    private fun text(what: String, size: Float, color: Int = BRIGHT) = TextView(this).apply {
+    private fun text(what: String, size: Float, color: Int = look.ink) = TextView(this).apply {
         text = what
         textSize = size
         setTextColor(color)
     }
 
-    private fun button(label: String, act: () -> Unit) = Button(this).apply {
+    private enum class Kind { FILLED, OUTLINED, PLAIN, KEY }
+
+    /** Drawn here, so that it looks the same on every make of phone. */
+    private fun button(label: String, kind: Kind = Kind.PLAIN, act: () -> Unit) = TextView(this).apply {
         text = label
-        isAllCaps = false
+        textSize = if (kind == Kind.KEY) 15f else 16f
+        typeface = look.medium
+        gravity = Gravity.CENTER
+        minimumHeight = dp(48)
+        minimumWidth = dp(if (kind == Kind.KEY) 52 else 48)
+        val side = dp(if (kind == Kind.KEY) 12 else 18)
+        setPadding(side, 0, side, if (kind == Kind.KEY) dp(3) else 0)
+        if (kind == Kind.KEY) setTextColor(look.capText()) else setTextColor(if (kind == Kind.FILLED) look.onAccent else look.ink)
+        background = when (kind) {
+            Kind.FILLED -> look.pressed(look.plate(look.accent), 14)
+            Kind.OUTLINED -> look.pressed(look.plate(0, look.line), 14)
+            Kind.PLAIN -> look.pressed(null, 14)
+            Kind.KEY -> look.cap()
+        }
         isFocusable = false // the pad keeps the keyboard
         setOnClickListener { act() }
+        accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, about: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, about)
+                about.className = Button::class.java.name
+            }
+        }
     }
 
     /** Stays on the devices page until something else is done. */
@@ -433,11 +535,10 @@ class MainActivity : Activity() {
         const val ANSWER_BY = 20_000L
         const val LOOK_EVERY = 500L
         const val REPEAT_EVERY = 60L
-        const val BRIGHT = 0xFFE8EDF2.toInt()
-        const val FAINT = 0xFF93A1AF.toInt()
-        const val PANEL = 0xFF1A2027.toInt()
-        const val ACCENT = 0xFF7CC4FF.toInt()
         val MODIFIERS = setOf("LCtrl", "LShift", "LAlt", "LGui")
+
+        /** The first key of each kind, which stands a little apart. */
+        val GROUPS = setOf("LCtrl", "Left", "Delete", "F1")
         val KEYS = listOf(
             "Esc" to "Esc", "Tab" to "Tab", "Ctrl" to "LCtrl", "Shift" to "LShift",
             "Alt" to "LAlt", "Win" to "LGui", "←" to "Left", "↓" to "Down", "↑" to "Up",

@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Dark, where a phone has no light and dark to choose from. -->
     <style name="Hopdesk" parent="android:Theme.DeviceDefault.NoActionBar">
-        <item name="android:windowBackground">#101418</item>
-        <item name="android:colorAccent">#7CC4FF</item>
+        <item name="android:windowBackground">#15191F</item>
+        <item name="android:colorAccent">#4CC2B0</item>
     </style>
 </resources>
