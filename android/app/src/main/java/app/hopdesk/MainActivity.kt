@@ -37,7 +37,7 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    private enum class Page { DEVICES, SCAN, PAD }
+    private enum class Page { DEVICES, SCAN, PAD, CLIPBOARD }
 
     /** Asking the Rust half anything but to move may wait, so it is done here. */
     private val work = Executors.newSingleThreadExecutor()
@@ -54,6 +54,7 @@ class MainActivity : Activity() {
     private var askedAt = 0L
     private var told = ""
     private val again = Runnable(::refresh)
+    private val board by lazy { Board(applicationContext) }
 
     // The pad page.
     private var pad: Pad? = null
@@ -88,7 +89,7 @@ class MainActivity : Activity() {
             trouble = try {
                 val name = Settings.Global.getString(app.contentResolver, "device_name") ?: Build.MODEL
                 val home = app.noBackupFilesDir.resolve("hopdesk").path
-                Native.start(home, Secret.get(app), name, peers, Board(app))
+                Native.start(home, Secret.get(app), name, peers, board)
             } catch (e: Exception) {
                 "hopdesk could not start: ${e.message}"
             }
@@ -257,6 +258,7 @@ class MainActivity : Activity() {
             Page.DEVICES -> refresh()
             Page.SCAN -> drawScan()
             Page.PAD -> drawPad()
+            Page.CLIPBOARD -> root.addView(Clips(this, look, board, ::goBack), MATCH_PARENT, MATCH_PARENT)
         }
         if (to != Page.DEVICES) told = ""
     }
@@ -288,6 +290,7 @@ class MainActivity : Activity() {
         list.addView(button("Scan a link code", Kind.FILLED) { askCamera() }, gap(18))
         list.addView(button("Type a link code", Kind.OUTLINED) { askCode() }, gap(10))
         list.addView(View(this).apply { setBackgroundColor(look.line) }, gap(28).apply { height = dp(1) })
+        list.addView(clipboardRow(), gap(28))
         val clipboard = Switch(this).apply {
             text = "Copied text and pictures go along"
             textSize = 16f
@@ -345,6 +348,19 @@ class MainActivity : Activity() {
         row.addView(more, dp(48), dp(48))
         if (ready) row.setOnClickListener { act("control", address) }
         return row
+    }
+
+    private fun clipboardRow() = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        background = look.pressed(look.plate(look.panel, look.line, 16), 16)
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        addView(Mark(context, look, Mark.Shape.BOARD, look.ink), LinearLayout.LayoutParams(dp(48), dp(40)))
+        val about = column()
+        about.addView(text("Clipboard", 17f).apply { typeface = look.medium })
+        about.addView(text("What was copied lately", 14f, look.soft), gap(1))
+        addView(about, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(14) })
+        addView(Mark(context, look, Mark.Shape.OPEN, look.soft), dp(24), dp(24))
+        setOnClickListener { go(Page.CLIPBOARD) }
     }
 
     private fun link(code: String, how: String = "link") {

@@ -84,7 +84,8 @@ computer's settings page. Then tap a computer to control it. One finger moves
 the pointer, a tap clicks, two fingers scroll or right-click, and a tap followed
 by a finger that stays down drags. **Keyboard** types with the phone's own
 keyboard, in any language it has. Ctrl and the like stay held until the next key
-or click.
+or click. **Clipboard** lists what was copied lately, on the phone or on a
+computer, and a tap copies it again. The list goes when the app ends.
 
 `hopdesk --help` lists the rest. `hopdesk speedtest` measures your own network,
 and `hopdesk lock` keeps the pointer on this device, as for a game. On a Mac the

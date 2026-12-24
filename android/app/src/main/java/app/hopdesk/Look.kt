@@ -160,3 +160,48 @@ class Corners(context: Context, private val look: Look) : View(context) {
         }
     }
 }
+
+/** A small sign, drawn as large as its place allows. */
+@SuppressLint("ViewConstructor")
+class Mark(context: Context, look: Look, private val shape: Shape, color: Int) : View(context) {
+    enum class Shape { BACK, OPEN, COPY, DONE, BOARD }
+
+    private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = look.dp(1.75f)
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        this.color = color
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        // On a square of 24, in the middle.
+        val room = minOf(width - paddingLeft - paddingRight, height - paddingTop - paddingBottom)
+        val u = room / 24f
+        canvas.translate((width - room) / 2f, (height - room) / 2f)
+        fun line(vararg at: Float) = canvas.drawPath(Path().apply {
+            moveTo(at[0] * u, at[1] * u)
+            for (i in 2 until at.size step 2) lineTo(at[i] * u, at[i + 1] * u)
+        }, pen)
+        fun box(l: Float, t: Float, r: Float, b: Float) =
+            canvas.drawRoundRect(l * u, t * u, r * u, b * u, 2.5f * u, 2.5f * u, pen)
+        when (shape) {
+            Shape.BACK -> {
+                line(20f, 12f, 4f, 12f)
+                line(11f, 5f, 4f, 12f, 11f, 19f)
+            }
+            Shape.OPEN -> line(9f, 5f, 16f, 12f, 9f, 19f)
+            Shape.COPY -> {
+                box(8f, 8f, 21f, 21f)
+                line(4.5f, 16f, 3f, 16f, 3f, 3f, 16f, 3f, 16f, 4.5f)
+            }
+            Shape.DONE -> line(4f, 12.5f, 9.5f, 18f, 20f, 6.5f)
+            Shape.BOARD -> {
+                box(4f, 4f, 20f, 22f)
+                box(8.5f, 2f, 15.5f, 6f)
+                line(8f, 12f, 16f, 12f)
+                line(8f, 16.5f, 13f, 16.5f)
+            }
+        }
+    }
+}
