@@ -1,0 +1,155 @@
+name: release
+on:
+  # Pushing the tag v1.2.3 publishes release 1.2.3.
+  push:
+    tags: ["v*"]
+  # Run it by hand to build everything and publish nothing. So does a pull
+  # request that changes how a release is made.
+  workflow_dispatch:
+  pull_request:
+    paths: [".github/workflows/release.yml", "scripts/build-mac-app.sh", "licenses/**"]
+permissions:
+  contents: read
+concurrency: release-${{ github.ref }}
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      keystore: ${{ steps.keystore.outputs.found }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - if: github.event_name == 'push'
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+      - id: read
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          android=$(sed -n 's/.*versionName = "\(.*\)"/\1/p' android/app/build.gradle.kts)
+          if [ "$version" != "$android" ]; then
+            echo "::error::Cargo.toml says $version, android/app/build.gradle.kts says $android"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - id: keystore
+        env:
+          FOUND: ${{ secrets.ANDROID_KEYSTORE != '' }}
+        run: |
+          echo "found=$FOUND" >> "$GITHUB_OUTPUT"
+          [ "$FOUND" = true ] || echo "::warning::no ANDROID_KEYSTORE secret, so there is no APK"
+  desktop:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, name: macos-arm64 }
+          - { os: macos-15-intel, name: macos-x64 }
+          - { os: windows-latest, name: windows-x64 }
+          # An old Ubuntu, so that the program also starts on an old glibc.
+          - { os: ubuntu-22.04, name: linux-x64 }
+          - { os: ubuntu-22.04-arm, name: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: 1
+      NAME: hopdesk-${{ needs.version.outputs.version }}-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+      - run: rustup toolchain install stable --profile minimal
+      # No certificate here, so the app is signed ad hoc: see the script.
+      - if: runner.os == 'macOS'
+        run: |
+          scripts/build-mac-app.sh
+          mkdir dist "$NAME"
+          cp LICENSE licenses/* "$NAME"
+          mv target/hopdesk.app "$NAME"
+          ditto -c -k --keepParent "$NAME" "dist/$NAME.zip"
+      - if: runner.os == 'Windows'
+        run: |
+          cargo build --release --locked -p hopdesk
+          mkdir dist "$NAME"
+          cp LICENSE licenses/* target/release/hopdesk.exe target/release/hopdeskw.exe "$NAME"
+          7z a "dist/$NAME.zip" "$NAME"
+      - if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p hopdesk
+          mkdir dist "$NAME"
+          cp LICENSE licenses/* target/release/hopdesk "$NAME"
+          tar -czf "dist/$NAME.tar.gz" "$NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+  # Without the keystore in the secrets there is no key to sign with, and so no
+  # APK: one signed with a throwaway key could not be updated by the next one.
+  android:
+    needs: version
+    if: needs.version.outputs.keystore == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NAME: hopdesk-${{ needs.version.outputs.version }}-android-arm64.apk
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: |
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "platforms;android-36" > /dev/null
+      # Only this step gets the key.
+      - working-directory: android
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          HOPDESK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          printf %s "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/hopdesk.p12"
+          HOPDESK_KEYSTORE="$RUNNER_TEMP/hopdesk.p12" ./gradlew assembleRelease
+          mkdir ../dist
+          cp app/build/outputs/apk/release/app-release.apk "../dist/$NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-arm64
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    # The android job is skipped without a keystore, and that is fine.
+    if: >-
+      !cancelled() && github.event_name == 'push' &&
+      needs.desktop.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.android.result)
+    needs: [desktop, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - working-directory: dist
+        run: sha256sum hopdesk-* > SHA256SUMS
+      # A tag like v1.2.3-rc1 makes a pre-release.
+      - run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}

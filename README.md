@@ -530,3 +530,4 @@ hopdesk is built on the
 [Offline Protocol SDK](https://github.com/Offline-Protocol/offline-protocol-sdk),
 which has its own license: AGPL-3.0-only, or a commercial one. A built hopdesk
 includes the SDK, so if you share one, you have to follow the SDK's license too.
+The files in [`licenses`](licenses) say so, and go into every release.

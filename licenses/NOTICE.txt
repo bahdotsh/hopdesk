@@ -1,0 +1,13 @@
+hopdesk's own code is under the MIT License:
+https://github.com/bahdotsh/hopdesk/blob/main/LICENSE
+
+This build also includes the Offline Protocol SDK, Copyright (c) 2025-2026
+Offline Protocol, Inc., under the GNU Affero General Public License, version 3
+only. Its text is in AGPL-3.0.txt. If you share this build, you have to follow
+that license.
+
+The source of this build:
+
+- hopdesk: https://github.com/bahdotsh/hopdesk, at the tag of this version.
+- The SDK: https://github.com/Offline-Protocol/offline-protocol-sdk, at the
+  commit that Cargo.lock names in hopdesk's source.
