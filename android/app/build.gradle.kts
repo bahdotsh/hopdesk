@@ -16,8 +16,20 @@ android {
         versionName = "0.2.0"
     }
     buildFeatures { buildConfig = true }
+    // The release workflow gives the keystore. Without it, a release build is
+    // not signed and does not install.
+    val keystore = System.getenv("HOPDESK_KEYSTORE")
+    if (keystore != null) {
+        signingConfigs.create("release") {
+            storeFile = file(keystore)
+            storePassword = System.getenv("HOPDESK_KEYSTORE_PASSWORD")
+            keyAlias = "hopdesk"
+            keyPassword = System.getenv("HOPDESK_KEYSTORE_PASSWORD")
+        }
+    }
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "keep.pro")
         }

@@ -1,0 +1,133 @@
+name: release
+on:
+  # Pushing the tag v1.2.3 publishes release 1.2.3.
+  push:
+    tags: ["v*"]
+  # Run it by hand to build everything and publish nothing.
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: release-${{ github.ref }}
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          android=$(sed -n 's/.*versionName = "\(.*\)"/\1/p' android/app/build.gradle.kts)
+          if [ "$version" != "$android" ]; then
+            echo "::error::Cargo.toml says $version, android/app/build.gradle.kts says $android"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+  desktop:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, name: macos-arm64 }
+          - { os: macos-15-intel, name: macos-x64 }
+          - { os: windows-latest, name: windows-x64 }
+          # An old Ubuntu, so that the program also starts on an old glibc.
+          - { os: ubuntu-22.04, name: linux-x64 }
+          - { os: ubuntu-22.04-arm, name: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: 1
+      NAME: hopdesk-${{ needs.version.outputs.version }}-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+      - run: rustup toolchain install stable --profile minimal
+      # No certificate here, so the app is signed ad hoc: see the script.
+      - if: runner.os == 'macOS'
+        run: |
+          scripts/build-mac-app.sh
+          mkdir dist
+          ditto -c -k --keepParent target/hopdesk.app "dist/$NAME.zip"
+      - if: runner.os == 'Windows'
+        run: |
+          cargo build --release --locked -p hopdesk
+          mkdir dist "$NAME"
+          cp LICENSE target/release/hopdesk.exe target/release/hopdeskw.exe "$NAME"
+          7z a "dist/$NAME.zip" "$NAME"
+      - if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p hopdesk
+          mkdir dist "$NAME"
+          cp LICENSE target/release/hopdesk "$NAME"
+          tar -czf "dist/$NAME.tar.gz" "$NAME"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+  # Without the keystore in the secrets there is no key to sign with, and so no
+  # APK: one signed with a throwaway key could not be updated by the next one.
+  android:
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+      HOPDESK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      NAME: hopdesk-${{ needs.version.outputs.version }}-android-arm64.apk
+    steps:
+      - if: env.KEYSTORE == ''
+        run: echo "::warning::no ANDROID_KEYSTORE secret, so this release has no APK"
+      - if: env.KEYSTORE != ''
+        uses: actions/checkout@v7
+      - if: env.KEYSTORE != ''
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - if: env.KEYSTORE != ''
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          cargo install cargo-ndk --locked
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "platforms;android-36" > /dev/null
+      - if: env.KEYSTORE != ''
+        working-directory: android
+        run: |
+          printf %s "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/hopdesk.p12"
+          HOPDESK_KEYSTORE="$RUNNER_TEMP/hopdesk.p12" ./gradlew assembleRelease
+          mkdir ../dist
+          cp app/build/outputs/apk/release/app-release.apk "../dist/$NAME"
+      - if: env.KEYSTORE != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [desktop, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - working-directory: dist
+        run: sha256sum hopdesk-* > SHA256SUMS
+      # A tag like v1.2.3-rc1 makes a pre-release.
+      - run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
