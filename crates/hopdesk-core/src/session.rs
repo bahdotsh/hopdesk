@@ -80,14 +80,17 @@ pub trait Host: Here {
     fn haul(&mut self, to: &str, session: u32);
     /// Whether what a session carries has come from a device.
     fn has_files(&self, from: &str, session: u32) -> bool;
-    /// Begins a drag here, with the button held, of the files that came or,
-    /// when they are its `own`, of those it took. The answer comes by
-    /// [`Session::on_drag_started`].
-    fn start_drag(&mut self, at: (i32, i32), own: bool);
+    /// Begins a drag here, with the button held, of the files that `came` from a
+    /// device for a session or, without one, of those it took. The answer comes
+    /// by [`Session::on_drag_started`].
+    fn start_drag(&mut self, at: (i32, i32), came: Option<(&str, u32)>);
     /// Ends a drag that began here, without a drop.
     fn cancel_drag(&mut self);
-    /// Puts the files that came on the clipboard, for want of a drop.
-    fn keep_files(&mut self);
+    /// Puts the files that came from a device for a session on the clipboard,
+    /// for want of a drop.
+    fn keep_files(&mut self, from: &str, session: u32);
+    /// The files that a device sends here for a session are of no use any more.
+    fn unwanted(&mut self, from: &str, session: u32);
     /// Where this device's pointer is.
     fn pointer(&self) -> (i32, i32);
 
@@ -352,13 +355,14 @@ impl Session {
         let session = self.claim.0;
         host.reliable(&device, &Frame::Enter { session, x, y });
         self.say(None, host);
-        host.crossed(&from, &device);
         if let Some(source) = self.carry.clone() {
             self.buttons.insert(1);
             let step = DragStep::Carry;
             host.reliable(&device, &Frame::Drag { session, step, device: source.clone() });
             self.send_for(&source, &device, host);
         }
+        // After the files in hand: what was copied may have to wait for the user.
+        host.crossed(&from, &device);
     }
 
     /// Has the files that `source` took from a drag sent to a device.
@@ -469,9 +473,12 @@ impl Session {
         if let Some(here) = nearest(self.desk.monitors(&self.me), to.x, to.y) {
             self.set_home(here.clamp(to.x, to.y, 0), host);
         }
+        // Asked for first: a device that is left offers what was copied there.
+        if let Some(source) = &carried {
+            self.send_for(source, &self.me, host);
+        }
         self.release(None, host);
         if let Some(source) = carried {
-            self.send_for(&source, &self.me, host);
             self.expect(session, source, self.home, host);
         }
     }
@@ -679,7 +686,9 @@ impl Session {
             Frame::Key { session, key, .. } if session == current => {
                 // Escape ends a drag, also one that the system has not begun.
                 if key.down && key.usage == ESCAPE {
-                    self.drop.take_if(|d| d.stage != Stage::Live);
+                    if let Some(drop) = self.drop.take_if(|d| d.stage != Stage::Live) {
+                        self.do_without(&drop, host);
+                    }
                 }
                 if let Some(keys) = &mut self.keys {
                     let outs = keys.key(&key, host);
@@ -756,7 +765,7 @@ impl Session {
         device: String,
         host: &mut dyn Host,
     ) {
-        // It comes after control has left here, for whoever got the files.
+        // It may come after control has left here, for whoever got the files.
         if step == DragStep::Haul {
             let may = |(to, when): &mut (String, [u32; 2])| to == peer && when.contains(&session);
             let current = session == self.claim.0 && peer == self.claim.1;
@@ -792,8 +801,12 @@ impl Session {
                 self.expect(session, device, self.last, host);
             }
             (DragStep::Forget, Role::Controlled) => {
-                let live = self.drop.take().filter(|d| d.stage == Stage::Live);
-                live.into_iter().for_each(|_| host.cancel_drag());
+                if let Some(drop) = self.drop.take() {
+                    if drop.stage == Stage::Live {
+                        host.cancel_drag();
+                    }
+                    self.do_without(&drop, host);
+                }
             }
             _ => {}
         }
@@ -830,9 +843,19 @@ impl Session {
         self.spoil(host);
         let here = from == self.me || host.has_files(&from, session);
         let (stage, up, spoiled, late) = (Stage::Coming, None, false, None);
-        self.drop = Some(Drop { session, from, stage, up, spoiled, late });
+        let new = Drop { session, from, stage, up, spoiled, late };
+        if let Some(old) = self.drop.replace(new) {
+            self.do_without(&old, host);
+        }
         if here {
             self.begin_drag(at, host);
+        }
+    }
+
+    /// Nobody waits for these files any more. They need not come if they have not.
+    fn do_without(&self, drop: &Drop, host: &mut dyn Host) {
+        if drop.stage == Stage::Coming && drop.from != self.me {
+            host.unwanted(&drop.from, drop.session);
         }
     }
 
@@ -857,14 +880,15 @@ impl Session {
         let own = drop.from == self.me;
         let far = |up: (i32, i32)| (up.0 - at.0).abs().max((up.1 - at.1).abs()) > NEAR;
         if drop.spoiled || drop.up.is_some_and(far) {
-            self.drop = None;
             if !own {
-                host.keep_files();
+                host.keep_files(&drop.from, drop.session);
             }
+            self.drop = None;
             return;
         }
         drop.stage = Stage::Starting;
-        host.start_drag(drop.up.unwrap_or(at), own);
+        let came = (!own).then_some((&*drop.from, drop.session));
+        host.start_drag(drop.up.unwrap_or(at), came);
     }
 
     /// The answer to [`Host::start_drag`]. The button is held here if it did.
@@ -885,14 +909,13 @@ impl Session {
                 drop.stage = Stage::Live;
             }
         } else {
-            let own = drop.from == self.me;
-            self.drop = None;
             if started {
                 host.cancel_drag();
             }
-            if !own {
-                host.keep_files();
+            if drop.from != self.me {
+                host.keep_files(&drop.from, drop.session);
             }
+            self.drop = None;
         }
         if let Some((x, y)) = late.filter(|_| self.role == Role::Controlled) {
             host.move_to(x, y);
@@ -907,6 +930,9 @@ impl Session {
         match &mut self.drop {
             Some(drop) if drop.stage == Stage::Live => {
                 self.drop = None;
+                // This device's own mouse may have carried them since they began,
+                // and a button is let go where the pointer was last put.
+                host.move_to(at.0, at.1);
                 host.button(1, false);
             }
             Some(drop) => drop.up = Some(at),
@@ -928,7 +954,7 @@ impl Session {
         if let Some(drop) = self.drop.take_if(|d| d.stage == Stage::Live) {
             host.cancel_drag();
             if drop.from != *me {
-                host.keep_files();
+                host.keep_files(&drop.from, drop.session);
             }
         } else if let Some(drop) = self.drop.as_mut().filter(|d| d.up.is_none()) {
             drop.spoiled = true;

@@ -51,10 +51,6 @@ fn key(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-pub(super) fn press_and_release(vk: u16) {
-    send(&[key(vk, 0, 0), key(vk, 0, KEYEVENTF_KEYUP)]);
-}
-
 impl Inject for WindowsInject {
     fn move_to(&mut self, x: i32, y: i32) {
         // SAFETY: plain calls.

@@ -24,14 +24,15 @@ use windows_sys::Win32::System::Ole::{
     DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTUP, VK_LBUTTON,
+    VK_RBUTTON,
 };
 use windows_sys::Win32::UI::Shell::{
     BHID_DataObject, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::inject::{mouse, press_and_release};
+use super::inject::mouse;
 use crate::{drop_list, Dragging, May, Step, Taken};
 
 const SIZE: i32 = 160;
@@ -401,13 +402,18 @@ pub fn busy_otherwise(thread: u32) -> bool {
     }
 }
 
-/// Whether the main button is down, which may be the right one.
+/// Whether the user has made the right button the main one. What reads or sends
+/// input goes by the button itself, not by what it does.
+fn swapped() -> bool {
+    // SAFETY: a plain call.
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+}
+
+/// Whether the main button is down.
 fn held() -> bool {
-    // SAFETY: plain calls.
-    unsafe {
-        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
-        GetAsyncKeyState(i32::from(if swapped { VK_RBUTTON } else { VK_LBUTTON })) < 0
-    }
+    let main = if swapped() { VK_RBUTTON } else { VK_LBUTTON };
+    // SAFETY: a plain call.
+    unsafe { GetAsyncKeyState(i32::from(main)) < 0 }
 }
 
 /// A thread of its own, on which OLE works.
@@ -479,10 +485,9 @@ fn taken(may: May) -> Option<Vec<PathBuf>> {
         }
     }
     if files.is_some() {
-        press_and_release(VK_ESCAPE);
-        pump(END, || false);
-        // Over this window still, which takes no drop.
-        mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+        // At once, while it is over this window, which takes no drop. Escape
+        // would end it too, but may reach the app in front.
+        mouse(if swapped() { MOUSEEVENTF_RIGHTUP } else { MOUSEEVENTF_LEFTUP }, 0, 0, 0);
         pump(END, || false);
     }
     handle.hide();

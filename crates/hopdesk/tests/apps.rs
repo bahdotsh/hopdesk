@@ -441,6 +441,31 @@ fn dragged_files_cross_with_the_pointer_and_back() {
 }
 
 #[test]
+fn escape_stops_dragged_files_that_are_on_their_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, pc) = desk(dir.path());
+    for side in [&mac, &pc] {
+        side.app.change_settings(&json!({ "drag": true }));
+    }
+    // Large enough that it is not there before Escape is.
+    let file = dir.path().join("large.bin");
+    std::fs::File::create(&file).unwrap().set_len(1 << 30).unwrap();
+    std::thread::sleep(Duration::from_millis(300)); // for the setting
+    mac.gate.button(1, true, 0);
+    mac.fake.drag(vec![file]);
+    cross(&mac, &pc);
+    until("they are on their way", || pc.app.status_line().contains("Copying"));
+    mac.key("Esc", true, 0, "");
+    mac.key("Esc", false, 0, "");
+    let received = pc.app.root().join("received");
+    within(5, "they are stopped, and what came is gone", || {
+        std::fs::read_dir(&received).unwrap().count() == 0
+            && [&mac, &pc].iter().all(|side| !side.app.status_line().contains("Copying"))
+    });
+    assert!(pc.seen().dragged.is_empty() && pc.seen().dropped.is_empty());
+}
+
+#[test]
 fn a_drag_that_the_system_never_begins_does_not_hold_the_pointer() {
     for silent in [false, true] {
         let dir = tempfile::tempdir().unwrap();

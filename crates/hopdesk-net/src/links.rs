@@ -229,6 +229,12 @@ fn is_local(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether two addresses are one. A device cannot say which of our interfaces
+/// it is on, but what comes from an IPv6 link-local address says so.
+fn same_place(a: SocketAddr, b: SocketAddr) -> bool {
+    a.ip() == b.ip() && a.port() == b.port()
+}
+
 fn describe(description: &RealtimeDescription) -> Described {
     Described {
         host: description.host.to_string(),
@@ -441,7 +447,7 @@ impl Links {
             };
             match link.socket.recv_from(&mut self.buffer) {
                 Ok((size, source)) => {
-                    if link.theirs == Some(source) {
+                    if link.theirs.is_some_and(|theirs| same_place(theirs, source)) {
                         link.heard = Instant::now();
                         link.quiet = false;
                     }
@@ -725,5 +731,22 @@ impl Links {
             retry.at = Some(Instant::now() + RETRY[retry.failures.min(RETRY.len() - 1)]);
             retry.failures += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddrV6;
+
+    use super::*;
+
+    #[test]
+    fn a_link_local_address_is_the_same_on_whichever_interface_it_came() {
+        let ip = "fe80::1".parse().unwrap();
+        let said = SocketAddr::new(IpAddr::V6(ip), 5000);
+        let came = |port| SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 14));
+        assert!(same_place(said, came(5000)));
+        assert!(!same_place(said, came(5001)));
+        assert!(!same_place(said, "[fe80::2%14]:5000".parse().unwrap()));
     }
 }

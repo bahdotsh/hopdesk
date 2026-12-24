@@ -36,6 +36,8 @@ const FILE_ANSWER: usize = 2;
 /// hold up what is copied. An older one where sharing is off never answers.
 const SILENT: Duration = Duration::from_secs(10);
 pub const MOST: usize = 24 * 1024 * 1024;
+/// How many copies of files from other devices stay on the disk.
+pub const KEPT: usize = 2;
 
 pub enum Job {
     /// The pointer went to this device: send it what it has not had.
@@ -44,6 +46,9 @@ pub enum Job {
     Haul(String, u32, Vec<PathBuf>),
     /// Files dragged from another device that found no place to drop.
     Keep(Vec<PathBuf>),
+    /// Nobody here waits any more for the files that this device sends for a
+    /// session.
+    Unwanted(String, u32),
     /// A whole text.
     Text(String, String),
     Part(String, Value),
@@ -111,6 +116,9 @@ pub struct Clips {
     pub able: Able,
     leaving: Option<Leaving>,
     coming: HashMap<String, Coming>,
+    /// The last session whose files are not wanted from each device, for when
+    /// that is known before the first of them comes.
+    unwanted: HashMap<String, u32>,
     next_id: u32,
     /// Where files from other devices are kept, for a paste to find them.
     folder: PathBuf,
@@ -218,6 +226,7 @@ impl Clips {
             able: Able::default(),
             leaving: None,
             coming: HashMap::new(),
+            unwanted: HashMap::new(),
             next_id: 0,
             folder,
             kept: Vec::new(),
@@ -250,6 +259,17 @@ impl Clips {
                 self.sent = lock(&self.able).keys().map(|p| (p.clone(), self.version)).collect();
                 self.show(Some(Moving::Kept));
             }
+            Job::Unwanted(peer, session) => {
+                if let Some(coming) = self.coming.remove(&peer) {
+                    if coming.drag == Some(session) {
+                        self.not_wanted(&peer, coming.id);
+                        self.show(None);
+                    } else {
+                        self.coming.insert(peer.clone(), coming);
+                    }
+                }
+                self.unwanted.insert(peer, session);
+            }
             Job::Text(peer, text) => {
                 if !text.is_empty() && text.len() <= MOST {
                     self.receive(&peer, &Clip::Text(text));
@@ -263,6 +283,7 @@ impl Clips {
             Job::GaveUp(peer, body) => self.on_gave_up(&peer, &body),
             Job::Forget(peer) => {
                 self.sent.remove(&peer);
+                self.unwanted.remove(&peer);
                 lock(&self.able).remove(&peer);
                 let came = self.coming.remove(&peer);
                 let left = self.leaving.take_if(|l| l.peer == peer).is_some();
@@ -297,6 +318,12 @@ impl Clips {
         let _ = (self.send)(peer, json!({ "t": "stop", "id": id, "mine": false }));
     }
 
+    /// The same, when that is no failure: the user has let go of these files.
+    fn not_wanted(&self, peer: &str, id: u64) {
+        let body = json!({ "t": "stop", "id": id, "mine": false, "unwanted": true });
+        let _ = (self.send)(peer, body);
+    }
+
     fn lose(&self, peer: &str, drag: Option<u32>) {
         if let Some(session) = drag {
             (self.lost)(peer, session);
@@ -324,7 +351,8 @@ impl Clips {
             }
             self.lose(peer, drag);
         } else if self.leaving.take_if(|l| l.peer == peer && body["id"] == l.id).is_some() {
-            self.show(Some(Moving::Failed));
+            let failed = body["unwanted"] != true;
+            self.show(failed.then_some(Moving::Failed));
         }
     }
 
@@ -493,6 +521,9 @@ impl Clips {
         let Ok(data) = BASE64_STANDARD.decode(data) else {
             return;
         };
+        if n == 0 && drag.is_some() && self.unwanted.get(&peer).copied() == drag {
+            return self.not_wanted(&peer, id);
+        }
         if n == 0 {
             // One that was on its way is replaced, with what came of it.
             self.coming.remove(&peer);
@@ -603,7 +634,7 @@ impl Clips {
 
     fn tidy(&mut self) {
         // The one before may still be being pasted.
-        while self.kept.len() > 2 {
+        while self.kept.len() > KEPT {
             let _ = std::fs::remove_dir_all(self.kept.remove(0));
         }
     }
@@ -917,6 +948,41 @@ mod tests {
             if how == 0 || how == 3 {
                 assert_eq!(moving(&a), Some(Moving::Failed));
             }
+        }
+    }
+
+    #[test]
+    fn dragged_files_that_are_not_wanted_any_more_are_stopped() {
+        // Known before the first part comes, and after.
+        for early in [true, false] {
+            let (place, clip, [(mut a, copied, to_b), (mut b, _, to_a)]) = with_files();
+            let Clip::Files(files) = clip else { panic!() };
+            b.dropped = Box::new(|_, _, _| panic!("they came all the same"));
+            b.act(Job::Unwanted("a".into(), 6)); // of another drag
+            a.act(Job::Haul("b".into(), 7, files.clone()));
+            if early {
+                b.act(Job::Unwanted("a".into(), 7));
+            }
+            deliver(&to_b, "a", &mut b);
+            if !early {
+                assert!(moving(&b).is_some());
+                b.act(Job::Unwanted("a".into(), 7));
+            }
+            talk((&mut a, &to_b), (&mut b, &to_a));
+            assert!(a.leaving.is_none() && b.coming.is_empty(), "early: {early}");
+            assert_eq!((moving(&a), moving(&b)), (None, None), "early: {early}");
+            let received = std::fs::read_dir(place.path().join("received"));
+            assert_eq!(received.map_or(0, Iterator::count), 0);
+            // What is copied goes at once, and so do the files of a next drag.
+            copied.copy(Clip::Text("copied".into()), false);
+            a.offer("b");
+            assert_eq!(lock(&to_b).pop().unwrap().1["text"], "copied");
+            let got = Arc::new(Mutex::new(0));
+            let session = got.clone();
+            b.dropped = Box::new(move |_, of, _| *lock(&session) = of);
+            a.act(Job::Haul("b".into(), 8, files));
+            talk((&mut a, &to_b), (&mut b, &to_a));
+            assert_eq!(*lock(&got), 8);
         }
     }
 

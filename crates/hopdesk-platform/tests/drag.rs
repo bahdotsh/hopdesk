@@ -17,9 +17,9 @@ fn main() {
     }
     let platform = hopdesk_platform::native(Arc::default());
     if let Some(why) = platform.permission() {
-        // GitHub shows this on the run, which would else look like a pass.
-        println!("::warning::the drag test was skipped: {why}");
-        return;
+        // It was asked for, so to skip it would look like a pass.
+        eprintln!("the drag test cannot run: {why}");
+        exit(1);
     }
     let work = platform.clone();
     std::thread::spawn(move || {

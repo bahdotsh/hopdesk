@@ -21,7 +21,7 @@ use hopdesk_net::{LinkEvent, Links, RealtimeSignal};
 use hopdesk_platform::{Dragging, Inject, Platform};
 use mio::{Events, Poll, Token, Waker};
 
-use crate::clips::{trouble, Able, Moving};
+use crate::clips::{self, trouble, Able, Moving};
 use crate::files;
 use crate::lock;
 use crate::speedtest::{on_ping, Answer, SpeedTest};
@@ -86,6 +86,8 @@ pub enum Note {
     Haul(String, u32, Vec<PathBuf>),
     /// These came, but could not be dropped.
     Keep(Vec<PathBuf>),
+    /// Nobody waits any more for what this device sends for a session.
+    Unwanted(String, u32),
     /// Files are dragged here that cannot go, for this reason.
     Stays(Moving),
     /// The thread is gone, and input is this device's again.
@@ -152,6 +154,7 @@ impl Reply {
 impl Drop for Reply {
     fn drop(&mut self) {
         if let Some(or) = lock(&self.or).take() {
+            log::warn!("the system gave no answer about a drag");
             self.asker.ask(or);
         }
     }
@@ -203,8 +206,9 @@ struct Hands {
     asker: Asker,
     /// The files last dragged from here.
     taken: Vec<PathBuf>,
-    /// Files that a session carried here, and the device they came from.
-    arrived: Option<(String, u32, Vec<PathBuf>)>,
+    /// Files that sessions carried here, and the devices they came from. The
+    /// last few: those of one may come while another's are being dragged.
+    arrived: Vec<(String, u32, Vec<PathBuf>)>,
     able: Able,
     /// The system was asked what is dragged, and has not answered.
     asking: bool,
@@ -334,20 +338,21 @@ impl Host for Hands {
     }
 
     fn has_files(&self, from: &str, session: u32) -> bool {
-        self.arrived.as_ref().is_some_and(|(peer, of, _)| peer == from && *of == session)
+        self.arrival(from, session).is_some()
     }
 
-    fn start_drag(&mut self, at: (i32, i32), own: bool) {
+    fn start_drag(&mut self, at: (i32, i32), came: Option<(&str, u32)>) {
         let asker = self.asker.clone();
         self.starts = self.starts.wrapping_add(1);
         let number = self.starts;
-        let files = match &self.arrived {
+        let files = match came {
             _ if !self.keys.files => None,
             // The system still begins another, which is to end first.
             _ if self.starting.is_some() => None,
-            _ if own => Some(self.taken.clone()),
-            Some((_, _, files)) => Some(files.clone()),
-            None => None,
+            None => Some(self.taken.clone()),
+            Some((from, session)) => {
+                self.arrival(from, session).map(|at| self.arrived[at].2.clone())
+            }
         };
         // The session waits for an answer, with the pointer held still.
         let Some(files) = files else {
@@ -360,18 +365,22 @@ impl Host for Hands {
             Dragging::Press => reply.asker.ask(Do::DragStep(number, step)),
             Dragging::Began | Dragging::Failed => reply.say(Do::DragStep(number, step)),
         };
-        self.platform.start_drag(files, at, own, Arc::new(step));
+        self.platform.start_drag(files, at, came.is_none(), Arc::new(step));
     }
 
     fn cancel_drag(&mut self) {
-        let asker = self.asker.clone();
-        self.platform.cancel_drag(Box::new(move || asker.ask(Do::DragCancelled)));
+        let reply = Reply::new(self.asker.clone(), Do::DragCancelled);
+        self.platform.cancel_drag(Box::new(move || reply.say(Do::DragCancelled)));
     }
 
-    fn keep_files(&mut self) {
-        if let Some((_, _, files)) = self.arrived.take() {
-            (self.notes)(Note::Keep(files));
+    fn keep_files(&mut self, from: &str, session: u32) {
+        if let Some(at) = self.arrival(from, session) {
+            (self.notes)(Note::Keep(self.arrived.remove(at).2));
         }
+    }
+
+    fn unwanted(&mut self, from: &str, session: u32) {
+        (self.notes)(Note::Unwanted(from.to_owned(), session));
     }
 
     fn pointer(&self) -> (i32, i32) {
@@ -401,6 +410,10 @@ impl Host for Hands {
 }
 
 impl Hands {
+    fn arrival(&self, from: &str, session: u32) -> Option<usize> {
+        self.arrived.iter().position(|(peer, of, _)| peer == from && *of == session)
+    }
+
     /// Lets go of the main button if this thread holds it.
     fn lift_main(&mut self) {
         if self.pressed.contains(&1) {
@@ -472,7 +485,7 @@ impl Input {
                     changed: false,
                     asker: asks,
                     taken: Vec::new(),
-                    arrived: None,
+                    arrived: Vec::new(),
                     able: start.able,
                     asking: false,
                     starts: 0,
@@ -618,7 +631,10 @@ impl Worker {
                 hands.links.end_all();
             }
             Do::Files(peer, session, files) => {
-                hands.arrived = Some((peer.clone(), session, files));
+                if hands.arrived.len() >= clips::KEPT {
+                    hands.arrived.remove(0);
+                }
+                hands.arrived.push((peer.clone(), session, files));
                 self.session.on_files(&peer, session, hands);
             }
             Do::FilesLost(peer, session) => {
@@ -746,5 +762,31 @@ impl Worker {
             let (x, y) = *lock(&self.hands.home);
             self.hands.ungrab(x, y);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_about_a_drag_comes_once_also_when_nobody_gives_it() {
+        let seat = Seat::new().unwrap();
+        let reply = || Reply::new(seat.asker.clone(), Do::DragTaken(None));
+        let answers = || seat.waiting.try_iter().collect::<Vec<_>>();
+
+        reply().say(Do::DragTaken(Some(vec![])));
+        assert!(matches!(answers()[..], [Do::DragTaken(Some(_))]));
+
+        drop(reply()); // as when the thread for it was not made
+        assert!(matches!(answers()[..], [Do::DragTaken(None)]));
+
+        let lost = reply();
+        let failed = std::thread::spawn(move || {
+            let _lost = lost;
+            panic!("on purpose");
+        });
+        assert!(failed.join().is_err());
+        assert!(matches!(answers()[..], [Do::DragTaken(None)]));
     }
 }

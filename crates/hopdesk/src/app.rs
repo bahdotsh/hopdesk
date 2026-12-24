@@ -470,6 +470,9 @@ impl App {
             Note::Keep(files) => {
                 let _ = self.clips.send(Job::Keep(files));
             }
+            Note::Unwanted(from, session) => {
+                let _ = self.clips.send(Job::Unwanted(from, session));
+            }
             Note::Stays(why) => *lock(&self.moving) = Some(why),
             Note::Failed => {
                 let _ = self.failed.set(());
