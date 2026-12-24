@@ -21,8 +21,8 @@ use hopdesk_net::{LinkEvent, Links, RealtimeSignal};
 use hopdesk_platform::{Dragging, Inject, Platform};
 use mio::{Events, Poll, Token, Waker};
 
-use crate::clips::{trouble, Able, Moving};
-use crate::files::Packer;
+use crate::clips::{self, trouble, Able, Moving};
+use crate::files;
 use crate::lock;
 use crate::speedtest::{on_ping, Answer, SpeedTest};
 
@@ -51,12 +51,15 @@ pub enum Do {
     Moved(BTreeSet<IpAddr>),
     /// Files that were dragged on another device have come from it.
     Files(String, u32, Vec<PathBuf>),
+    /// They will not come.
+    FilesLost(String, u32),
     /// Files are dragged here that cannot go, for this reason.
     DragStays(Moving),
     /// What was dragged here, which is no longer.
     DragTaken(Option<Vec<PathBuf>>),
     DragCancelled,
-    DragStep(Dragging),
+    /// How the start of the drag with this number goes.
+    DragStep(u32, Dragging),
     Speed(String, Duration, SyncSender<Answer>),
     #[doc(hidden)]
     Mute,
@@ -83,6 +86,8 @@ pub enum Note {
     Haul(String, u32, Vec<PathBuf>),
     /// These came, but could not be dropped.
     Keep(Vec<PathBuf>),
+    /// Nobody waits any more for what this device sends for a session.
+    Unwanted(String, u32),
     /// Files are dragged here that cannot go, for this reason.
     Stays(Moving),
     /// The thread is gone, and input is this device's again.
@@ -120,29 +125,37 @@ impl Asker {
     }
 }
 
-/// An answer that the thread waits for. Dropped without one, as when the
-/// system's side of it failed or never ran, it gives the other answer itself.
-struct Owed {
+/// How long a system may take to begin a drag, which is more than any does. The
+/// pointer is held still meanwhile.
+const LONGEST_START: Duration = Duration::from_secs(5);
+
+/// How far the pointer may go while dragged files are looked at. Further, and
+/// the user has turned back to drop them here.
+const TURNED_BACK: i32 = 64;
+
+/// An answer that the thread waits for. If whoever was to give it is gone
+/// without a word, as when a thread could not start, it is the one given here.
+struct Reply {
     asker: Asker,
-    otherwise: Mutex<Option<Do>>,
+    or: Mutex<Option<Do>>,
 }
 
-impl Owed {
-    fn new(asker: Asker, otherwise: Do) -> Owed {
-        Owed { asker, otherwise: Mutex::new(Some(otherwise)) }
+impl Reply {
+    fn new(asker: Asker, or: Do) -> Reply {
+        Reply { asker, or: Mutex::new(Some(or)) }
     }
 
-    fn give(&self, answer: Do) {
-        lock(&self.otherwise).take();
-        self.asker.ask(answer);
+    fn say(&self, what: Do) {
+        *lock(&self.or) = None;
+        self.asker.ask(what);
     }
 }
 
-impl Drop for Owed {
+impl Drop for Reply {
     fn drop(&mut self) {
-        if let Some(otherwise) = lock(&self.otherwise).take() {
+        if let Some(or) = lock(&self.or).take() {
             log::warn!("the system gave no answer about a drag");
-            self.asker.ask(otherwise);
+            self.asker.ask(or);
         }
     }
 }
@@ -193,11 +206,16 @@ struct Hands {
     asker: Asker,
     /// The files last dragged from here.
     taken: Vec<PathBuf>,
-    /// Files that a session carried here, and the device they came from.
-    arrived: Option<(String, u32, Vec<PathBuf>)>,
+    /// Files that sessions carried here, and the devices they came from. The
+    /// last few: those of one may come while another's are being dragged.
+    arrived: Vec<(String, u32, Vec<PathBuf>)>,
     able: Able,
     /// The system was asked what is dragged, and has not answered.
     asking: bool,
+    /// How many drags were to begin here.
+    starts: u32,
+    /// The one that the system is asked to begin, and until when it may.
+    starting: Option<(u32, Instant)>,
     drag_from: (i32, i32),
 }
 
@@ -295,20 +313,24 @@ impl Host for Hands {
         }
         self.asking = true;
         let stays = asker.clone();
-        let may = move |files: &[PathBuf]| match Packer::new(files) {
-            Ok(_) => true,
+        let (platform, from) = (self.platform.clone(), self.platform.pointer());
+        let may = move |files: &[PathBuf]| match files::check(files) {
+            Ok(()) => {
+                let at = platform.pointer();
+                (at.0 - from.0).abs().max((at.1 - from.1).abs()) <= TURNED_BACK
+            }
             Err(error) => {
                 stays.ask(Do::DragStays(trouble(&error, files)));
                 false
             }
         };
-        let owed = Owed::new(asker, Do::DragTaken(None));
-        let done = move |files| owed.give(Do::DragTaken(files));
+        let reply = Reply::new(asker, Do::DragTaken(None));
+        let done = move |files| reply.say(Do::DragTaken(files));
         self.platform.take_drag(Box::new(may), Box::new(done));
     }
 
-    fn button_away(&mut self) {
-        self.gate.send_button_away();
+    fn button_away(&mut self) -> bool {
+        self.gate.send_button_away()
     }
 
     fn haul(&mut self, to: &str, session: u32) {
@@ -316,39 +338,49 @@ impl Host for Hands {
     }
 
     fn has_files(&self, from: &str, session: u32) -> bool {
-        self.arrived.as_ref().is_some_and(|(peer, of, _)| peer == from && *of == session)
+        self.arrival(from, session).is_some()
     }
 
-    fn start_drag(&mut self, at: (i32, i32), own: bool) {
+    fn start_drag(&mut self, at: (i32, i32), came: Option<(&str, u32)>) {
         let asker = self.asker.clone();
-        let files = match &self.arrived {
+        self.starts = self.starts.wrapping_add(1);
+        let number = self.starts;
+        let files = match came {
             _ if !self.keys.files => None,
-            _ if own => Some(self.taken.clone()),
-            Some((_, _, files)) => Some(files.clone()),
-            None => None,
+            // The system still begins another, which is to end first.
+            _ if self.starting.is_some() => None,
+            None => Some(self.taken.clone()),
+            Some((from, session)) => {
+                self.arrival(from, session).map(|at| self.arrived[at].2.clone())
+            }
         };
         // The session waits for an answer, with the pointer held still.
         let Some(files) = files else {
-            return asker.ask(Do::DragStep(Dragging::Failed));
+            return asker.ask(Do::DragStep(number, Dragging::Failed));
         };
         self.drag_from = at;
-        let owed = Owed::new(asker, Do::DragStep(Dragging::Failed));
+        self.starting = Some((number, Instant::now() + LONGEST_START));
+        let reply = Reply::new(asker, Do::DragStep(number, Dragging::Failed));
         let step = move |step| match step {
-            Dragging::Press => owed.asker.ask(Do::DragStep(step)),
-            Dragging::Began | Dragging::Failed => owed.give(Do::DragStep(step)),
+            Dragging::Press => reply.asker.ask(Do::DragStep(number, step)),
+            Dragging::Began | Dragging::Failed => reply.say(Do::DragStep(number, step)),
         };
-        self.platform.start_drag(files, at, own, Arc::new(step));
+        self.platform.start_drag(files, at, came.is_none(), Arc::new(step));
     }
 
     fn cancel_drag(&mut self) {
-        let owed = Owed::new(self.asker.clone(), Do::DragCancelled);
-        self.platform.cancel_drag(Box::new(move || owed.give(Do::DragCancelled)));
+        let reply = Reply::new(self.asker.clone(), Do::DragCancelled);
+        self.platform.cancel_drag(Box::new(move || reply.say(Do::DragCancelled)));
     }
 
-    fn keep_files(&mut self) {
-        if let Some((_, _, files)) = self.arrived.take() {
-            (self.notes)(Note::Keep(files));
+    fn keep_files(&mut self, from: &str, session: u32) {
+        if let Some(at) = self.arrival(from, session) {
+            (self.notes)(Note::Keep(self.arrived.remove(at).2));
         }
+    }
+
+    fn unwanted(&mut self, from: &str, session: u32) {
+        (self.notes)(Note::Unwanted(from.to_owned(), session));
     }
 
     fn pointer(&self) -> (i32, i32) {
@@ -378,6 +410,10 @@ impl Host for Hands {
 }
 
 impl Hands {
+    fn arrival(&self, from: &str, session: u32) -> Option<usize> {
+        self.arrived.iter().position(|(peer, of, _)| peer == from && *of == session)
+    }
+
     /// Lets go of the main button if this thread holds it.
     fn lift_main(&mut self) {
         if self.pressed.contains(&1) {
@@ -449,9 +485,11 @@ impl Input {
                     changed: false,
                     asker: asks,
                     taken: Vec::new(),
-                    arrived: None,
+                    arrived: Vec::new(),
                     able: start.able,
                     asking: false,
+                    starts: 0,
+                    starting: None,
                     drag_from: (0, 0),
                 },
                 name: start.name,
@@ -508,7 +546,11 @@ impl Worker {
         let mut events = Events::with_capacity(64);
         loop {
             let now = Instant::now();
-            let next = [self.hands.links.next_timeout(), self.speed.as_ref().map(SpeedTest::next)];
+            let next = [
+                self.hands.links.next_timeout(),
+                self.speed.as_ref().map(SpeedTest::next),
+                self.hands.starting.map(|(_, until)| until),
+            ];
             let wait = next.into_iter().flatten().min();
             let wait = wait.map(|at| at.saturating_duration_since(now));
             match self.poll.poll(&mut events, wait) {
@@ -534,6 +576,7 @@ impl Worker {
                 self.act(what);
             }
             let now = Instant::now();
+            self.end_late_start(now);
             self.hands.links.tick(now);
             if self.speed.as_mut().is_some_and(|test| test.tick(now, &mut self.hands.links)) {
                 self.speed = None;
@@ -588,8 +631,16 @@ impl Worker {
                 hands.links.end_all();
             }
             Do::Files(peer, session, files) => {
-                hands.arrived = Some((peer.clone(), session, files));
+                if hands.arrived.len() >= clips::KEPT {
+                    hands.arrived.remove(0);
+                }
+                hands.arrived.push((peer.clone(), session, files));
                 self.session.on_files(&peer, session, hands);
+            }
+            Do::FilesLost(peer, session) => {
+                if self.session.on_files_lost(&peer, session) {
+                    (hands.notes)(Note::Stays(Moving::Failed));
+                }
             }
             Do::DragStays(why) => (hands.notes)(Note::Stays(why)),
             Do::DragTaken(files) => {
@@ -602,18 +653,7 @@ impl Worker {
                 self.session.on_drag_taken(found, hands);
             }
             Do::DragCancelled => hands.lift_main(),
-            Do::DragStep(Dragging::Press) => {
-                let (x, y) = hands.drag_from;
-                hands.move_to(x, y);
-                hands.button(1, true);
-            }
-            Do::DragStep(step) => {
-                let began = step == Dragging::Began;
-                if !began {
-                    hands.lift_main();
-                }
-                self.session.on_drag_started(began, hands);
-            }
+            Do::DragStep(number, step) => self.on_drag_step(number, step),
             Do::Moved(held) => hands.links.end_gone(&held),
             Do::Speed(peer, length, done) => {
                 if self.speed.is_some() {
@@ -626,6 +666,48 @@ impl Worker {
             }
             Do::Mute => hands.links.mute(),
             Do::Stop => {}
+        }
+    }
+
+    fn on_drag_step(&mut self, number: u32, step: Dragging) {
+        let hands = &mut self.hands;
+        let expected = hands.starting.is_some_and(|(n, _)| n == number);
+        // Else the session has gone on to another since.
+        let wanted = number == hands.starts;
+        if step == Dragging::Press {
+            if expected && wanted {
+                let (x, y) = hands.drag_from;
+                hands.move_to(x, y);
+                hands.button(1, true);
+            }
+            return;
+        }
+        let began = step == Dragging::Began;
+        if expected {
+            hands.starting = None;
+            if !began {
+                hands.lift_main();
+            }
+        } else if began {
+            return; // it took too long, and was cancelled
+        }
+        if wanted {
+            self.session.on_drag_started(began, hands);
+        } else if began {
+            hands.cancel_drag();
+        }
+    }
+
+    /// Gives up on a drag that the system neither began nor refused.
+    fn end_late_start(&mut self, now: Instant) {
+        let hands = &mut self.hands;
+        let Some((number, _)) = hands.starting.take_if(|(_, until)| *until <= now) else { return };
+        log::warn!("the system did not say whether a drag began");
+        if hands.pressed.contains(&1) {
+            hands.cancel_drag();
+        }
+        if number == hands.starts {
+            self.session.on_drag_started(false, hands);
         }
     }
 
@@ -690,16 +772,16 @@ mod tests {
     #[test]
     fn an_answer_about_a_drag_comes_once_also_when_nobody_gives_it() {
         let seat = Seat::new().unwrap();
-        let owed = || Owed::new(seat.asker.clone(), Do::DragTaken(None));
+        let reply = || Reply::new(seat.asker.clone(), Do::DragTaken(None));
         let answers = || seat.waiting.try_iter().collect::<Vec<_>>();
 
-        owed().give(Do::DragTaken(Some(vec![])));
+        reply().say(Do::DragTaken(Some(vec![])));
         assert!(matches!(answers()[..], [Do::DragTaken(Some(_))]));
 
-        drop(owed()); // as when the thread for it was not made
+        drop(reply()); // as when the thread for it was not made
         assert!(matches!(answers()[..], [Do::DragTaken(None)]));
 
-        let lost = owed();
+        let lost = reply();
         let failed = std::thread::spawn(move || {
             let _lost = lost;
             panic!("on purpose");

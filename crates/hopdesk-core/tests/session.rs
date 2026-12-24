@@ -42,7 +42,8 @@ struct Body {
     /// What became of dragged files, in order.
     drag: Vec<String>,
     /// The device and session whose files have come.
-    files: Option<(String, u32)>,
+    files: Vec<(String, u32)>,
+    unwanted: Vec<(String, u32)>,
 }
 
 impl World<'_> {
@@ -134,8 +135,8 @@ impl Host for World<'_> {
     fn take_drag(&mut self, to: &str) {
         self.body.drag.push(format!("take for {to}"));
     }
-    fn button_away(&mut self) {
-        self.body.gate.send_button_away();
+    fn button_away(&mut self) -> bool {
+        self.body.gate.send_button_away()
     }
     fn haul(&mut self, to: &str, session: u32) {
         // Crossing offers what was copied, which must not hold these up.
@@ -144,9 +145,11 @@ impl Host for World<'_> {
         self.body.drag.push(format!("haul {to} {session}"));
     }
     fn has_files(&self, from: &str, session: u32) -> bool {
-        self.body.files == Some((from.into(), session))
+        self.body.files.contains(&(from.into(), session))
     }
-    fn start_drag(&mut self, at: (i32, i32), own: bool) {
+    fn start_drag(&mut self, at: (i32, i32), came: Option<(&str, u32)>) {
+        assert!(came.is_none_or(|(from, session)| self.has_files(from, session)));
+        let own = came.is_none();
         self.body.drag.push(format!("start {} {} {own}", at.0, at.1));
         self.body.buttons.insert(1);
     }
@@ -154,8 +157,12 @@ impl Host for World<'_> {
         self.body.drag.push("cancel".into());
         self.body.buttons.remove(&1);
     }
-    fn keep_files(&mut self) {
+    fn keep_files(&mut self, from: &str, session: u32) {
+        assert!(self.has_files(from, session), "others were kept");
         self.body.drag.push("keep".into());
+    }
+    fn unwanted(&mut self, from: &str, session: u32) {
+        self.body.unwanted.push((from.into(), session));
     }
     fn pointer(&self) -> (i32, i32) {
         self.body.pointer
@@ -208,7 +215,8 @@ impl Net {
                 why: None,
                 crossed: vec![],
                 drag: vec![],
-                files: None,
+                files: vec![],
+                unwanted: vec![],
             }
         };
         Net {
@@ -314,7 +322,7 @@ impl Net {
 
     fn files(&mut self, d: usize, from: usize, session: u32) {
         let from = self.air.names[from];
-        self.bodies[d].files = Some((from.into(), session));
+        self.bodies[d].files.push((from.into(), session));
         self.with(d, |s, w| s.on_files(from, session, w));
     }
 
@@ -851,6 +859,53 @@ fn only_the_device_that_was_given_the_files_says_where_they_go() {
 }
 
 #[test]
+fn files_that_nobody_waits_for_any_more_are_called_off() {
+    // Escape, carried back, carried on, and replaced by another drag.
+    for how in 0..4 {
+        for came in [false, true] {
+            let mut net = Net::new(3);
+            net.carry();
+            if came {
+                net.files(B, A, 1);
+            }
+            match how {
+                0 => net.key(A, "Esc", true, 0),
+                1 => net.push(A, 999., 400., -200., 0.),
+                2 => net.push(A, 999., 400., 1500., 0.),
+                _ => {
+                    net.button(A, false, 0);
+                    let step = DragStep::Carry;
+                    net.settle();
+                    net.give(B, A, Frame::Drag { session: 1, step, device: "c".into() });
+                }
+            }
+            net.settle();
+            let want = if came { vec![] } else { vec![("a".to_owned(), 1)] };
+            assert_eq!(net.bodies[B].unwanted, want, "case {how}");
+        }
+    }
+    // Those that can still be pasted are wanted.
+    let mut net = Net::new(3);
+    net.carry();
+    net.with(A, |s, w| s.on_local(Event::Hotkey, Instant::now(), w));
+    net.settle();
+    assert!(net.bodies[B].unwanted.is_empty());
+}
+
+#[test]
+fn files_that_come_while_others_are_dragged_do_not_take_their_place() {
+    let mut net = Net::new(3);
+    net.carry();
+    net.files(B, A, 1);
+    net.files(B, C, 5);
+    net.drag(B);
+    // The system refuses, and the right ones are kept: see `keep_files`.
+    net.bodies[B].files.reverse();
+    net.with(B, |s, w| s.on_drag_started(false, w));
+    assert_eq!(net.drag(B), ["keep"]);
+}
+
+#[test]
 fn a_click_ends_though_dragged_files_never_came() {
     for lost in [true, false] {
         let mut net = Net::new(3);
@@ -912,6 +967,29 @@ fn files_go_on_and_back_as_long_as_they_are_carried() {
 }
 
 #[test]
+fn files_do_not_go_on_after_escape() {
+    for begun in [false, true] {
+        let mut net = Net::new(3);
+        net.carry();
+        if begun {
+            net.files(B, A, 1);
+            net.started(B);
+        }
+        net.key(A, "Esc", true, 0);
+        net.key(A, "Esc", false, 0);
+        net.push(A, 999., 400., -200., 0.);
+        net.settle();
+        assert!(net.drag(A).is_empty(), "begun: {begun}");
+        // Once the button is let go, the pointer crosses as ever.
+        net.button(A, false, 0);
+        net.push(A, 999., 400., -200., 0.);
+        net.settle();
+        assert_eq!((net.role(A), net.held(B)), (Idle, 0));
+        assert!(net.drag(A).is_empty());
+    }
+}
+
+#[test]
 fn files_go_nowhere_once_they_are_not_carried_any_more() {
     let haul = |session| Frame::Drag { session, step: DragStep::Haul, device: "c".into() };
     let mut net = fetched();
@@ -927,4 +1005,61 @@ fn files_go_nowhere_once_they_are_not_carried_any_more() {
     }
     net.give(B, A, haul(3));
     assert!(net.drag(B).is_empty(), "another drag, or none, was between");
+}
+
+#[test]
+fn a_release_that_overtakes_the_answer_keeps_the_pointer_here() {
+    let mut net = Net::new(3);
+    net.bodies[A].gate.set_drags(true);
+    net.button(A, true, 0);
+    net.push(A, 999., 400., 11., 0.);
+    // The hook knows of it, and the session does not yet.
+    net.bodies[A].gate.button(1, false, 0);
+    net.with(A, |s, w| s.on_drag_taken(true, w));
+    assert_eq!(net.role(A), Idle);
+    assert!(net.bodies[A].gate.held_away().1.is_empty());
+}
+
+#[test]
+fn files_that_will_not_come_are_not_waited_for() {
+    let mut net = Net::new(3);
+    net.carry();
+    let lost = |net: &mut Net, from, session| {
+        let mut waited = false;
+        net.with(B, |s, _| waited = s.on_files_lost(from, session));
+        waited
+    };
+    assert!(!lost(&mut net, "c", 1) && !lost(&mut net, "a", 2));
+    assert!(lost(&mut net, "a", 1));
+    net.files(B, A, 1);
+    net.button(A, false, 0);
+    net.settle();
+    assert!(net.drag(B).is_empty() && net.held(B) == 0);
+}
+
+#[test]
+fn a_push_with_the_button_held_says_nothing_of_a_block() {
+    let mut net = Net::new(3);
+    net.bodies[A].gate.set_drags(true);
+    net.bodies[A].why = Some("locked");
+    net.button(A, true, 0);
+    net.push(A, 999., 400., 11., 0.);
+    assert!(net.drag(A).is_empty() && net.sessions[A].notice().is_none());
+    net.button(A, false, 0);
+    net.push(A, 999., 400., 11., 0.);
+    assert_eq!(net.sessions[A].notice(), Some("locked"));
+}
+
+#[test]
+fn files_dropped_where_they_were_go_nowhere_after() {
+    let mut net = fetched();
+    net.push(A, 999., 400., 11., 0.);
+    net.settle();
+    net.started(B);
+    net.button(A, false, 0);
+    net.settle();
+    net.drag(B);
+    let haul = Frame::Drag { session: 2, step: DragStep::Haul, device: "c".into() };
+    net.give(B, A, haul);
+    assert!(net.drag(B).is_empty());
 }

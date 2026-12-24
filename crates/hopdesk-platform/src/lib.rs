@@ -67,7 +67,8 @@ pub trait Platform: Send + Sync {
     /// Finds the files that are being dragged here, if any, and ends that drag
     /// so that nothing is dropped. The user's drag goes on as it was when
     /// `may`, which can take its time, says no to them, and when it cannot be
-    /// ended safely. Does not wait: `done` is called later, on any thread.
+    /// ended safely. Does not wait: `done` is called later, on any thread, or
+    /// dropped if that fails.
     fn take_drag(&self, _may: May, done: Taken) {
         done(None);
     }
@@ -79,7 +80,7 @@ pub trait Platform: Send + Sync {
     /// Drags files from `at`, as if the user had begun it there. They may be
     /// moved, and not only copied, when they are the user's `own`. Does not
     /// wait: `step` is called as it goes, on any thread, and last with
-    /// [`Dragging::Began`] or [`Dragging::Failed`].
+    /// [`Dragging::Began`] or [`Dragging::Failed`], or dropped before that.
     fn start_drag(&self, _files: Vec<PathBuf>, _at: (i32, i32), _own: bool, step: Step) {
         step(Dragging::Failed);
     }

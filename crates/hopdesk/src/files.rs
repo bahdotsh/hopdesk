@@ -120,6 +120,20 @@ impl Packer {
     }
 }
 
+/// Whether files can go, as far as that shows before they do. Seeing a file
+/// does not mean that it may be read, on a Mac above all.
+pub fn check(paths: &[PathBuf]) -> io::Result<()> {
+    for path in paths {
+        if std::fs::metadata(path)?.is_file() {
+            File::open(path)?;
+        }
+    }
+    match Packer::new(paths)?.length {
+        0 => Err(io::Error::other("nothing that can be sent")),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(unix)]
 fn can_run(about: &std::fs::Metadata) -> bool {
     std::os::unix::fs::PermissionsExt::mode(&about.permissions()) & 0o100 != 0

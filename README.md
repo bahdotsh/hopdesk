@@ -125,11 +125,13 @@ and on again so that it starts this one.
 - Copied files leave when the pointer crosses, and can be pasted when all of
   them are there: the settings page and the menu say how far they are. Links
   inside a copied folder are left out, so a copied Mac app may not open. hopdesk
-  keeps the last two copies it received until it ends. If macOS does not let
+  keeps the last two copies it received, dragged ones too, until it ends: save
+  a file that an app opened from there somewhere else. If macOS does not let
   hopdesk read the folder you copied from, the settings page says so and links
   to the setting.
 - Dragging files is new and off at first. A computer where it is off gives none
-  away, and puts those that come on its clipboard. Files that are too much, or that
+  away, and puts those that come on its clipboard, or takes none if copies do
+  not follow the pointer there either. Files that are too much, or that
   hopdesk may not read, stay on the pointer where they are.
 - Dragged files leave when the pointer crosses with them, after a short stop at
   the edge, and hang on it again once all of them are there. Let go sooner and

@@ -67,10 +67,15 @@ fn a_drag_against_an_edge_is_reported_where_drags_can_be_taken() {
 
     // It goes to another device, comes back, and is let go of here.
     g.button(1, true, 0);
-    g.send_button_away();
+    assert!(g.send_button_away());
     g.drain();
     assert!(g.button(1, false, 0), "the release belongs to the press");
     assert_eq!(g.drain(), [Event::Click { button: 1, down: false, mods: 0 }]);
+
+    // Let go of just before: nothing is held there.
+    g.button(1, true, 0);
+    g.button(1, false, 0);
+    assert!(!g.send_button_away() && g.held_away().1.is_empty());
 }
 
 #[test]

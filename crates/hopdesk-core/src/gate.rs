@@ -179,11 +179,15 @@ impl Gate {
     }
 
     /// The main button, pressed here, now counts as pressed on another device:
-    /// its release stays from this one.
-    pub fn send_button_away(&self) {
+    /// its release stays from this one. Not if it was let go meanwhile, which
+    /// the queue may not have told yet: says whether it was still held.
+    pub fn send_button_away(&self) -> bool {
         let mut state = self.state();
-        state.buttons_here.remove(&1);
-        state.buttons_away.insert(1);
+        let held = state.buttons_here.remove(&1);
+        if held {
+            state.buttons_away.insert(1);
+        }
+        held
     }
 
     pub fn set_monitors(&self, monitors: Vec<Monitor>) {

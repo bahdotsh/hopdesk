@@ -538,10 +538,12 @@ pub fn start(files: Vec<PathBuf>, at: (i32, i32), own: bool, step: Step) {
             handle.hide();
             // The drag holds this thread until the drop, so another says when
             // it has begun.
-            let (ended, told) = mpsc::channel::<bool>();
-            let teller = std::thread::spawn(move || {
-                let failed = told.recv_timeout(SETTLE) == Ok(false);
-                step(if failed { Dragging::Failed } else { Dragging::Began });
+            let (ended, told) = mpsc::channel::<()>();
+            let tell = step.clone();
+            let teller = std::thread::Builder::new().name("drag began".into()).spawn(move || {
+                // One that is over so soon, however it ended, holds no files.
+                let goes_on = told.recv_timeout(SETTLE) == Err(mpsc::RecvTimeoutError::Timeout);
+                tell(if goes_on { Dragging::Began } else { Dragging::Failed });
             });
             let effects = match own {
                 true => DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
@@ -550,10 +552,19 @@ pub fn start(files: Vec<PathBuf>, at: (i32, i32), own: bool, step: Step) {
             let mut effect = 0;
             let source = Source { table: &SOURCE, number };
             let source = (&raw const source).cast_mut().cast();
-            // SAFETY: the window, the data and the source live until it returns.
-            let done = unsafe { SHDoDragDrop(handle.0, data, source, effects, &mut effect) };
-            let _ = ended.send(done >= 0);
-            let _ = teller.join();
+            match teller {
+                Ok(teller) => {
+                    // SAFETY: the window, the data and the source live until it
+                    // returns, and it keeps none of them.
+                    unsafe { SHDoDragDrop(handle.0, data, source, effects, &mut effect) };
+                    let _ = ended.send(());
+                    let _ = teller.join();
+                }
+                Err(error) => {
+                    log::error!("a drag had no thread: {error}");
+                    step(Dragging::Failed);
+                }
+            }
         } else {
             handle.hide();
             log::info!("Windows did not begin a drag");
