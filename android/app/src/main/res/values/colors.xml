@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark, also where a phone has no light and dark to choose from. -->
+    <color name="ground">#15191F</color>
+    <color name="accent">#4CC2B0</color>
+    <color name="icon_ground">#15191F</color>
+</resources>
