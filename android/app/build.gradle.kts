@@ -12,8 +12,10 @@ android {
         applicationId = "app.hopdesk"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
         versionName = "0.2.0"
+        // 1.2.3 is 10203, so that each release counts as newer than the last.
+        val (major, minor, patch) = versionName!!.substringBefore("-").split(".").map { it.toInt() }
+        versionCode = major * 10000 + minor * 100 + patch
     }
     buildFeatures { buildConfig = true }
     // The release workflow gives the keystore. Without it, a release build is
@@ -40,6 +42,7 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("rust"))
+    sourceSets["main"].assets.srcDir("../../licenses") // the app includes the SDK
 }
 
 dependencies {
