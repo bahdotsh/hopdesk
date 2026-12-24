@@ -2913,8 +2913,9 @@ dependencies = [
 
 [[package]]
 name = "offline-protocol"
-version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ccdc017b0cb1f177cee93e7d9dcae1359ff31f6a81b285ad6dfec9bcf205450"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -2944,8 +2945,9 @@ dependencies = [
 
 [[package]]
 name = "offline-protocol-core"
-version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583480d3b21d1db0fbaa1b90f92d86f7fdcb53ab4a8646706b2e59f76e0dba49"
 dependencies = [
  "base64 0.22.1",
  "bech32",
@@ -2961,8 +2963,9 @@ dependencies = [
 
 [[package]]
 name = "offline-protocol-data"
-version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c9550e6c8071dee7f18a3d1c0ab23b75086b932a9cf96c73fe0b26f8954f101"
 dependencies = [
  "loro",
  "serde",
@@ -2973,8 +2976,9 @@ dependencies = [
 
 [[package]]
 name = "offline-protocol-mls"
-version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c88db13b723c3ac9620abe2ae2258562aef5303109dd1ec30439e72f4b2c4f2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2997,8 +3001,9 @@ dependencies = [
 
 [[package]]
 name = "offline-protocol-reliability"
-version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc2a5dcc17718b49402f33dd68ff3e1d0b10da1f4e39f5970333476ff649eff4"
 dependencies = [
  "chrono",
  "offline-protocol-core",
@@ -3008,8 +3013,9 @@ dependencies = [
 
 [[package]]
 name = "offline-protocol-router"
-version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "874691dcfbe6024ded17d9ebd8cbd2855164b89a34f27f80478be65229388503"
 dependencies = [
  "chrono",
  "offline-protocol-core",
@@ -3021,8 +3027,9 @@ dependencies = [
 
 [[package]]
 name = "offline-protocol-sealed"
-version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04db5bdb43de788b702993bcff6fa665f392a53f82948557c1189cb6d4c62cd"
 dependencies = [
  "base64 0.22.1",
  "offline-protocol-core",
@@ -3034,8 +3041,9 @@ dependencies = [
 
 [[package]]
 name = "offline-protocol-services"
-version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c5efdd9cadaf5165d8431698a58ea532e3d28d4b62f8f3122193cbf1fc03239e"
 dependencies = [
  "offline-protocol-core",
  "serde",
@@ -3047,8 +3055,9 @@ dependencies = [
 
 [[package]]
 name = "offline-protocol-transport"
-version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6aa169f3a96801881307f566b6286e29f5c2a0a096e085f2b2fcbda82d8f6ac"
 dependencies = [
  "base64 0.22.1",
  "chacha20 0.9.1",
@@ -3070,8 +3079,9 @@ dependencies = [
 
 [[package]]
 name = "offline-protocol-webrtc-direct"
-version = "0.35.1"
-source = "git+https://github.com/Offline-Protocol/offline-protocol-sdk?rev=96f97fee#96f97feebeeaa429527c269472256698b4c9c409"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb2dc7642870252a4d0ee8a868f20cae4ab0b3091342dba5ca484bfec63fa883"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",

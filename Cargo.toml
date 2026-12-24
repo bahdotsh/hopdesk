@@ -7,6 +7,7 @@ version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
+# Off crates.io until that is decided: what it gets, it keeps for good.
 publish = false
 repository = "https://github.com/bahdotsh/hopdesk"
 
@@ -15,14 +16,11 @@ hopdesk-core = { path = "crates/hopdesk-core", version = "=0.2.0" }
 hopdesk-net = { path = "crates/hopdesk-net", version = "=0.2.0" }
 hopdesk-platform = { path = "crates/hopdesk-platform", version = "=0.2.0" }
 # Cargo.lock starts from the SDK's own: a later loro-internal does not build.
-# hopdesk uses what came after SDK 0.35.1, and crates.io takes no git
-# dependency. So hopdesk can go there only when these name a published version.
-# Until then publish is false: what crates.io gets, it keeps for good.
-offline-protocol = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "96f97fee", default-features = false, features = ["data", "file-store"] }
-offline-protocol-core = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "96f97fee" }
-offline-protocol-mls = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "96f97fee" }
-offline-protocol-transport = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "96f97fee" }
-offline-protocol-webrtc-direct = { git = "https://github.com/Offline-Protocol/offline-protocol-sdk", rev = "96f97fee" }
+offline-protocol = { version = "0.36.0", default-features = false, features = ["data", "file-store"] }
+offline-protocol-core = "0.36.0"
+offline-protocol-mls = "0.36.0"
+offline-protocol-transport = "0.36.0"
+offline-protocol-webrtc-direct = "0.36.0"
 log = "0.4"
 mio = { version = "1.2", features = ["net", "os-poll"] }
 serde_json = "1"
