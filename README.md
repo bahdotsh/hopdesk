@@ -396,6 +396,9 @@ such as `fix: end a drag on Windows without pressing Escape`.
 
 ## License
 
-This repository has no license yet. Until it has a `LICENSE` file, the code is public to read, but no permission to reuse or redistribute it is given.
-The Offline Protocol SDK that hopdesk is built on is licensed under
-AGPL-3.0-only, or commercially.
+The code in this repository is under the [MIT License](LICENSE).
+
+hopdesk is built on the
+[Offline Protocol SDK](https://github.com/Offline-Protocol/offline-protocol-sdk),
+which has its own license: AGPL-3.0-only, or a commercial one. A built hopdesk
+includes the SDK, so if you share one, you have to follow the SDK's license too.
