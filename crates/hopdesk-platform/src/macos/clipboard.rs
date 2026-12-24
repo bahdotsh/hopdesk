@@ -50,7 +50,7 @@ fn png_of(tiff: &NSData) -> Option<Retained<NSData>> {
 
 /// The files on it. Finder names them by number, which `path` looks up. It
 /// writes an accent as a letter of its own, which other systems do not.
-fn files_on(board: &NSPasteboard) -> Vec<PathBuf> {
+pub(super) fn files_on(board: &NSPasteboard) -> Vec<PathBuf> {
     // SAFETY: a constant of the framework.
     let kind = unsafe { NSPasteboardTypeFileURL };
     let Some(items) = board.pasteboardItems() else { return vec![] };

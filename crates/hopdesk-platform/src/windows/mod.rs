@@ -1,6 +1,7 @@
 //! Windows: low-level hooks to capture, SendInput to inject.
 
 mod clipboard;
+mod drag;
 mod front;
 pub use front::{may_elevate, this_is_elevated};
 mod hooks;
@@ -8,7 +9,8 @@ mod inject;
 mod keys;
 mod tray;
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use hopdesk_core::gate::Gate;
@@ -28,7 +30,7 @@ use windows_sys::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 
-use crate::{Clipboard, Inject, Platform, Shell};
+use crate::{Clipboard, Inject, May, Platform, Shell, Step, Taken};
 
 pub struct Windows {
     hooks: hooks::Hooks,
@@ -38,6 +40,8 @@ pub struct Windows {
     elevated: bool,
     tray: AtomicIsize,
     quitting: AtomicBool,
+    /// The thread of the window that the main button was last pressed on.
+    pressed: AtomicU32,
 }
 
 fn hurry() {
@@ -61,6 +65,7 @@ impl Windows {
             elevated: front::this_is_elevated(),
             tray: AtomicIsize::new(0),
             quitting: AtomicBool::new(false),
+            pressed: AtomicU32::new(0),
         }
     }
 }
@@ -171,6 +176,34 @@ impl Platform for Windows {
 
     fn clipboard(&self) -> Arc<dyn Clipboard> {
         self.clipboard.clone()
+    }
+
+    fn can_drag(&self) -> bool {
+        true
+    }
+
+    fn note_press(&self) {
+        self.pressed.store(drag::thread_under_pointer(), Ordering::Relaxed);
+    }
+
+    fn take_drag(&self, may: May, done: Taken) {
+        if drag::busy_otherwise(self.pressed.load(Ordering::Relaxed)) {
+            return done(None);
+        }
+        drag::take(may, done);
+    }
+
+    fn cancel_drag(&self, done: Box<dyn FnOnce() + Send>) {
+        drag::cancel();
+        done();
+    }
+
+    fn start_drag(&self, files: Vec<PathBuf>, at: (i32, i32), own: bool, step: Step) {
+        drag::start(files, at, own, step);
+    }
+
+    fn pointer(&self) -> (i32, i32) {
+        drag::pointer()
     }
 
     fn hurry(&self) {

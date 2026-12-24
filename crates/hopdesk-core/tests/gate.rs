@@ -50,6 +50,35 @@ fn only_a_push_at_an_edge_is_reported() {
 }
 
 #[test]
+fn a_drag_against_an_edge_is_reported_where_drags_can_be_taken() {
+    let g = gate(false, false);
+    g.set_drags(true);
+    g.button(1, true, 0);
+    g.moved(50., 50., 3., 0.);
+    g.moved(99.9, 50., 3., 0.);
+    g.moved(99.9, 50., 2., 0.);
+    let push = Event::Drag { x: 99.9, y: 50., dx: 5., dy: 0. };
+    assert_eq!(g.drain(), [Event::Held(true), push]);
+    g.button(2, true, 0); // two buttons are no drag of files
+    g.moved(99.9, 50., 3., 0.);
+    g.button(2, false, 0);
+    assert!(!g.button(1, false, 0));
+    assert_eq!(g.drain(), [Event::Held(false)]);
+
+    // It goes to another device, comes back, and is let go of here.
+    g.button(1, true, 0);
+    assert!(g.send_button_away());
+    g.drain();
+    assert!(g.button(1, false, 0), "the release belongs to the press");
+    assert_eq!(g.drain(), [Event::Click { button: 1, down: false, mods: 0 }]);
+
+    // Let go of just before: nothing is held there.
+    g.button(1, true, 0);
+    g.button(1, false, 0);
+    assert!(!g.send_button_away() && g.held_away().1.is_empty());
+}
+
+#[test]
 fn a_release_goes_where_its_press_went() {
     let g = gate(false, false);
     assert!(!g.key(key("LShift", true, false, 0))); // pressed here

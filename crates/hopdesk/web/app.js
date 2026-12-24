@@ -50,6 +50,9 @@ function show(next) {
   $("#permission").hidden = !next.permission;
   $("#permission p").textContent = next.permission || "";
   $("#permission button").textContent = next.os === "linux" ? "Allow" : "Open System Settings";
+  $("#files-barred").hidden = !next.files_barred;
+  $("#files-barred p").textContent = next.files_barred || "";
+  $("#files-barred button").hidden = next.os !== "macos";
   if (!drag) drawDesk();
   drawDevices(before);
   $("#code").hidden = !next.code;

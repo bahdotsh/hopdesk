@@ -20,6 +20,16 @@ pub enum Event {
         dx: f64,
         dy: f64,
     },
+    /// The same, with this device's main button held down here. Only at an edge
+    /// and on a system whose drags can be taken.
+    Drag {
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+    },
+    /// The main button went down or up here, on such a system.
+    Held(bool),
     Click {
         button: u8,
         down: bool,
@@ -44,6 +54,7 @@ struct State {
     scheduled: bool,
     remote: bool,
     watching: bool,
+    drags: bool,
     monitors: Vec<Monitor>,
     keys_away: BTreeSet<u16>,
     buttons_away: BTreeSet<u8>,
@@ -71,7 +82,8 @@ pub struct Gate {
 impl State {
     fn put(&mut self, event: Event) -> bool {
         match (self.queue.back_mut(), event) {
-            (Some(Event::Move { x, y, dx, dy }), Event::Move { x: nx, y: ny, dx: mx, dy: my }) => {
+            (Some(Event::Move { x, y, dx, dy }), Event::Move { x: nx, y: ny, dx: mx, dy: my })
+            | (Some(Event::Drag { x, y, dx, dy }), Event::Drag { x: nx, y: ny, dx: mx, dy: my }) => {
                 (*x, *y) = (nx, ny);
                 *dx += mx;
                 *dy += my;
@@ -160,6 +172,24 @@ impl Gate {
         self.state().watching = watching;
     }
 
+    /// Whether this system can say what is dragged, so that a push against an
+    /// edge matters with the button held too.
+    pub fn set_drags(&self, drags: bool) {
+        self.state().drags = drags;
+    }
+
+    /// The main button, pressed here, now counts as pressed on another device:
+    /// its release stays from this one. Not if it was let go meanwhile, which
+    /// the queue may not have told yet: says whether it was still held.
+    pub fn send_button_away(&self) -> bool {
+        let mut state = self.state();
+        let held = state.buttons_here.remove(&1);
+        if held {
+            state.buttons_away.insert(1);
+        }
+        held
+    }
+
     pub fn set_monitors(&self, monitors: Vec<Monitor>) {
         self.state().monitors = monitors;
     }
@@ -176,9 +206,11 @@ impl Gate {
     pub fn moved(&self, x: f64, y: f64, dx: f64, dy: f64) -> bool {
         let state = self.state();
         let remote = state.remote;
-        let crossing = state.buttons_here.is_empty() && state.at_edge(x, y, dx, dy);
-        if remote || state.watching || crossing {
+        let at_edge = state.at_edge(x, y, dx, dy);
+        if remote || state.watching || (state.buttons_here.is_empty() && at_edge) {
             self.put(state, Event::Move { x, y, dx, dy });
+        } else if state.drags && at_edge && state.buttons_here.iter().eq(&[1]) {
+            self.put(state, Event::Drag { x, y, dx, dy });
         }
         remote
     }
@@ -194,13 +226,18 @@ impl Gate {
             state.buttons_here.insert(button);
             if state.watching {
                 self.put(state, Event::Activity);
+            } else if state.drags && button == 1 {
+                self.put(state, Event::Held(true));
             }
             return false;
         }
         let away = state.buttons_away.remove(&button);
-        state.buttons_here.remove(&button);
-        if state.remote {
+        let here = state.buttons_here.remove(&button);
+        // One pressed away may hold files that were carried back here.
+        if state.remote || (away && button == 1) {
             self.put(state, Event::Click { button, down, mods });
+        } else if here && state.drags && button == 1 {
+            self.put(state, Event::Held(false));
         }
         away
     }

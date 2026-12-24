@@ -40,6 +40,11 @@ jobs:
         run: cargo test --workspace --locked
       - if: runner.os == 'Linux'
         run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --workspace --locked
+      # It moves the pointer, so it asks to be told that nobody sits there.
+      - if: runner.os != 'Linux'
+        run: cargo test -p hopdesk-platform --test drag --locked
+        env:
+          HOPDESK_DRAG_TEST: 1
       # The release build is half of the time, so pull requests go without it.
       - if: github.event_name != 'pull_request' && runner.os == 'macOS'
         run: |

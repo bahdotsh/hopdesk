@@ -4,7 +4,10 @@
 //! where the keyboard layout must be read and what keeps "the app in front"
 //! current.
 
+mod alone;
+pub use alone::stand_alone;
 mod clipboard;
+mod drag;
 mod ffi;
 mod front;
 mod inject;
@@ -16,6 +19,7 @@ mod tap;
 mod tests;
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -31,7 +35,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSActivityOptions, NSPoint, NSProcessInfo, NSString};
 
-use crate::{Clipboard, Inject, Platform, Shell};
+use crate::{Clipboard, Inject, May, Platform, Shell, Step, Taken};
 use ffi::*;
 
 /// The device bit of each modifier key in an event's flags, and the general
@@ -50,11 +54,15 @@ const DEVICE_BITS: [(u64, u64); 8] = [
 const ACCESSIBILITY: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
+const FILES: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders";
+
 pub struct Mac {
     layout: Arc<layout::KeyboardLayout>,
     tap: tap::Tap,
     front: Arc<front::Front>,
     clipboard: Arc<clipboard::MacClipboard>,
+    drags: drag::Drags,
     quitting: AtomicBool,
 }
 
@@ -97,6 +105,7 @@ impl Mac {
             layout,
             front: Arc::default(),
             clipboard: Arc::new(clipboard::MacClipboard::general()),
+            drags: drag::Drags::default(),
             quitting: AtomicBool::new(false),
         }
     }
@@ -218,6 +227,39 @@ impl Platform for Mac {
 
     fn clipboard(&self) -> Arc<dyn Clipboard> {
         self.clipboard.clone()
+    }
+
+    fn can_drag(&self) -> bool {
+        true
+    }
+
+    fn note_press(&self) {
+        self.drags.note_press();
+    }
+
+    fn take_drag(&self, may: May, done: Taken) {
+        self.drags.take(may, done);
+    }
+
+    fn cancel_drag(&self, done: Box<dyn FnOnce() + Send>) {
+        self.drags.cancel(done);
+    }
+
+    fn start_drag(&self, files: Vec<PathBuf>, at: (i32, i32), own: bool, step: Step) {
+        drag::start(files, at, own, step);
+    }
+
+    fn pointer(&self) -> (i32, i32) {
+        let at = drag::pointer();
+        (at.x as i32, at.y as i32)
+    }
+
+    fn files_app(&self) -> Option<String> {
+        Some(autoreleasepool(|_| alone::app()))
+    }
+
+    fn ask_files_permission(&self) {
+        let _ = Command::new("/usr/bin/open").arg(FILES).status();
     }
 
     fn hurry(&self) {

@@ -20,7 +20,7 @@ fn send(inputs: &[INPUT]) {
     }
 }
 
-fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32, dx: i32, dy: i32) {
+pub(super) fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32, dx: i32, dy: i32) {
     send(&[INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -49,6 +49,10 @@ fn key(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
             },
         },
     }
+}
+
+pub(super) fn press_and_release(vk: u16) {
+    send(&[key(vk, 0, 0), key(vk, 0, KEYEVENTF_KEYUP)]);
 }
 
 impl Inject for WindowsInject {

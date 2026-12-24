@@ -9,7 +9,7 @@ use hopdesk_core::keymap::{named, Here, Translator};
 use hopdesk_core::layout::{Desk, Monitor, Places};
 use hopdesk_core::session::Role::{Controlled, Controlling, Idle};
 use hopdesk_core::session::{Host, Role, Session};
-use hopdesk_core::wire::{Frame, Hello, Key, Os, ALT, CTRL, LATEST_POINTER, SHIFT};
+use hopdesk_core::wire::{DragStep, Frame, Hello, Key, Os, ALT, CTRL, LATEST_POINTER, SHIFT};
 
 type Wire = (usize, usize);
 
@@ -39,6 +39,10 @@ struct Body {
     log: Vec<String>,
     why: Option<&'static str>,
     crossed: Vec<(String, String)>,
+    /// What became of dragged files, in order.
+    drag: Vec<String>,
+    /// The device and session whose files have come.
+    files: Option<(String, u32)>,
 }
 
 impl World<'_> {
@@ -126,6 +130,33 @@ impl Host for World<'_> {
     fn text(&mut self, text: &str) {
         self.body.log.push(format!("text {text}"));
     }
+    fn pressed(&mut self) {}
+    fn take_drag(&mut self, to: &str) {
+        self.body.drag.push(format!("take for {to}"));
+    }
+    fn button_away(&mut self) -> bool {
+        self.body.gate.send_button_away()
+    }
+    fn haul(&mut self, to: &str, session: u32) {
+        self.body.drag.push(format!("haul {to} {session}"));
+    }
+    fn has_files(&self, from: &str, session: u32) -> bool {
+        self.body.files == Some((from.into(), session))
+    }
+    fn start_drag(&mut self, at: (i32, i32), own: bool) {
+        self.body.drag.push(format!("start {} {} {own}", at.0, at.1));
+        self.body.buttons.insert(1);
+    }
+    fn cancel_drag(&mut self) {
+        self.body.drag.push("cancel".into());
+        self.body.buttons.remove(&1);
+    }
+    fn keep_files(&mut self) {
+        self.body.drag.push("keep".into());
+    }
+    fn pointer(&self) -> (i32, i32) {
+        self.body.pointer
+    }
     fn blocked(&self) -> Option<String> {
         self.body.why.map(Into::into)
     }
@@ -173,6 +204,8 @@ impl Net {
                 log: vec![],
                 why: None,
                 crossed: vec![],
+                drag: vec![],
+                files: None,
             }
         };
         Net {
@@ -262,6 +295,33 @@ impl Net {
 
     fn held(&self, d: usize) -> usize {
         self.bodies[d].keys.len() + self.bodies[d].buttons.len()
+    }
+
+    /// The person at A drags files over the edge to B.
+    fn carry(&mut self) {
+        self.bodies[A].gate.set_drags(true);
+        self.button(A, true, 0);
+        self.push(A, 999., 400., 11., 0.);
+        assert_eq!((self.drag(A), self.role(A)), (vec!["take for b".into()], Idle));
+        self.with(A, |s, w| s.on_drag_taken(true, w));
+        self.settle();
+        assert_eq!((self.role(A), self.role(B)), (Controlling, Controlled));
+        assert_eq!(self.drag(A), ["haul b 1"]);
+    }
+
+    fn files(&mut self, d: usize, from: usize, session: u32) {
+        let from = self.air.names[from];
+        self.bodies[d].files = Some((from.into(), session));
+        self.with(d, |s, w| s.on_files(from, session, w));
+    }
+
+    fn started(&mut self, d: usize) {
+        self.with(d, |s, w| s.on_drag_started(true, w));
+        self.settle();
+    }
+
+    fn drag(&mut self, d: usize) -> Vec<String> {
+        std::mem::take(&mut self.bodies[d].drag)
     }
 
     fn cross(&mut self) {
@@ -616,4 +676,329 @@ fn a_phone_takes_a_device_without_an_edge_and_finds_the_pointer_where_it_was() {
     net.disconnect(A, C);
     control(&mut net, "c");
     assert_eq!(net.sessions[A].peer(), Some("b"), "it is not connected");
+}
+
+#[test]
+fn dragged_files_go_along_and_are_dropped_where_the_button_is_let_go() {
+    let mut net = Net::new(3);
+    net.carry();
+    net.push(A, 999., 400., 100., 0.);
+    net.settle();
+    net.files(B, A, 1);
+    assert_eq!(net.drag(B), ["start 110 400 false"]);
+    // The pointer waits for the drag to begin, and then catches up.
+    net.push(A, 999., 400., 50., 0.);
+    net.settle();
+    assert_eq!(net.bodies[B].pointer, (110, 400));
+    net.started(B);
+    assert_eq!(net.bodies[B].pointer, (160, 400));
+    assert_eq!(net.held(B), 1);
+    net.push(A, 999., 400., 40., 0.);
+    net.button(A, false, 0);
+    net.settle();
+    assert_eq!((net.held(B), net.bodies[B].pointer), (0, (200, 400)));
+    assert!(net.drag(B).is_empty());
+    // An ordinary click works again.
+    net.button(A, true, 0);
+    net.settle();
+    assert_eq!(net.held(B), 1);
+}
+
+#[test]
+fn files_that_come_after_the_button_was_let_go_drop_there_or_are_kept() {
+    for (far, click) in [(20., false), (300., false), (0., true)] {
+        let mut net = Net::new(3);
+        net.carry();
+        net.button(A, false, 0);
+        net.push(A, 999., 400., far, 0.);
+        if click {
+            net.button(A, true, 0);
+            net.button(A, false, 0);
+        }
+        net.settle();
+        net.files(B, A, 1);
+        if far > 64. || click {
+            assert_eq!(net.drag(B), ["keep"]);
+            continue;
+        }
+        assert_eq!(net.drag(B), ["start 10 400 false"]);
+        net.started(B);
+        assert_eq!(net.held(B), 0);
+        let last = net.bodies[B].log.iter().rev().take(2).cloned().collect::<Vec<_>>();
+        assert_eq!(last, ["button 1 false", "move 10 400"]);
+    }
+}
+
+#[test]
+fn nothing_is_dropped_when_the_pointer_that_held_the_files_is_gone() {
+    for stage in 0..3 {
+        for lost in [true, false] {
+            let mut net = Net::new(3);
+            net.carry();
+            if stage > 0 {
+                net.files(B, A, 1);
+            }
+            if stage > 1 {
+                net.started(B);
+            }
+            net.drag(B);
+            if lost {
+                net.disconnect(A, B);
+            } else {
+                net.with(A, |s, w| s.on_local(Event::Hotkey, Instant::now(), w));
+                net.settle();
+            }
+            match stage {
+                0 => net.files(B, A, 1),
+                1 => net.started(B),
+                _ => {}
+            }
+            let want: &[&str] = if stage == 0 { &["keep"] } else { &["cancel", "keep"] };
+            assert_eq!(net.drag(B), want, "stage {stage}");
+            assert_eq!(net.held(B), 0);
+            assert!(!net.bodies[B].log.contains(&"button 1 false".into()), "it was dropped");
+        }
+    }
+}
+
+#[test]
+fn files_are_dragged_home_from_the_device_that_is_controlled() {
+    let mut net = Net::new(3);
+    net.cross();
+    net.button(A, true, 0);
+    net.push(A, 999., 400., -500., 0.);
+    net.settle();
+    assert_eq!((net.role(A), net.drag(B)), (Controlling, vec!["take for a".into()]));
+    // It is asked again only after a while, however hard the edge is pushed.
+    net.push(A, 999., 400., -5., 0.);
+    net.settle();
+    assert!(net.drag(B).is_empty());
+    net.bodies[B].buttons.clear(); // the host lets go of the drag it took
+    net.with(B, |s, w| s.on_drag_taken(true, w));
+    net.settle();
+    assert_eq!((net.role(A), net.role(B)), (Idle, Idle));
+    assert_eq!(net.drag(B), ["haul a 1"]);
+    net.bodies[A].pointer = (900, 400);
+    net.files(A, B, 1);
+    assert_eq!(net.drag(A), ["start 900 400 false"]);
+    net.started(A);
+    net.button(A, false, 0);
+    assert_eq!(net.held(A), 0);
+    assert!(net.drag(A).is_empty());
+}
+
+#[test]
+fn files_go_on_to_a_third_device_and_the_one_between_forgets_them() {
+    let mut net = Net::new(3);
+    net.carry();
+    net.files(B, A, 1);
+    net.started(B);
+    net.drag(B);
+    net.push(A, 999., 400., 1500., 0.);
+    net.settle();
+    assert_eq!((net.role(B), net.role(C)), (Idle, Controlled));
+    assert_eq!((net.drag(B), net.drag(A)), (vec!["cancel".into()], vec!["haul c 2".into()]));
+    net.files(C, A, 2);
+    assert_eq!(net.drag(C).len(), 1);
+}
+
+#[test]
+fn files_brought_back_to_where_they_were_need_no_copy() {
+    let mut net = Net::new(3);
+    net.carry();
+    net.push(A, 999., 400., -200., 0.);
+    net.settle();
+    assert_eq!((net.role(A), net.role(B)), (Idle, Idle));
+    assert_eq!(net.drag(A), ["start 809 400 true"]);
+    net.files(B, A, 1); // too late: nobody wants them there
+    assert!(net.drag(B).is_empty());
+    // And over again.
+    net.started(A);
+    net.push(A, 999., 400., 11., 0.);
+    net.settle();
+    assert_eq!(net.role(B), Controlled);
+    assert_eq!(net.drag(A), ["cancel", "haul b 2"]);
+}
+
+#[test]
+fn a_held_button_that_drags_no_files_stays() {
+    let mut net = Net::new(3);
+    net.bodies[A].gate.set_drags(true);
+    net.button(A, true, 0);
+    net.push(A, 999., 400., 11., 0.);
+    net.with(A, |s, w| s.on_drag_taken(false, w));
+    assert_eq!(net.role(A), Idle);
+    // Let go of before the answer came.
+    net.now += Duration::from_secs(1);
+    net.push(A, 999., 400., 11., 0.);
+    net.button(A, false, 0);
+    net.with(A, |s, w| s.on_drag_taken(true, w));
+    assert_eq!(net.role(A), Idle);
+}
+
+#[test]
+fn only_the_device_that_was_given_the_files_says_where_they_go() {
+    let mut net = Net::new(3);
+    let haul = Frame::Drag { session: 9, step: DragStep::Haul, device: "c".into() };
+    net.give(B, A, haul);
+    assert!(net.drag(B).is_empty());
+}
+
+#[test]
+fn a_click_ends_though_dragged_files_never_came() {
+    for lost in [true, false] {
+        let mut net = Net::new(3);
+        net.carry();
+        if lost {
+            net.disconnect(A, B);
+            net.air.cut.clear();
+        } else {
+            net.with(A, |s, w| s.on_local(Event::Hotkey, Instant::now(), w));
+            net.settle();
+        }
+        net.button(A, false, 0);
+        net.cross();
+        net.button(A, true, 0);
+        net.settle();
+        assert_eq!(net.held(B), 1);
+        net.button(A, false, 0);
+        net.settle();
+        assert_eq!(net.held(B), 0, "the button stays held");
+    }
+}
+
+#[test]
+fn files_from_another_device_than_the_one_they_are_on_are_not_dropped() {
+    let mut net = Net::new(3);
+    net.carry();
+    net.files(B, C, 1);
+    assert!(net.drag(B).is_empty());
+    net.files(B, A, 1);
+    assert_eq!(net.drag(B).len(), 1);
+}
+
+/// A takes files off B, which it controls, and brings them home.
+fn fetched() -> Net {
+    let mut net = Net::new(3);
+    net.cross();
+    net.button(A, true, 0);
+    net.push(A, 999., 400., -500., 0.);
+    net.settle();
+    net.drag(B);
+    net.bodies[B].buttons.clear();
+    net.with(B, |s, w| s.on_drag_taken(true, w));
+    net.settle();
+    assert_eq!(net.drag(B), ["haul a 1"]);
+    net
+}
+
+#[test]
+fn files_go_on_and_back_as_long_as_they_are_carried() {
+    let mut net = fetched();
+    // Back to where they are, and from there to a third device.
+    net.push(A, 999., 400., 11., 0.);
+    net.settle();
+    assert_eq!(net.drag(B), ["start 10 400 true"]);
+    net.started(B);
+    net.push(A, 999., 400., 1500., 0.);
+    net.settle();
+    assert_eq!(net.drag(B), ["cancel", "haul c 3"]);
+}
+
+#[test]
+fn files_do_not_go_on_after_escape() {
+    for begun in [false, true] {
+        let mut net = Net::new(3);
+        net.carry();
+        if begun {
+            net.files(B, A, 1);
+            net.started(B);
+        }
+        net.key(A, "Esc", true, 0);
+        net.key(A, "Esc", false, 0);
+        net.push(A, 999., 400., -200., 0.);
+        net.settle();
+        assert!(net.drag(A).is_empty(), "begun: {begun}");
+        // Once the button is let go, the pointer crosses as ever.
+        net.button(A, false, 0);
+        net.push(A, 999., 400., -200., 0.);
+        net.settle();
+        assert_eq!((net.role(A), net.held(B)), (Idle, 0));
+        assert!(net.drag(A).is_empty());
+    }
+}
+
+#[test]
+fn files_go_nowhere_once_they_are_not_carried_any_more() {
+    let haul = |session| Frame::Drag { session, step: DragStep::Haul, device: "c".into() };
+    let mut net = fetched();
+    net.give(B, A, haul(1));
+    assert!(net.drag(B).is_empty(), "the same session asks twice");
+    net.give(B, A, haul(2));
+    assert!(net.drag(B).is_empty(), "nobody claimed that session");
+    net.button(A, false, 0);
+    for _ in 0..2 {
+        net.cross();
+        net.push(A, 999., 400., -500., 0.);
+        net.settle();
+    }
+    net.give(B, A, haul(3));
+    assert!(net.drag(B).is_empty(), "another drag, or none, was between");
+}
+
+#[test]
+fn a_release_that_overtakes_the_answer_keeps_the_pointer_here() {
+    let mut net = Net::new(3);
+    net.bodies[A].gate.set_drags(true);
+    net.button(A, true, 0);
+    net.push(A, 999., 400., 11., 0.);
+    // The hook knows of it, and the session does not yet.
+    net.bodies[A].gate.button(1, false, 0);
+    net.with(A, |s, w| s.on_drag_taken(true, w));
+    assert_eq!(net.role(A), Idle);
+    assert!(net.bodies[A].gate.held_away().1.is_empty());
+}
+
+#[test]
+fn files_that_will_not_come_are_not_waited_for() {
+    let mut net = Net::new(3);
+    net.carry();
+    let lost = |net: &mut Net, from, session| {
+        let mut waited = false;
+        net.with(B, |s, _| waited = s.on_files_lost(from, session));
+        waited
+    };
+    assert!(!lost(&mut net, "c", 1) && !lost(&mut net, "a", 2));
+    assert!(lost(&mut net, "a", 1));
+    net.files(B, A, 1);
+    net.button(A, false, 0);
+    net.settle();
+    assert!(net.drag(B).is_empty() && net.held(B) == 0);
+}
+
+#[test]
+fn a_push_with_the_button_held_says_nothing_of_a_block() {
+    let mut net = Net::new(3);
+    net.bodies[A].gate.set_drags(true);
+    net.bodies[A].why = Some("locked");
+    net.button(A, true, 0);
+    net.push(A, 999., 400., 11., 0.);
+    assert!(net.drag(A).is_empty() && net.sessions[A].notice().is_none());
+    net.button(A, false, 0);
+    net.push(A, 999., 400., 11., 0.);
+    assert_eq!(net.sessions[A].notice(), Some("locked"));
+}
+
+#[test]
+fn files_dropped_where_they_were_go_nowhere_after() {
+    let mut net = fetched();
+    net.push(A, 999., 400., 11., 0.);
+    net.settle();
+    net.started(B);
+    net.button(A, false, 0);
+    net.settle();
+    net.drag(B);
+    let haul = Frame::Drag { session: 2, step: DragStep::Haul, device: "c".into() };
+    net.give(B, A, haul);
+    assert!(net.drag(B).is_empty());
 }

@@ -82,6 +82,8 @@ pub struct Config {
     /// The last known screens of each device, to draw it while it is away.
     pub screens: BTreeMap<String, Vec<Monitor>>,
     pub clipboard: bool,
+    /// Files can be dragged across, if copied ones may go too.
+    pub drag: bool,
     pub shortcuts: bool,
     /// The pointer stays on this device, as for a game.
     pub locked: bool,
@@ -97,6 +99,7 @@ impl Default for Config {
             revised_by: String::new(),
             screens: BTreeMap::new(),
             clipboard: true,
+            drag: false,
             shortcuts: true,
             locked: false,
             terminals: Vec::new(),
@@ -132,6 +135,7 @@ impl Config {
                 })
                 .collect(),
             clipboard: raw["clipboard"].as_bool().unwrap_or(new.clipboard),
+            drag: raw["drag"].as_bool().unwrap_or(new.drag),
             shortcuts: raw["shortcuts"].as_bool().unwrap_or(new.shortcuts),
             locked: raw["locked"].as_bool().unwrap_or(new.locked),
             terminals: terminals.filter_map(Value::as_str).map(str::to_owned).collect(),
@@ -151,6 +155,7 @@ impl Config {
                 "revised_by": self.revised_by,
                 "screens": screens.collect::<serde_json::Map<_, _>>(),
                 "clipboard": self.clipboard,
+                "drag": self.drag,
                 "shortcuts": self.shortcuts,
                 "locked": self.locked,
                 "terminals": self.terminals,

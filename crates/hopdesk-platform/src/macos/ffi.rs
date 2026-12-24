@@ -63,6 +63,7 @@ pub const COMMAND_FLAG: u64 = 0x10_0000;
 pub const NUMERIC_PAD: u64 = 0x20_0000;
 pub const FN_FLAG: u64 = 0x80_0000;
 
+pub const SESSION_STATE: i32 = 0;
 pub const HID_STATE: i32 = 1;
 pub const HID_TAP: u32 = 0;
 pub const SESSION_TAP: u32 = 1;
@@ -105,6 +106,7 @@ unsafe extern "C-unwind" {
         length: *mut c_ulong,
         text: *mut u16,
     );
+    pub fn CGEventCreate(source: Ref) -> Ref;
     pub fn CGEventPost(tap: u32, event: Ref);
     pub fn CGEventSourceCreate(state: i32) -> Ref;
     pub fn CGEventSourceSetUserData(source: Ref, data: i64);

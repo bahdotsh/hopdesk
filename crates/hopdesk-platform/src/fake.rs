@@ -4,13 +4,14 @@
 //! shown on the settings page as a pretend screen.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
 use hopdesk_core::keymap::{is_modifier, name_of, named};
 use hopdesk_core::layout::Monitor;
 use hopdesk_core::wire::Os;
 
-use crate::{lock, Clip, Clipboard, Inject, Platform, Shell};
+use crate::{lock, Clip, Clipboard, Dragging, Inject, May, Platform, Shell, Step, Taken};
 
 const KEEP: usize = 400;
 
@@ -33,6 +34,9 @@ pub struct Seen {
     pub scrolled: (i32, i32),
     /// What was typed.
     pub screen: String,
+    /// The files that hang on the pointer, and those that were dropped.
+    pub dragged: Vec<PathBuf>,
+    pub dropped: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -46,6 +50,8 @@ struct State {
     secure: Option<String>,
     stopped: bool,
     broken: bool,
+    /// No drag begins; whether the answer is kept.
+    no_drags: Option<bool>,
 }
 
 pub struct Fake {
@@ -83,6 +89,17 @@ impl Fake {
 
     pub fn set_app(&self, app: &str) {
         lock(&self.state.0).app = app.to_owned();
+    }
+
+    /// What a person who drags files here has on the pointer.
+    pub fn drag(&self, files: Vec<PathBuf>) {
+        lock(&self.state.0).seen.dragged = files;
+    }
+
+    /// From now on no drag begins here, and nobody is told: the answer is
+    /// dropped or, when `silent`, kept for ever.
+    pub fn break_drags(&self, silent: bool) {
+        lock(&self.state.0).no_drags = Some(silent);
     }
 
     /// Makes the next typed text panic, to see what the app does then.
@@ -144,6 +161,9 @@ impl Inject for FakeInject {
             state.seen.buttons.insert(button);
         } else {
             state.seen.buttons.remove(&button);
+            if button == 1 && !state.seen.dragged.is_empty() {
+                state.seen.dropped = std::mem::take(&mut state.seen.dragged);
+            }
         }
         state.note(Did::Button(button, down));
     }
@@ -261,6 +281,39 @@ impl Platform for Fake {
 
     fn clipboard(&self) -> Arc<dyn Clipboard> {
         self.board.clone()
+    }
+
+    fn can_drag(&self) -> bool {
+        true
+    }
+
+    fn take_drag(&self, may: May, done: Taken) {
+        let files = lock(&self.state.0).seen.dragged.clone();
+        if files.is_empty() || !may(&files) {
+            return done(None);
+        }
+        lock(&self.state.0).seen.dragged.clear();
+        done(Some(files));
+    }
+
+    fn cancel_drag(&self, done: Box<dyn FnOnce() + Send>) {
+        lock(&self.state.0).seen.dragged.clear();
+        done();
+    }
+
+    fn start_drag(&self, files: Vec<PathBuf>, _at: (i32, i32), _own: bool, step: Step) {
+        match lock(&self.state.0).no_drags {
+            Some(true) => return std::mem::forget(step),
+            Some(false) => return,
+            None => {}
+        }
+        step(Dragging::Press);
+        lock(&self.state.0).seen.dragged = files;
+        step(Dragging::Began);
+    }
+
+    fn pointer(&self) -> (i32, i32) {
+        lock(&self.state.0).seen.pointer
     }
 
     fn hurry(&self) {}

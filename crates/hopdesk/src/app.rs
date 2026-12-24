@@ -25,7 +25,7 @@ use hopdesk_platform::{Clip, Clipboard, Platform, Shell};
 use qrcode::{Color, EcLevel, QrCode};
 use serde_json::{json, Value};
 
-use crate::clips::{self, Clips, Job, Moving};
+use crate::clips::{self, Able, Clips, Job, Moving};
 use crate::config::{make_private_dir, valid_places, Config};
 use crate::input::{Do, Input, Keys, Live, Note, Seat, Start, LOCKED};
 use crate::{lock, os};
@@ -151,6 +151,7 @@ impl App {
             link_result: None,
         };
         let notes = todo.clone();
+        let able = Able::default();
         let input = Input::start(
             seat,
             Start {
@@ -159,6 +160,7 @@ impl App {
                 name: name.clone(),
                 monitors: state.monitors.clone(),
                 keys: keys(&state.config),
+                able: able.clone(),
                 gate,
                 platform: platform.clone(),
                 signals: node.signaller(),
@@ -194,6 +196,15 @@ impl App {
             app.root.join("received"),
         );
         sync.moving = app.moving.clone();
+        sync.able = able;
+        let told = app.clone();
+        sync.dropped = Box::new(move |peer, session, files| {
+            told.input.ask(Do::Files(peer.to_owned(), session, files));
+        });
+        let told = app.clone();
+        sync.lost = Box::new(move |peer, session| {
+            told.input.ask(Do::FilesLost(peer.to_owned(), session));
+        });
         let working = app.clone();
         let spawn = |name: &str, work: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new().name(name.into()).spawn(work)
@@ -453,6 +464,13 @@ impl App {
                     let _ = self.clips.send(Job::Offer(to));
                 }
             }
+            Note::Haul(to, session, files) => {
+                let _ = self.clips.send(Job::Haul(to, session, files));
+            }
+            Note::Keep(files) => {
+                let _ = self.clips.send(Job::Keep(files));
+            }
+            Note::Stays(why) => *lock(&self.moving) = Some(why),
             Note::Failed => {
                 let _ = self.failed.set(());
                 self.platform.quit();
@@ -574,6 +592,7 @@ impl App {
         let config = &mut state.config;
         for (name, setting) in [
             ("clipboard", &mut config.clipboard),
+            ("drag", &mut config.drag),
             ("shortcuts", &mut config.shortcuts),
             ("locked", &mut config.locked),
         ] {
@@ -599,6 +618,27 @@ impl App {
         self.platform.ask_permission();
     }
 
+    pub fn ask_files_permission(&self) {
+        self.platform.ask_files_permission();
+    }
+
+    /// What the user must allow before copied files can go, when that stopped
+    /// the last ones.
+    fn files_barred(&self) -> Option<String> {
+        let Some(Moving::Barred(folder)) = *lock(&self.moving) else { return None };
+        let place = folder.map_or("those files".into(), |name| format!("your {name} folder"));
+        Some(match self.platform.files_app().filter(|_| folder.is_some()) {
+            Some(app) => format!(
+                "macOS does not let {app} read {place}, so the files stayed here. Allow it under \
+                 System Settings > Privacy & Security > Files & Folders > {app}, then copy or \
+                 drag them again."
+            ),
+            None => {
+                format!("The system does not let hopdesk read {place}, so the files stayed here.")
+            }
+        })
+    }
+
     /// Takes as long as the test does.
     pub fn speedtest(&self, address: &str, seconds: f64) -> Result<Value, String> {
         let length = Duration::from_secs_f64(seconds.clamp(1.0, 60.0));
@@ -617,6 +657,7 @@ impl App {
 
     pub fn state(&self) -> Value {
         let (me, live, status) = (self.node.address(), self.input.live(), self.status_line());
+        let barred = self.files_barred();
         let mut state = lock(&self.state);
         state.code.take_if(|(_, until)| *until < SystemTime::now());
         let state = &*state;
@@ -672,6 +713,7 @@ impl App {
             "notice": live.notice,
             "status": status,
             "permission": state.permission,
+            "files_barred": barred,
             "nearby": live.near.len(),
             "code": code,
             "link_result": result,
@@ -679,6 +721,7 @@ impl App {
             "desk": screens,
             "settings": {
                 "clipboard": state.config.clipboard,
+                "drag": state.config.drag,
                 "shortcuts": state.config.shortcuts,
                 "locked": state.config.locked,
                 "terminals": state.config.terminals,
@@ -727,7 +770,12 @@ fn placed_desk(me: &str, state: &State, linked: &[Device], away: bool) -> Desk {
 }
 
 fn keys(config: &Config) -> Keys {
-    Keys { shortcuts: config.shortcuts, terminals: config.terminals.clone(), locked: config.locked }
+    Keys {
+        shortcuts: config.shortcuts,
+        terminals: config.terminals.clone(),
+        locked: config.locked,
+        files: config.clipboard && config.drag,
+    }
 }
 
 fn places_body(config: &Config) -> Option<Value> {
@@ -826,8 +874,13 @@ impl App {
             Moving::From(peer, n, done) => {
                 format!("Copying {} from {}: {done}%", files(n), self.device_name(&state, &peer))
             }
-            Moving::TooMuch => "The copied files are more than 1 GB and stay here".into(),
-            Moving::Failed => "The copied files did not get across".into(),
+            Moving::TooMuch => "The files are more than 1 GB and stay here".into(),
+            Moving::Failed => "The files did not get across".into(),
+            Moving::Barred(folder) => {
+                let place = folder.map_or("those files".into(), |f| format!("your {f} folder"));
+                format!("hopdesk may not read {place}: open Settings")
+            }
+            Moving::Kept => "The files were not dropped. Paste them where you want them".into(),
         })
     }
 
