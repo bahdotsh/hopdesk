@@ -297,7 +297,7 @@ class MainActivity : Activity() {
         list.addView(View(this).apply { setBackgroundColor(look.line) }, look.below(28).apply { height = dp(1) })
         list.addView(clipboardRow(), look.below(28))
         val clipboard = Switch(this).apply {
-            text = "Copied text and pictures go along"
+            text = "What is copied goes along"
             textSize = 16f
             setTextColor(look.ink)
             minimumHeight = dp(48)

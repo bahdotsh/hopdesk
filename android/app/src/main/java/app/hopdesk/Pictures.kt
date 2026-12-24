@@ -80,13 +80,7 @@ class Pictures : ContentProvider() {
         }
 
         /** As [only], but the last one used stays too: it may still be pasted. */
-        fun tidy(context: Context, names: Set<String>) = stale(folder(context), names).forEach { it.delete() }
-
-        fun stale(folder: File, names: Set<String>): List<File> {
-            val files = folder.listFiles().orEmpty()
-            val last = files.maxByOrNull { it.lastModified() }
-            return files.filter { it != last && it.name !in names }
-        }
+        fun tidy(context: Context, names: Set<String>) = Shelf.stale(folder(context), names).forEach { it.delete() }
 
         fun address(name: String): Uri =
             Uri.Builder().scheme("content").authority(AUTHORITY).appendPath(name).build()

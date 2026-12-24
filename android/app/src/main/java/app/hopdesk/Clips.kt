@@ -6,8 +6,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.text.format.DateUtils
+import android.text.format.Formatter
 import android.util.Log
 import android.util.LruCache
 import android.view.Gravity
@@ -30,6 +33,7 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
     /** Another app may be slow to hand over what it copied. */
     private val work = Executors.newSingleThreadExecutor()
     private val opening = Executors.newSingleThreadExecutor()
+    private val saving = Executors.newSingleThreadExecutor()
     private val opened = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 4).toInt()) {
         override fun sizeOf(name: String, picture: Bitmap) = picture.byteCount
     }
@@ -86,6 +90,7 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
         inFront = false
         work.shutdown()
         opening.shutdown()
+        saving.shutdown()
         super.onDetachedFromWindow()
     }
 
@@ -139,8 +144,8 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
         clear.visibility = if (seen.clips.isEmpty()) INVISIBLE else VISIBLE
         val hidden = when (seen.now) {
             Shelf.Now.SECRET -> "A secret, such as a password, is on the clipboard. It is not shown or sent."
-            Shelf.Now.UNREAD -> "The picture on the clipboard is too large, or could not be read, so it is not shown or sent."
-            Shelf.Now.OTHER -> "What is on the clipboard is neither text nor a picture, so it is not shown or sent."
+            Shelf.Now.UNREAD -> "What is on the clipboard is too large, or could not be read, so it is not shown or sent."
+            Shelf.Now.OTHER -> "What is on the clipboard is not text, a picture or a file, so it is not shown or sent."
             else -> null
         }
         if (seen.clips.isEmpty() && hidden == null) return drawEmpty()
@@ -165,7 +170,7 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
             typeface = look.medium
             gravity = Gravity.CENTER
         }, look.below(16))
-        val how = "What you copy here comes up when you open this page. A copy from a computer comes when you leave that computer."
+        val how = "What you copy here comes up when you open this page. A copy from a computer comes when you leave that computer.\n\nFor a file, choose “Copy to clipboard” in the phone’s file manager: a plain “Copy” may stay in there."
         list.addView(look.text(how, 15f, look.soft).apply { gravity = Gravity.CENTER }, look.below(6))
     }
 
@@ -183,14 +188,17 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
         if (current) about.typeface = look.medium
         top.addView(about, LayoutParams(0, WRAP_CONTENT, 1f))
         val mark = if (current) Mark.Shape.DONE else Mark.Shape.COPY
-        top.addView(Mark(context, look, mark, if (current) look.accent else look.soft), look.dp(20), look.dp(20))
+        val fits = clip !is Clip.Files || clip.fits
+        if (fits) top.addView(Mark(context, look, mark, if (current) look.accent else look.soft), look.dp(20), look.dp(20))
         card.addView(top)
         // Inside the page's sides and the card's own.
         val wide = width - 2 * look.dp(24) - 2 * look.dp(16)
         when (clip) {
             is Clip.Text -> addText(card, clip, wide)
             is Clip.Picture -> card.addView(picture(clip, wide), look.below(10))
+            is Clip.Files -> addFiles(card, clip)
         }
+        if (!fits) return card
         card.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             onBoard("This could not be copied.") { board.copy(clip) }
@@ -221,6 +229,53 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, look.dp(18), 0)
         }, LayoutParams(WRAP_CONTENT, look.dp(48)))
+    }
+
+    private fun addFiles(card: LinearLayout, clip: Clip.Files) {
+        val row = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+        row.addView(Mark(context, look, Mark.Shape.FILE, look.ink), look.dp(28), look.dp(28))
+        val about = look.column()
+        val more = clip.tops.size - 1
+        about.addView(look.text(clip.tops[0] + if (more > 0) " and $more more" else "", 16f).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+        })
+        val size = Formatter.formatShortFileSize(context, clip.size)
+        about.addView(look.text(if (clip.count == 1) size else "${clip.count} files · $size", 13f, look.soft))
+        if (!clip.fits) {
+            val why = if (clip.count == 0) "An empty folder cannot go on the phone’s clipboard." else "Too many files for the phone’s clipboard."
+            about.addView(look.text(why, 13f, look.soft))
+        }
+        row.addView(about, LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = look.dp(12) })
+        card.addView(row, look.below(10))
+        if (clip.count == 0) return
+        card.setPadding(card.paddingLeft, card.paddingTop, card.paddingRight, 0)
+        val acts = LinearLayout(context)
+        fun act(label: String, does: () -> Unit) = acts.addView(look.button(label, act = does).apply {
+            textSize = 14f
+            setTextColor(look.accent)
+            setPadding(0, 0, look.dp(24), 0)
+        }, WRAP_CONTENT, look.dp(48))
+        if (Files.canSave) act("Save to Downloads") { save(clip) }
+        if (clip.fits) act("Share") { Files.share(context, clip.id) }
+        card.addView(acts)
+    }
+
+    /** Goes on when the user leaves this page, and then still says how it went. */
+    private fun save(clip: Clip.Files) {
+        val app = context.applicationContext
+        fun say(what: String) = Handler(Looper.getMainLooper()).post { Toast.makeText(app, what, Toast.LENGTH_SHORT).show() }
+        if (saving.isShutdown) return
+        say("Saving…")
+        saving.execute {
+            try {
+                Files.save(app, clip.id)
+                say("Saved to Downloads")
+            } catch (e: Exception) {
+                Log.i("hopdesk", "copied files were not saved: ${e.javaClass.simpleName}")
+                say("This could not be saved.")
+            }
+        }
     }
 
     /** Whole, and in a place of the right height before it is opened. */

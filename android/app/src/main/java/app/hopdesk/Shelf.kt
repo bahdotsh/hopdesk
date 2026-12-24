@@ -1,5 +1,6 @@
 package app.hopdesk
 
+import java.io.File
 import java.util.concurrent.CopyOnWriteArraySet
 
 /** One thing that was copied: whether a computer sent it, and when it came. */
@@ -19,11 +20,22 @@ sealed class Clip(val away: Boolean, val at: Long) {
     ) : Clip(away, at) {
         override fun same(other: Clip) = other is Picture && other.print == print
     }
+
+    /** Their folder has this id in that of [app.hopdesk.Files]: `tops` lie in it, `count` files in all. */
+    class Files(
+        val id: String, val tops: List<String>, val count: Int,
+        override val size: Long, away: Boolean, at: Long,
+    ) : Clip(away, at) {
+        override fun same(other: Clip) = other is Files && other.id == id
+
+        /** Whether a clipboard can hold them. A folder with nothing in it has no address. */
+        val fits get() = count in 1..app.hopdesk.Files.MOST_LISTED
+    }
 }
 
 /**
  * What was copied lately, the newest first. Only for as long as the app runs:
- * none of it is written down, but for the pictures, whose files go with it.
+ * none of it is written down, but for pictures and files, which go with it.
  */
 class Shelf {
     /** What the phone's clipboard holds: one of these, or something not shown. */
@@ -40,12 +52,17 @@ class Shelf {
     fun watch(changed: () -> Unit) = heard.add(changed)
     fun unwatch(changed: () -> Unit) = heard.remove(changed)
 
-    /** This was just copied. Again, if it is here already, and then it moves up. */
+    /**
+     * This was just copied. Again, if it is here already, and then it moves up.
+     * If it is not `held`, the clipboard has no room for it and is as it was,
+     * so what it does hold stays here too: a paste still needs it.
+     */
     @Synchronized
-    fun put(clip: Clip) {
+    fun put(clip: Clip, held: Boolean = true) {
         val was = seen
         if (was.current?.same(clip) == true) return
-        set(kept(listOf(clip) + was.clips.filterNot { it.same(clip) }), clip, Now.LISTED)
+        val clips = kept(listOf(clip) + was.clips.filterNot { it.same(clip) }, was.current.takeUnless { held })
+        if (held) set(clips, clip, Now.LISTED) else set(clips, was.current, was.now)
     }
 
     /** One of these is on the clipboard again. It stays where the user sees it. */
@@ -74,14 +91,26 @@ class Shelf {
         const val MOST = 20
         const val MOST_TEXT = 16L * 1024 * 1024
         const val MOST_PICTURES = 96L * 1024 * 1024
+        const val MOST_FILES = Files.MOST
 
-        /** Without the oldest that are too much. The newest stays, however large. */
-        fun kept(clips: List<Clip>): List<Clip> {
-            var (text, pictures) = 0L to 0L
-            return clips.take(MOST).filterIndexed { i, clip ->
-                if (clip is Clip.Text) text += clip.size else pictures += clip.size
-                i == 0 || if (clip is Clip.Text) text <= MOST_TEXT else pictures <= MOST_PICTURES
+        /** Without the oldest that are too much. The newest stays, however large, and so does the one `held`. */
+        fun kept(clips: List<Clip>, held: Clip? = null): List<Clip> {
+            var (text, pictures, files) = Triple(0L, 0L, 0L)
+            return clips.filterIndexed { i, clip ->
+                val fits = when (clip) {
+                    is Clip.Text -> { text += clip.size; text <= MOST_TEXT }
+                    is Clip.Picture -> { pictures += clip.size; pictures <= MOST_PICTURES }
+                    is Clip.Files -> { files += clip.size; files <= MOST_FILES }
+                }
+                i == 0 || clip === held || (fits && i < MOST)
             }
+        }
+
+        /** What in a folder can go when the app starts: the last one used may still be pasted. */
+        fun stale(folder: File, names: Set<String>): List<File> {
+            val all = folder.listFiles().orEmpty()
+            val last = all.maxByOrNull { it.lastModified() }
+            return all.filter { it != last && it.name !in names }
         }
     }
 }

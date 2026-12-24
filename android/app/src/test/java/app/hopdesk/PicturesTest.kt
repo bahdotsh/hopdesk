@@ -24,13 +24,13 @@ class PicturesTest {
     fun onlyTheLastPictureOutlivesTheApp() {
         val folder = File.createTempFile("pictures", "").apply { delete(); mkdirs() }
         try {
-            assertEquals(emptyList<File>(), Pictures.stale(folder, emptySet()))
+            assertEquals(emptyList<File>(), Shelf.stale(folder, emptySet()))
             val (a, b, c) = listOf("a", "b", "c").map { File(folder, it).apply { writeText(it) } }
             a.setLastModified(3_000_000)
             b.setLastModified(1_000_000)
             c.setLastModified(2_000_000)
-            assertEquals(setOf(b, c), Pictures.stale(folder, emptySet()).toSet())
-            assertEquals(listOf(c), Pictures.stale(folder, setOf("b")))
+            assertEquals(setOf(b, c), Shelf.stale(folder, emptySet()).toSet())
+            assertEquals(listOf(c), Shelf.stale(folder, setOf("b")))
         } finally {
             folder.deleteRecursively()
         }

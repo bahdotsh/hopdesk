@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 /// How much is copied to another device, which happens each time the pointer
-/// goes there with new files on the clipboard.
+/// goes there with new files on the clipboard. The phone app has it too, as
+/// `Files.MOST`.
 pub const MOST: u64 = 1024 * 1024 * 1024;
 const MOST_ENTRIES: usize = 10_000;
 const MOST_HEADER: usize = 4096;
