@@ -57,8 +57,6 @@ class Pictures : ContentProvider() {
         private const val MOST = 24 * 1024 * 1024
         /** In pixels. A larger one is made smaller, or it might not fit in memory. */
         private const val LARGEST = 12_000_000
-        /** The same, for one that is only looked at. */
-        private const val SEEN = 2_000_000
         private val START = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
 
         private fun folder(context: Context) = File(context.cacheDir, "pictures")
@@ -75,6 +73,20 @@ class Pictures : ContentProvider() {
         /** Deletes all but these. */
         fun only(context: Context, names: Set<String>) =
             folder(context).listFiles().orEmpty().filter { it.name !in names }.forEach { it.delete() }
+
+        /** The newest file is the one that was put on the clipboard last. */
+        fun used(context: Context, name: String) {
+            File(folder(context), name).setLastModified(System.currentTimeMillis())
+        }
+
+        /** As [only], but the last one used stays too: it may still be pasted. */
+        fun tidy(context: Context, names: Set<String>) = stale(folder(context), names).forEach { it.delete() }
+
+        fun stale(folder: File, names: Set<String>): List<File> {
+            val files = folder.listFiles().orEmpty()
+            val last = files.maxByOrNull { it.lastModified() }
+            return files.filter { it != last && it.name !in names }
+        }
 
         fun address(name: String): Uri =
             Uri.Builder().scheme("content").authority(AUTHORITY).appendPath(name).build()
@@ -94,8 +106,21 @@ class Pictures : ContentProvider() {
             return out.toByteArray().takeIf { it.size <= MOST }
         }
 
-        /** The picture at an address, small enough to show. */
-        fun preview(from: ContentResolver, uri: Uri): Bitmap? = decode(from, uri, SEEN)
+        /** The picture at an address, no larger than the place it is shown in. */
+        fun preview(from: ContentResolver, uri: Uri, wide: Int, high: Int): Bitmap? {
+            if (Build.VERSION.SDK_INT < 28) return decode(from, uri, wide * high)
+            return ImageDecoder.decodeBitmap(ImageDecoder.createSource(from, uri)) { it, about, _ ->
+                it.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val (w, h) = fit(about.size.width, about.size.height, wide, high)
+                it.setTargetSize(w, h)
+            }
+        }
+
+        /** The size of a picture that is shown whole in a place, and never made larger. */
+        fun fit(width: Int, height: Int, wide: Int, high: Int): Pair<Int, Int> {
+            val by = minOf(1.0, wide.toDouble() / width, high.toDouble() / height)
+            return (width * by).toInt().coerceAtLeast(1) to (height * by).toInt().coerceAtLeast(1)
+        }
 
         private fun decode(from: ContentResolver, uri: Uri, most: Int = LARGEST): Bitmap? {
             if (Build.VERSION.SDK_INT >= 28) {

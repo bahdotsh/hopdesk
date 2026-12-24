@@ -15,12 +15,9 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.Executors
 
@@ -33,16 +30,21 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
     /** Another app may be slow to hand over what it copied. */
     private val work = Executors.newSingleThreadExecutor()
     private val opening = Executors.newSingleThreadExecutor()
-    private val opened = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 8).toInt()) {
+    private val opened = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 4).toInt()) {
         override fun sizeOf(name: String, picture: Bitmap) = picture.byteCount
     }
     private val heard = ClipboardManager.OnPrimaryClipChangedListener { if (hasWindowFocus()) find() }
 
     /** The long ones that are shown whole. */
     private val whole = mutableSetOf<Clip>()
-    private val list = column().apply { setPadding(look.dp(24), look.dp(4), look.dp(24), look.dp(28)) }
-    private val clear = button("Clear", look.ink) { askClear() }
+    private val list = look.column().apply { setPadding(look.dp(24), look.dp(4), look.dp(24), look.dp(28)) }
+    private val clear = look.button("Clear") { askClear() }
     private var drawnFor = 0
+    private val redraw: () -> Unit = { post(::draw) }
+
+    /** As [hasWindowFocus], for the thread that reads the clipboard. */
+    @Volatile
+    private var inFront = false
 
     init {
         orientation = VERTICAL
@@ -56,10 +58,10 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
             background = look.pressed(null, 14)
             contentDescription = "Back"
             setOnClickListener { back() }
-            asButton()
+            look.asButton(this)
         }
         top.addView(arrow, look.dp(48), look.dp(48))
-        val title = text("Clipboard", 24f, look.ink).apply { typeface = look.medium }
+        val title = look.text("Clipboard", 24f, look.ink).apply { typeface = look.medium }
         top.addView(title, LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = look.dp(4) })
         top.addView(clear)
         addView(top)
@@ -71,14 +73,17 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        shelf.changed = { post(::draw) }
+        shelf.watch(redraw)
+        redraw()
         board.watch(heard)
-        if (hasWindowFocus()) find()
+        inFront = hasWindowFocus()
+        if (inFront) find()
     }
 
     override fun onDetachedFromWindow() {
         board.unwatch(heard)
-        shelf.changed = null
+        shelf.unwatch(redraw)
+        inFront = false
         work.shutdown()
         opening.shutdown()
         super.onDetachedFromWindow()
@@ -87,6 +92,7 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
     /** Only the app in front may read the clipboard. */
     override fun onWindowFocusChanged(has: Boolean) {
         super.onWindowFocusChanged(has)
+        inFront = has
         if (has) find()
     }
 
@@ -101,7 +107,7 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
         post(::draw)
     }
 
-    private fun find() = onBoard("The clipboard could not be read.") { board.look() }
+    private fun find() = onBoard("The clipboard could not be read.") { board.look { inFront } }
 
     private fun onBoard(orElse: String, act: () -> Unit) {
         if (work.isShutdown) return
@@ -133,44 +139,45 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
         clear.visibility = if (seen.clips.isEmpty()) INVISIBLE else VISIBLE
         val hidden = when (seen.now) {
             Shelf.Now.SECRET -> "A secret, such as a password, is on the clipboard. It is not shown or sent."
+            Shelf.Now.UNREAD -> "The picture on the clipboard is too large, or could not be read, so it is not shown or sent."
             Shelf.Now.OTHER -> "What is on the clipboard is neither text nor a picture, so it is not shown or sent."
             else -> null
         }
         if (seen.clips.isEmpty() && hidden == null) return drawEmpty()
-        if (seen.clips.isNotEmpty()) list.addView(text("Tap one to copy it.", 15f, look.soft), below(0))
+        if (seen.clips.isNotEmpty()) list.addView(look.text("Tap one to copy it.", 15f, look.soft), look.below(0))
         if (hidden != null) {
-            list.addView(text(hidden, 15f, look.soft).apply {
+            list.addView(look.text(hidden, 15f, look.soft).apply {
                 background = look.plate(0, look.line, 16)
                 setPadding(look.dp(16), look.dp(14), look.dp(16), look.dp(14))
-            }, below(16))
+            }, look.below(16))
         }
-        seen.clips.forEachIndexed { i, clip -> list.addView(card(clip, clip === seen.current), below(if (i == 0) 16 else 10)) }
+        seen.clips.forEachIndexed { i, clip -> list.addView(card(clip, clip === seen.current), look.below(if (i == 0) 16 else 10)) }
         if (seen.clips.isNotEmpty()) {
-            val note = text("This list is gone when hopdesk closes.", 13f, look.soft).apply { gravity = Gravity.CENTER }
-            list.addView(note, below(20))
+            val note = look.text(NOTE, 13f, look.soft).apply { gravity = Gravity.CENTER }
+            list.addView(note, look.below(20))
         }
     }
 
     private fun drawEmpty() {
         list.gravity = Gravity.CENTER
         list.addView(Mark(context, look, Mark.Shape.BOARD, look.soft), look.dp(56), look.dp(56))
-        list.addView(text("Nothing copied yet", 18f, look.ink).apply {
+        list.addView(look.text("Nothing copied yet", 18f, look.ink).apply {
             typeface = look.medium
             gravity = Gravity.CENTER
-        }, below(16))
+        }, look.below(16))
         val how = "What you copy here comes up when you open this page. A copy from a computer comes when you leave that computer."
-        list.addView(text(how, 15f, look.soft).apply { gravity = Gravity.CENTER }, below(6))
+        list.addView(look.text(how, 15f, look.soft).apply { gravity = Gravity.CENTER }, look.below(6))
     }
 
     private fun card(clip: Clip, current: Boolean): View {
-        val card = column().apply {
+        val card = look.column().apply {
             val edge = if (current) look.accent else look.line
             background = look.pressed(look.plate(look.panel, edge, 16, if (current) 1.5f else 1f), 16)
             setPadding(look.dp(16), look.dp(12), look.dp(16), look.dp(16))
         }
         val from = if (clip.away) "From a computer" else "From this phone"
         val top = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-        val about = text(if (current) "On the clipboard now" else "$from · ${ago(clip.at)}", 13f, if (current) look.accent else look.soft)
+        val about = look.text(if (current) "On the clipboard now" else "$from · ${ago(clip.at)}", 13f, if (current) look.accent else look.soft)
         about.maxLines = 1
         about.ellipsize = TextUtils.TruncateAt.END
         if (current) about.typeface = look.medium
@@ -182,13 +189,13 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
         val wide = width - 2 * look.dp(24) - 2 * look.dp(16)
         when (clip) {
             is Clip.Text -> addText(card, clip, wide)
-            is Clip.Picture -> card.addView(picture(clip, wide), below(10))
+            is Clip.Picture -> card.addView(picture(clip, wide), look.below(10))
         }
         card.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             onBoard("This could not be copied.") { board.copy(clip) }
         }
-        card.asButton(if (current) "Copy again" else "Copy")
+        look.asButton(card, if (current) "Copy again" else "Copy")
         return card
     }
 
@@ -197,19 +204,20 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
         val all = clip.text.trim('\n', '\r').trimEnd()
         val open = clip in whole
         val most = if (open) MOST_SEEN else GLANCE
-        val words = text(if (all.length > most) all.take(most) + "…" else all, 16f, look.ink)
+        val words = look.text(if (all.length > most) all.take(most) + "…" else all, 16f, look.ink)
         words.setLineSpacing(0f, 1.15f)
         words.measure(MeasureSpec.makeMeasureSpec(wide, MeasureSpec.EXACTLY), MeasureSpec.UNSPECIFIED)
         val long = all.length > GLANCE || words.lineCount > LINES + 1
         if (!open && long) words.maxLines = LINES
-        card.addView(words, below(8))
+        card.addView(words, look.below(8))
         if (!long) return
         card.setPadding(card.paddingLeft, card.paddingTop, card.paddingRight, 0)
-        card.addView(button(if (open) "Show less" else "Show all", look.accent) {
+        card.addView(look.button(if (open) "Show less" else "Show all") {
             if (!whole.remove(clip)) whole.add(clip)
             draw()
         }.apply {
             textSize = 14f
+            setTextColor(look.accent)
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, look.dp(18), 0)
         }, LayoutParams(WRAP_CONTENT, look.dp(48)))
@@ -227,16 +235,17 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
             minimumHeight = high.coerceIn(look.dp(56), look.dp(TALLEST))
             maxHeight = minimumHeight
         }
-        val known = opened.get(clip.name)
+        val place = "${clip.name} $wide" // turned, the phone has another
+        val known = opened.get(place)
         if (known != null) view.setImageBitmap(known) else if (!opening.isShutdown) opening.execute {
             val picture = try {
-                Pictures.preview(context.contentResolver, Pictures.address(clip.name))
+                Pictures.preview(context.contentResolver, Pictures.address(clip.name), wide, view.minimumHeight)
             } catch (e: Exception) {
                 Log.i("hopdesk", "a copied picture was not shown: ${e.javaClass.simpleName}")
                 null
             }
             if (picture != null) post {
-                opened.put(clip.name, picture)
+                opened.put(place, picture)
                 view.setImageBitmap(picture)
             }
         }
@@ -249,41 +258,9 @@ class Clips(context: Context, private val look: Look, private val board: Board, 
         return DateUtils.getRelativeTimeSpanString(at, now, DateUtils.MINUTE_IN_MILLIS).toString()
     }
 
-    // -- views --------------------------------------------------------------
-
-    private fun column() = LinearLayout(context).apply { orientation = VERTICAL }
-
-    private fun below(above: Int) = LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = look.dp(above) }
-
-    private fun text(what: String, size: Float, color: Int) = TextView(context).apply {
-        text = what
-        textSize = size
-        setTextColor(color)
-    }
-
-    private fun button(label: String, color: Int, act: () -> Unit) = text(label, 16f, color).apply {
-        typeface = look.medium
-        gravity = Gravity.CENTER
-        minimumHeight = look.dp(48)
-        setPadding(look.dp(14), 0, look.dp(14), 0)
-        background = look.pressed(null, 14)
-        setOnClickListener { act() }
-        asButton()
-    }
-
-    private fun View.asButton(does: String? = null) {
-        accessibilityDelegate = object : AccessibilityDelegate() {
-            override fun onInitializeAccessibilityNodeInfo(host: View, about: AccessibilityNodeInfo) {
-                super.onInitializeAccessibilityNodeInfo(host, about)
-                about.className = Button::class.java.name
-                val click = AccessibilityNodeInfo.ACTION_CLICK
-                if (does != null) about.addAction(AccessibilityNodeInfo.AccessibilityAction(click, does))
-            }
-        }
-    }
-
     private companion object {
         const val LINES = 5
+        const val NOTE = "This list is gone when hopdesk closes. A password is left out only if the app it came from marks it as secret."
 
         /** In characters: at first, and when all is asked for. */
         const val GLANCE = 1_000

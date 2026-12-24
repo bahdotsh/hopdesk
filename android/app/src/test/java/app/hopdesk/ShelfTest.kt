@@ -44,4 +44,39 @@ class ShelfTest {
         val kept = Shelf.kept(listOf(picture("a", large + 1), text("t"), picture("b", 1)))
         assertEquals(2, kept.size)
     }
+
+    @Test
+    fun tooMuchTextGoesAlsoWhenThereIsRoomForPictures() {
+        val half = "x".repeat((Shelf.MOST_TEXT / 4).toInt())
+        val kept = Shelf.kept(listOf(text(half + "a"), picture("p", 1), text(half + "b")))
+        assertEquals(2, kept.size)
+        assertEquals(1, Shelf.kept(listOf(text(half + half + half))).size)
+    }
+
+    @Test
+    fun oneThatIsGoneCannotBeUsed() {
+        shelf.put(text("a"))
+        val old = shelf.seen.clips[0]
+        shelf.clear()
+        shelf.use(old)
+        assertNull(shelf.seen.current)
+    }
+
+    @Test
+    fun theSamePictureIsThereOnce() {
+        listOf("p", "q", "p").forEach { shelf.put(picture(it, 1)) }
+        assertEquals(listOf("p", "q"), shelf.seen.clips.map { (it as Clip.Picture).print })
+    }
+
+    @Test
+    fun allWhoWatchAreTold() {
+        var (one, two) = 0 to 0
+        val first = { one++; Unit }
+        shelf.watch(first)
+        shelf.watch { two++ }
+        shelf.put(text("a"))
+        shelf.unwatch(first)
+        shelf.put(text("b"))
+        assertEquals(1 to 2, one to two)
+    }
 }

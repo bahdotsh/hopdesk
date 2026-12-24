@@ -1,5 +1,7 @@
 package app.hopdesk
 
+import java.util.concurrent.CopyOnWriteArraySet
+
 /** One thing that was copied: whether a computer sent it, and when it came. */
 sealed class Clip(val away: Boolean, val at: Long) {
     abstract val size: Long
@@ -25,7 +27,7 @@ sealed class Clip(val away: Boolean, val at: Long) {
  */
 class Shelf {
     /** What the phone's clipboard holds: one of these, or something not shown. */
-    enum class Now { EMPTY, LISTED, SECRET, OTHER }
+    enum class Now { EMPTY, LISTED, SECRET, UNREAD, OTHER }
     class Seen(val clips: List<Clip>, val current: Clip?, val now: Now)
 
     @Volatile
@@ -33,8 +35,10 @@ class Shelf {
         private set
 
     /** Told on the thread that changed it. */
-    @Volatile
-    var changed: (() -> Unit)? = null
+    private val heard = CopyOnWriteArraySet<() -> Unit>()
+
+    fun watch(changed: () -> Unit) = heard.add(changed)
+    fun unwatch(changed: () -> Unit) = heard.remove(changed)
 
     /** This was just copied. Again, if it is here already, and then it moves up. */
     @Synchronized
@@ -61,7 +65,7 @@ class Shelf {
 
     private fun set(clips: List<Clip>, current: Clip?, now: Now) {
         seen = Seen(clips, current, now)
-        changed?.invoke()
+        heard.forEach { it() }
     }
 
     companion object {

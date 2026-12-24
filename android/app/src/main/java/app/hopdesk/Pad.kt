@@ -36,7 +36,8 @@ class Pad(context: Context, private val look: Look, private val typed: () -> Uni
     private var dots = FloatArray(0)
 
     // What is drawn under the fingers. None of it waits for, or holds up, what is sent.
-    private var points = emptyList<PointF>()
+    private var points = FloatArray(0) // x and y of each
+    private var touching = 0
     private val last = PointF()
     private var down = false
     private var clickedAt = 0L
@@ -113,14 +114,15 @@ class Pad(context: Context, private val look: Look, private val typed: () -> Uni
             more = usedAt != 0L
         }
         val wide = look.dp(24f)
-        for (point in points) {
+        for (i in 0 until touching) {
+            val (x, y) = points[2 * i] to points[2 * i + 1]
             touch.style = Paint.Style.FILL
             touch.color = look.faint(look.accent, if (down) 0x66 else 0x2E)
-            canvas.drawCircle(point.x, point.y, wide, touch)
+            canvas.drawCircle(x, y, wide, touch)
             touch.style = Paint.Style.STROKE
             touch.strokeWidth = look.dp(1.5f)
             touch.color = look.faint(look.accent, 0xB0)
-            canvas.drawCircle(point.x, point.y, wide, touch)
+            canvas.drawCircle(x, y, wide, touch)
         }
         // A click, as a ring that grows from where it was.
         val since = (now - clickedAt) / RING
@@ -146,10 +148,6 @@ class Pad(context: Context, private val look: Look, private val typed: () -> Uni
         val here = (0 until e.pointerCount).filter { it != gone }
         fun middle(at: (Int) -> Float) =
             if (here.isEmpty()) 0f else here.map(at).average().toFloat() / dp
-        points = if (e.actionMasked == MotionEvent.ACTION_CANCEL) emptyList() else here.map { PointF(e.getX(it), e.getY(it)) }
-        if (points.isNotEmpty()) last.set(points.map { it.x }.average().toFloat(), points.map { it.y }.average().toFloat())
-        if (usedAt == 0L) usedAt = SystemClock.uptimeMillis()
-        invalidate()
         when (e.actionMasked) {
             MotionEvent.ACTION_CANCEL -> fingers.cancel()
             MotionEvent.ACTION_MOVE -> {
@@ -162,7 +160,26 @@ class Pad(context: Context, private val look: Look, private val typed: () -> Uni
             }
             else -> fingers.changed(here.size, middle(e::getX), middle(e::getY), e.eventTime)
         }
+        // Only now, when it is sent, what is drawn.
+        mark(e, gone)
         return true
+    }
+
+    private fun mark(e: MotionEvent, gone: Int) {
+        touching = 0
+        if (points.size < 2 * e.pointerCount) points = FloatArray(2 * e.pointerCount)
+        var (x, y) = 0f to 0f
+        if (e.actionMasked != MotionEvent.ACTION_CANCEL) for (i in 0 until e.pointerCount) {
+            if (i == gone) continue
+            points[2 * touching] = e.getX(i)
+            points[2 * touching + 1] = e.getY(i)
+            x += e.getX(i)
+            y += e.getY(i)
+            touching++
+        }
+        if (touching > 0) last.set(x / touching, y / touching)
+        if (usedAt == 0L) usedAt = SystemClock.uptimeMillis()
+        invalidate()
     }
 
     // -- the keyboard -------------------------------------------------------

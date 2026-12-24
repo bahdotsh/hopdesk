@@ -20,9 +20,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
-import android.view.accessibility.AccessibilityNodeInfo
 import android.view.WindowManager
-import android.widget.Button
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import android.widget.EditText
@@ -33,6 +31,7 @@ import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import app.hopdesk.Look.Kind
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
@@ -86,6 +85,7 @@ class MainActivity : Activity() {
         val peers = if (BuildConfig.DEBUG) intent.getStringExtra("peers").orEmpty() else ""
         val app = applicationContext
         work.execute {
+            board.tidy()
             trouble = try {
                 val name = Settings.Global.getString(app.contentResolver, "device_name") ?: Build.MODEL
                 val home = app.noBackupFilesDir.resolve("hopdesk").path
@@ -145,6 +145,11 @@ class MainActivity : Activity() {
             val light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                 WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             window.insetsController?.setSystemBarsAppearance(if (look.dark) 0 else light, light)
+        } else {
+            @Suppress("DEPRECATION")
+            val light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (look.dark) 0 else light
         }
     }
 
@@ -264,8 +269,8 @@ class MainActivity : Activity() {
     }
 
     private fun drawDevices(state: JSONObject, problem: String?) {
-        val list = column().apply { setPadding(dp(24), dp(28), dp(24), dp(28)) }
-        list.addView(text("hopdesk", 30f).apply {
+        val list = look.column().apply { setPadding(dp(24), dp(28), dp(24), dp(28)) }
+        list.addView(look.text("hopdesk", 30f).apply {
             typeface = look.medium
             letterSpacing = -0.02f
         })
@@ -282,15 +287,15 @@ class MainActivity : Activity() {
             others.isEmpty() -> "No computer is linked yet."
             else -> state.optString("status")
         }
-        list.addView(text(status, 15f, if (problem != null) look.bad else look.soft), gap(2))
-        others.forEachIndexed { i, device -> list.addView(row(device), gap(if (i == 0) 24 else 10)) }
-        list.addView(text("Link a computer", 18f).apply { typeface = look.medium }, gap(36))
+        list.addView(look.text(status, 15f, if (problem != null) look.bad else look.soft), look.below(2))
+        others.forEachIndexed { i, device -> list.addView(row(device), look.below(if (i == 0) 24 else 10)) }
+        list.addView(look.text("Link a computer", 18f).apply { typeface = look.medium }, look.below(36))
         val hint = "On the computer, open the hopdesk settings and choose “Make a code”."
-        list.addView(text(hint, 14f, look.soft), gap(6))
-        list.addView(button("Scan a link code", Kind.FILLED) { askCamera() }, gap(18))
-        list.addView(button("Type a link code", Kind.OUTLINED) { askCode() }, gap(10))
-        list.addView(View(this).apply { setBackgroundColor(look.line) }, gap(28).apply { height = dp(1) })
-        list.addView(clipboardRow(), gap(28))
+        list.addView(look.text(hint, 14f, look.soft), look.below(6))
+        list.addView(button("Scan a link code", Kind.FILLED) { askCamera() }, look.below(18))
+        list.addView(button("Type a link code", Kind.OUTLINED) { askCode() }, look.below(10))
+        list.addView(View(this).apply { setBackgroundColor(look.line) }, look.below(28).apply { height = dp(1) })
+        list.addView(clipboardRow(), look.below(28))
         val clipboard = Switch(this).apply {
             text = "Copied text and pictures go along"
             textSize = 16f
@@ -301,7 +306,7 @@ class MainActivity : Activity() {
             isChecked = state.optJSONObject("settings")?.optBoolean("clipboard") ?: true
             setOnCheckedChangeListener { _, on -> act("clipboard", if (on) "on" else "off") }
         }
-        list.addView(clipboard, gap(12))
+        list.addView(clipboard, look.below(12))
         root.removeAllViews()
         root.addView(ScrollView(this).apply { addView(list) }, MATCH_PARENT, MATCH_PARENT)
     }
@@ -317,8 +322,8 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(12), dp(4), dp(12))
         }
         row.addView(Glyph(this, look, device.optString("os"), state))
-        val about = column()
-        about.addView(text(name, 17f, if (state == "offline") look.soft else look.ink).apply {
+        val about = look.column()
+        about.addView(look.text(name, 17f, if (state == "offline") look.soft else look.ink).apply {
             typeface = look.medium
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -328,7 +333,7 @@ class MainActivity : Activity() {
             "connecting" -> "Connecting…"
             else -> state.replaceFirstChar(Char::uppercase)
         }
-        about.addView(text(how, 14f, if (ready) look.accent else look.soft), gap(1))
+        about.addView(look.text(how, 14f, if (ready) look.accent else look.soft), look.below(1))
         row.addView(about, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(14) })
         val more = button("⋮") {}.apply {
             textSize = 22f
@@ -355,9 +360,9 @@ class MainActivity : Activity() {
         background = look.pressed(look.plate(look.panel, look.line, 16), 16)
         setPadding(dp(16), dp(12), dp(16), dp(12))
         addView(Mark(context, look, Mark.Shape.BOARD, look.ink), LinearLayout.LayoutParams(dp(48), dp(40)))
-        val about = column()
-        about.addView(text("Clipboard", 17f).apply { typeface = look.medium })
-        about.addView(text("What was copied lately", 14f, look.soft), gap(1))
+        val about = look.column()
+        about.addView(look.text("Clipboard", 17f).apply { typeface = look.medium })
+        about.addView(look.text("What was copied lately", 14f, look.soft), look.below(1))
         addView(about, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(14) })
         addView(Mark(context, look, Mark.Shape.OPEN, look.soft), dp(24), dp(24))
         setOnClickListener { go(Page.CLIPBOARD) }
@@ -406,7 +411,7 @@ class MainActivity : Activity() {
     }
 
     private fun drawScan() {
-        val all = column().apply { setPadding(dp(24), dp(28), dp(24), dp(24)) }
+        val all = look.column().apply { setPadding(dp(24), dp(28), dp(24), dp(24)) }
         val scanner = Scanner(this, found = {
             go(Page.DEVICES)
             link(it)
@@ -414,27 +419,27 @@ class MainActivity : Activity() {
             go(Page.DEVICES)
             say("The camera did not start. Type the code instead.")
         })
-        all.addView(text("Scan the code", 24f).apply { typeface = look.medium })
-        all.addView(text("Point the camera at the code on the computer’s settings page.", 15f, look.soft), gap(6))
+        all.addView(look.text("Scan the code", 24f).apply { typeface = look.medium })
+        all.addView(look.text("Point the camera at the code on the computer’s settings page.", 15f, look.soft), look.below(6))
         val frame = FrameLayout(this).apply {
             background = look.plate(look.panel, radius = 22)
             clipToOutline = true
         }
         frame.addView(scanner, MATCH_PARENT, WRAP_CONTENT)
         frame.addView(Corners(this, look), MATCH_PARENT, MATCH_PARENT)
-        all.addView(frame, gap(24))
-        all.addView(button("Cancel", Kind.OUTLINED) { go(Page.DEVICES) }, gap(20))
+        all.addView(frame, look.below(24))
+        all.addView(button("Cancel", Kind.OUTLINED) { go(Page.DEVICES) }, look.below(20))
         root.addView(all, MATCH_PARENT, MATCH_PARENT)
     }
 
     private fun drawPad() {
-        val all = column()
+        val all = look.column()
         val touch = Pad(this, look, ::letGo)
         val top = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), dp(4), dp(4), dp(4))
         }
-        val name = text("", 14f, look.soft).apply {
+        val name = look.text("", 14f, look.soft).apply {
             gravity = Gravity.CENTER
             maxLines = 2
         }
@@ -500,45 +505,11 @@ class MainActivity : Activity() {
 
     // -- views --------------------------------------------------------------
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    private fun dp(v: Int) = look.dp(v)
 
-    private fun gap(above: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(above) }
-
-    private fun text(what: String, size: Float, color: Int = look.ink) = TextView(this).apply {
-        text = what
-        textSize = size
-        setTextColor(color)
-    }
-
-    private enum class Kind { FILLED, OUTLINED, PLAIN, KEY }
-
-    /** Drawn here, so that it looks the same on every make of phone. */
-    private fun button(label: String, kind: Kind = Kind.PLAIN, act: () -> Unit) = TextView(this).apply {
-        text = label
-        textSize = if (kind == Kind.KEY) 15f else 16f
-        typeface = look.medium
-        gravity = Gravity.CENTER
-        minimumHeight = dp(48)
-        minimumWidth = dp(if (kind == Kind.KEY) 52 else 48)
-        val side = dp(if (kind == Kind.KEY) 12 else 18)
-        setPadding(side, 0, side, if (kind == Kind.KEY) dp(3) else 0)
-        if (kind == Kind.KEY) setTextColor(look.capText()) else setTextColor(if (kind == Kind.FILLED) look.onAccent else look.ink)
-        background = when (kind) {
-            Kind.FILLED -> look.pressed(look.plate(look.accent), 14)
-            Kind.OUTLINED -> look.pressed(look.plate(0, look.line), 14)
-            Kind.PLAIN -> look.pressed(null, 14)
-            Kind.KEY -> look.cap()
-        }
-        isFocusable = false // the pad keeps the keyboard
-        setOnClickListener { act() }
-        accessibilityDelegate = object : View.AccessibilityDelegate() {
-            override fun onInitializeAccessibilityNodeInfo(host: View, about: AccessibilityNodeInfo) {
-                super.onInitializeAccessibilityNodeInfo(host, about)
-                about.className = Button::class.java.name
-            }
-        }
-    }
+    /** Never in focus: the pad keeps the keyboard. */
+    private fun button(label: String, kind: Kind = Kind.PLAIN, act: () -> Unit) =
+        look.button(label, kind, act).apply { isFocusable = false }
 
     /** Stays on the devices page until something else is done. */
     private fun say(what: String) {

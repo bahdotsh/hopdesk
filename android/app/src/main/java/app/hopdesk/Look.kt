@@ -17,21 +17,30 @@ import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
 import android.os.Build
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 
 /** The colours of the settings page on a computer, and what is made of them. */
-class Look(context: Context) {
+class Look(private val context: Context) {
     private val density = context.resources.displayMetrics.density
 
     /** Before Android 10 a phone has no light and dark to choose from. */
     val dark = Build.VERSION.SDK_INT < 29 ||
         context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
-    val ground = pick(0xFFF4F5F2, 0xFF15191F)
+
+    /** This and the accent also show before the app has drawn, so they are resources. */
+    val ground = context.getColor(R.color.ground)
     val panel = pick(0xFFFFFFFF, 0xFF1D232B)
     val line = pick(0xFFD6DAD5, 0xFF323B47)
     val ink = pick(0xFF1C2430, 0xFFE6E9EE)
     val soft = pick(0xFF5B6675, 0xFF98A3B3)
-    val accent = pick(0xFF0B6E63, 0xFF4CC2B0)
+    val accent = context.getColor(R.color.accent)
     val accentDeep = pick(0xFF084F47, 0xFF2F8F80)
     val onAccent = pick(0xFFFFFFFF, 0xFF0C1F1C)
     val bad = pick(0xFFA3341F, 0xFFFF9A80)
@@ -72,6 +81,52 @@ class Look(context: Context) {
 
     private fun whenIt(state: Int, then: Int, otherwise: Int) =
         ColorStateList(arrayOf(intArrayOf(state), intArrayOf()), intArrayOf(then, otherwise))
+
+    // -- views, the same on every page --------------------------------------
+
+    fun column() = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
+    fun below(above: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(above) }
+
+    fun text(what: String, size: Float, color: Int = ink) = TextView(context).apply {
+        text = what
+        textSize = size
+        setTextColor(color)
+    }
+
+    enum class Kind { FILLED, OUTLINED, PLAIN, KEY }
+
+    /** Drawn here, so that it looks the same on every make of phone. */
+    fun button(label: String, kind: Kind = Kind.PLAIN, act: () -> Unit) =
+        text(label, if (kind == Kind.KEY) 15f else 16f).apply {
+            typeface = medium
+            gravity = Gravity.CENTER
+            minimumHeight = dp(48)
+            minimumWidth = dp(if (kind == Kind.KEY) 52 else 48)
+            val side = dp(if (kind == Kind.KEY) 12 else 18)
+            setPadding(side, 0, side, if (kind == Kind.KEY) dp(3) else 0)
+            if (kind == Kind.KEY) setTextColor(capText()) else if (kind == Kind.FILLED) setTextColor(onAccent)
+            background = when (kind) {
+                Kind.FILLED -> pressed(plate(accent), 14)
+                Kind.OUTLINED -> pressed(plate(0, line), 14)
+                Kind.PLAIN -> pressed(null, 14)
+                Kind.KEY -> cap()
+            }
+            setOnClickListener { act() }
+            asButton(this)
+        }
+
+    /** What a screen reader calls it, and what it says a tap does. */
+    fun asButton(view: View, does: String? = null) {
+        view.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, about: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, about)
+                about.className = Button::class.java.name
+                val click = AccessibilityNodeInfo.ACTION_CLICK
+                if (does != null) about.addAction(AccessibilityNodeInfo.AccessibilityAction(click, does))
+            }
+        }
+    }
 }
 
 /** A small drawing of a device: a laptop for a Mac, a screen for a PC. */

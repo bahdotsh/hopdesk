@@ -11,7 +11,11 @@ import java.security.MessageDigest
 
 /**
  * The phone's clipboard, for the Rust half, which calls it on its own threads,
- * and for the page that shows it. What goes through here is put on the [Shelf].
+ * and for the page that shows it. What is read or written here is also put on
+ * the [Shelf].
+ *
+ * `crates/hopdesk-android/src/lib.rs` finds [change], [read], [readPicture],
+ * [write] and [writePicture] by name and by type, so their types are written out.
  */
 class Board(private val context: Context) {
     private val clips = context.getSystemService(ClipboardManager::class.java)
@@ -41,16 +45,19 @@ class Board(private val context: Context) {
         }
     }
 
-    fun write(text: String) = synchronized(shelf) {
+    fun write(text: String): Unit = synchronized(shelf) {
         clips.setPrimaryClip(ClipData.newPlainText(AWAY, text))
         keep(Clip.Text(text, true, System.currentTimeMillis()))
     }
 
-    fun writePicture(png: ByteArray) = synchronized(shelf) {
+    fun writePicture(png: ByteArray): Unit = synchronized(shelf) {
         val clip = picture(png, true, null)
         put(clip)
         keep(clip)
     }
+
+    /** Deletes the pictures of a shelf that went with the app, when it starts. */
+    fun tidy() = synchronized(shelf) { Pictures.tidy(context, pictures()) }
 
     /** Puts one from the shelf on the clipboard again. */
     fun copy(clip: Clip) = synchronized(shelf) {
@@ -63,15 +70,22 @@ class Board(private val context: Context) {
 
     /**
      * Looks at what the clipboard holds. The system tells the user when that
-     * came from another app, so this is only for when they look too.
+     * came from another app, so this is only for when they look too. An app
+     * that is not `inFront` any more finds nothing there, which says nothing.
      */
-    fun look() = synchronized(shelf) {
+    fun look(inFront: () -> Boolean) = synchronized(shelf) {
         val about = clips.primaryClipDescription
-        when {
-            about == null -> shelf.none(Shelf.Now.EMPTY)
-            about.timestamp == lookedAt -> {}
-            secret(about) -> shelf.none(Shelf.Now.SECRET)
-            read() == null && readPicture() == null -> shelf.none(Shelf.Now.OTHER)
+        val now = when {
+            about == null -> Shelf.Now.EMPTY
+            about.timestamp == lookedAt -> return
+            secret(about) -> Shelf.Now.SECRET
+            read() != null || readPicture() != null -> null
+            about.hasMimeType("image/*") -> Shelf.Now.UNREAD
+            else -> Shelf.Now.OTHER
+        }
+        if (now != null) {
+            if (!inFront()) return
+            shelf.none(now)
         }
         lookedAt = about?.timestamp ?: 0
     }
@@ -88,10 +102,13 @@ class Board(private val context: Context) {
 
     private fun keep(clip: Clip) {
         shelf.put(clip)
-        Pictures.only(context, shelf.seen.clips.filterIsInstance<Clip.Picture>().map { it.name }.toSet())
+        Pictures.only(context, pictures())
     }
 
+    private fun pictures() = shelf.seen.clips.filterIsInstance<Clip.Picture>().map { it.name }.toSet()
+
     private fun put(clip: Clip.Picture) {
+        Pictures.used(context, clip.name)
         val item = ClipData.Item(Pictures.address(clip.name))
         clips.setPrimaryClip(ClipData(if (clip.away) AWAY else HERE, arrayOf("image/png"), item))
     }
