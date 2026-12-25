@@ -24,15 +24,17 @@ straight from one device to the other over your own network, encrypted. There is
 no server, no account and nothing to set up on a router.
 
 > [!NOTE]
-> hopdesk is young. The version is 0.2.0, there are no ready-made downloads yet,
-> and you [build it from source](#install). macOS and Windows have had the most
-> use. Linux and Android have had less testing on real devices.
+> hopdesk is young: the version is 0.2.0. macOS and Windows have had the most
+> use. Linux and Android have had less testing on real devices. The downloads are
+> not signed with a paid certificate, so macOS and Windows ask you to confirm the
+> first start. [Install](#install) says how.
 
 [What it is like](#what-it-is-like-to-use) ·
 [Features](#features) ·
 [Platforms](#platforms) ·
 [Install](#install) ·
 [Get started](#get-started) ·
+[Update or remove](#update-or-remove) ·
 [How it works](#how-it-works) ·
 [Security](#security-and-privacy) ·
 [Troubleshooting](#troubleshooting) ·
@@ -98,11 +100,13 @@ What is different:
 
 | System | Controls others | Can be controlled | Needs |
 | --- | --- | --- | --- |
-| macOS | Yes | Yes | macOS 11 or later |
-| Windows | Yes | Yes | |
+| macOS | Yes | Yes | macOS 11 or later, Apple silicon or Intel |
+| Windows | Yes | Yes | Windows 10 or later, 64-bit (x64) |
 | Linux, Wayland | Yes | Yes | GNOME 45 or KDE Plasma 6.1, or later |
 | Linux, X11 | Yes | Yes | |
 | Android | Yes, as a trackpad and keyboard | No | Android 8 or later, 64-bit ARM |
+
+All devices have to be on the same local network, such as the same Wi-Fi.
 
 Linux and Android have had less testing on real devices than macOS and Windows.
 If you try them, please [report](https://github.com/bahdotsh/hopdesk/issues) what
@@ -110,52 +114,141 @@ works and what does not.
 
 ## Install
 
-There are no ready-made downloads yet, so build hopdesk from source on each kind
-of computer. You need [Rust](https://rustup.rs) 1.89 or later, and the code:
+Install hopdesk on every device you want to use together. Download the file for
+each one from the [latest release](https://github.com/bahdotsh/hopdesk/releases/latest):
+
+| Device | File |
+| --- | --- |
+| Mac with Apple silicon (M1 or later) | `hopdesk-VERSION-macos-arm64.zip` |
+| Mac with an Intel processor | `hopdesk-VERSION-macos-x64.zip` |
+| Windows PC | `hopdesk-VERSION-windows-x64.zip` |
+| Linux PC, Intel or AMD | `hopdesk-VERSION-linux-x64.tar.gz` |
+| Linux, 64-bit ARM | `hopdesk-VERSION-linux-arm64.tar.gz` |
+| Android phone | `hopdesk-VERSION-android-arm64.apk` |
+
+On a Mac, **Apple menu > About This Mac** shows the chip or processor. On Linux,
+`uname -m` prints `x86_64` for x64 and `aarch64` for arm64.
+
+You can also [build hopdesk from source](#build-from-source).
+
+### macOS
+
+1. Open the zip, and move `hopdesk.app` from the folder it makes to
+   **Applications**. Move it before you open it.
+2. Open hopdesk. The first time, macOS says that it cannot check the app, because
+   the download is not signed with an Apple developer certificate. Close that
+   message, open **System Settings > Privacy & Security**, scroll down, and press
+   **Open Anyway**. On macOS 14 and earlier you can also Control-click the app and
+   choose **Open**.
+3. Allow what macOS asks for:
+   - **Accessibility**, to read and control the keyboard and mouse. The settings
+     page links to it.
+   - **Local network**, to reach your other devices.
+   - **Desktop, Documents or Downloads**, the first time you copy or drag a file
+     from one of them.
+
+hopdesk has no window and no Dock icon. It lives in the menu bar, and its settings
+open in your browser.
+
+If you prefer the terminal to step 2, this does the same:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/hopdesk.app
+```
+
+### Windows
+
+1. Right-click the zip, choose **Extract All**, and put the folder where it can
+   stay, such as `C:\Users\YOU\hopdesk`. Keep `hopdesk.exe` and `hopdeskw.exe`
+   together.
+2. Open `hopdeskw.exe`. The first time, Windows may say that it "protected your
+   PC", because the download is not signed. Choose **More info**, then **Run
+   anyway**.
+3. When the firewall asks, allow hopdesk on private networks.
+
+`hopdeskw.exe` runs hopdesk without a console window, and shows an icon in the
+tray, near the clock. `hopdesk.exe` is for [commands](#from-the-command-line).
+
+If Windows says that `VCRUNTIME140.dll` is missing, install the
+[Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+and start hopdesk again.
+
+### Linux
+
+The download needs glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35, or
+later) and libxkbcommon, which a desktop already has.
+
+```sh
+tar -xzf hopdesk-*-linux-*.tar.gz
+install -Dm755 hopdesk-*/hopdesk ~/.local/bin/hopdesk
+hopdesk
+```
+
+If the shell does not find `hopdesk`, add `~/.local/bin` to your `PATH`, or start
+it as `~/.local/bin/hopdesk`. After the first start, hopdesk is among the
+desktop's apps, and you can open it from there.
+
+- hopdesk keeps its key in a keyring, such as GNOME Keyring or KWallet, so one has
+  to be running and unlocked.
+- On Wayland, the desktop asks whether hopdesk may capture input and whether it
+  may control the desktop. Allow both. X11 asks nothing.
+- If you run a firewall, start hopdesk with `--port PORT` to give it a fixed port,
+  and allow that port.
+
+### Android
+
+1. Open the release page on the phone and download the `.apk` file.
+2. Open the file. Android asks whether the browser or file manager may install
+   apps: allow it, and install. If Play Protect asks, choose to install anyway.
+3. Open hopdesk. It asks for the camera only when you scan a link code.
+
+The phone has to be on the same Wi-Fi as the computers.
+
+### Check the download
+
+This is optional. Every release has a file `SHA256SUMS`. Download it to the same
+folder, and compare:
+
+```sh
+shasum -a 256 -c SHA256SUMS --ignore-missing      # macOS
+sha256sum -c SHA256SUMS --ignore-missing          # Linux
+Get-FileHash hopdesk-VERSION-windows-x64.zip      # Windows: compare with the line in SHA256SUMS
+```
+
+### Build from source
+
+You need [Rust](https://rustup.rs) 1.89 or later, and the code:
 
 ```sh
 git clone https://github.com/bahdotsh/hopdesk.git
 cd hopdesk
 ```
 
-### macOS
+**macOS.** You need the Xcode command line tools (`xcode-select --install`).
 
 ```sh
 scripts/build-mac-app.sh      # makes target/hopdesk.app
 ```
 
-Move `target/hopdesk.app` to Applications and open it. macOS asks for:
-
-- **Accessibility**, to read and control the keyboard and mouse. The settings
-  page links to it.
-- **Local network**, to reach your other devices.
-- **Desktop, Documents or Downloads**, the first time you copy or drag a file from
-  one of them.
-
-The script signs the app if it finds a certificate of yours, and these
-permissions then last from one build to the next. Without one, macOS asks again
-after every build.
+Move `target/hopdesk.app` to Applications and open it. The script signs the app
+if it finds a certificate of yours, and the permissions then last from one build
+to the next. Without one, macOS asks for them again after every build.
 
 Use the app, not `target/release/hopdesk`. By itself, that program has the
 permissions of the terminal it was started from.
 
-### Windows
-
-Install the Visual Studio C++ build tools and CMake first. Then, in PowerShell:
+**Windows.** Install the Visual Studio C++ build tools and CMake first. Then, in
+PowerShell:
 
 ```powershell
 $env:AWS_LC_SYS_PREBUILT_NASM = 1
 cargo build --release --locked -p hopdesk
 ```
 
-Keep `hopdesk.exe` and `hopdeskw.exe` from `target\release` in the same folder.
-Open `hopdeskw.exe` to run hopdesk without a console window, and use
-`hopdesk.exe` for commands. When the firewall asks, allow hopdesk on private
-networks.
+The programs are `hopdesk.exe` and `hopdeskw.exe` in `target\release`.
 
-### Linux
-
-Install CMake, a C compiler and the xkbcommon headers first. On Debian and Ubuntu:
+**Linux.** Install CMake, a C compiler and the xkbcommon headers first. On Debian
+and Ubuntu:
 
 ```sh
 sudo apt install build-essential cmake clang libxkbcommon-dev
@@ -168,16 +261,7 @@ cargo build --release --locked -p hopdesk
 install -Dm755 target/release/hopdesk ~/.local/bin/hopdesk
 ```
 
-- hopdesk keeps its key in a keyring, such as GNOME Keyring or KWallet, so one has
-  to be running.
-- On Wayland, the desktop asks whether hopdesk may capture input and whether it
-  may control the desktop. Allow both. X11 asks nothing.
-- If you run a firewall, start hopdesk with `--port PORT` to give it a fixed port,
-  and allow that port.
-
-### Android
-
-You need the Android SDK with NDK 29, Java 17, and:
+**Android.** You need the Android SDK with NDK 29, Java 17, and:
 
 ```sh
 rustup target add aarch64-linux-android
@@ -192,16 +276,25 @@ cd android
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
+Android does not install this build over a downloaded one, or the other way
+round, because they are signed with different keys. Remove the one before you
+install the other.
+
 ## Get started
 
-1. Start hopdesk on both devices. The settings page opens by itself the first
-   time. Later, open it from the menu bar or tray icon, or with
-   `hopdesk settings`.
-2. Press **Make a code** on one device and paste the code on the other. You only
-   do this once.
+1. Start hopdesk on both devices: open the app on a Mac, `hopdeskw.exe` on
+   Windows, and run `hopdesk` on Linux. The settings page opens in your browser
+   by itself the first time. Later, open it from the menu bar or tray icon, or
+   with `hopdesk settings`.
+2. Press **Make a code** on one device and paste the code on the other. The code
+   works once, for ten minutes, and you only do this once.
 3. Drag the screens to where they stand on your desk.
 
 Now push the pointer off the edge of the screen.
+
+Turn on **Start at login** on the settings page, and hopdesk is there each time
+you sign in. To stop it, choose **Quit hopdesk** in its menu, or run
+`hopdesk quit`.
 
 ### On a phone
 
@@ -233,12 +326,15 @@ its file manager: a plain "Copy" may never leave that app.
 | `hopdesk settings` | Opens the settings page |
 | `hopdesk status` | Shows the devices and who has control |
 | `hopdesk code`, `hopdesk link CODE` | Links two devices |
+| `hopdesk unlink DEVICE` | Unlinks a device |
 | `hopdesk lock`, `hopdesk unlock` | Keeps the pointer on this device, as for a game, or lets it go again |
 | `hopdesk back` | Brings the pointer back to this device |
 | `hopdesk speedtest` | Measures round trips to a connected device |
+| `hopdesk quit` | Stops hopdesk |
 
 `hopdesk --help` lists the rest. On a Mac, the command is
-`/Applications/hopdesk.app/Contents/MacOS/hopdesk`.
+`/Applications/hopdesk.app/Contents/MacOS/hopdesk`. On Windows, it is
+`hopdesk.exe` in the folder you unpacked.
 
 ### Try it with one computer
 
@@ -251,6 +347,32 @@ hopdesk --profile virtual settings       # the settings page of the pretend PC
 ```
 
 Link the two as above. What you do to the pretend PC shows on its settings page.
+
+## Update or remove
+
+**To update**, quit hopdesk, put the new version where the old one was, and start
+it. Your devices stay linked. Update all your devices together: see
+[Known limits](#known-limits).
+
+- On a Mac, a downloaded update needs **Open Anyway** again, and macOS asks for
+  the permissions again, because each download has a signature of its own. If
+  Accessibility is on and hopdesk still says that it lacks it, remove hopdesk from
+  that list and add it again. If macOS asks whether hopdesk may use the key in
+  your keychain, choose **Always Allow**.
+- On Android, install the new `.apk` over the old one.
+
+**To remove hopdesk:**
+
+1. On the settings page, unlink the device, and turn off **Start at login**. On
+   Windows, also turn off the control of administrator programs if it is on.
+2. Quit hopdesk and delete the app or program. On Linux, also delete
+   `~/.local/share/applications/hopdesk.desktop`.
+3. Delete the [folder with the settings and the log](#troubleshooting).
+4. hopdesk's key stays in the system's key store, under the name `hopdesk`. Delete
+   it there if you like: in Keychain Access on a Mac, in Credential Manager on
+   Windows, or in the keyring's app on Linux.
+
+On Android, uninstall the app as any other.
 
 ## How it works
 
@@ -355,6 +477,10 @@ hopdesk with a fixed port on one device, and name it on the other:
 hopdesk run --port 47000                       # on the first
 hopdesk run --peer 192.168.1.20:47000          # on the second: the first's address
 ```
+
+**macOS says the app cannot be opened, or is damaged.** See step 2 under
+[macOS](#macos). If you opened the app before you moved it to Applications, quit
+it, move it, and open it again.
 
 **The pointer does not cross.** Look at the settings page. It shows whether the
 other device is connected, whether two screens touch, and whether hopdesk lacks a
