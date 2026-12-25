@@ -12,10 +12,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hopdesk_core::gate::Gate;
-use hopdesk_core::keymap::{is_terminal, Here, Translator};
+use hopdesk_core::keymap::{is_terminal, named, Here, Translator};
 use hopdesk_core::layout::{Desk, Monitor, Side};
 use hopdesk_core::session::{Host, Role, Session};
-use hopdesk_core::wire::{Frame, Hello, Os};
+use hopdesk_core::wire::{Frame, Hello, Os, Way};
 use hopdesk_net::lan::Near;
 use hopdesk_net::{LinkEvent, Links, RealtimeSignal};
 use hopdesk_platform::{Dragging, Inject, Platform};
@@ -283,6 +283,18 @@ impl Host for Hands {
 
     fn scroll(&mut self, dx: i32, dy: i32) {
         self.inject.scroll(dx, dy);
+    }
+
+    fn swipe(&mut self, way: Way) -> bool {
+        let keys = self.platform.swipe_keys(way).iter().filter_map(|name| named(name));
+        let keys: Vec<u16> = keys.collect();
+        for usage in &keys {
+            self.key(*usage, true, false);
+        }
+        for usage in keys.iter().rev() {
+            self.key(*usage, false, false);
+        }
+        self.platform.swipe_stays(way)
     }
 
     fn key(&mut self, usage: u16, down: bool, repeat: bool) {

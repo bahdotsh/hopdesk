@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use hopdesk_core::gate::Gate;
 use hopdesk_core::keymap::{is_modifier, kind, named};
-use hopdesk_core::wire::{Key, SHIFT};
+use hopdesk_core::wire::{Key, Way, SHIFT};
 
 use crate::lock;
 
@@ -49,6 +49,11 @@ impl Touch {
     /// 120 to a notch.
     pub fn scrolled(&self, dx: f64, dy: f64) {
         self.gate.wheel(dx, dy);
+    }
+
+    /// Three fingers went this way.
+    pub fn swiped(&self, way: Way) {
+        self.gate.swipe(way);
     }
 
     pub fn button(&self, button: u8, down: bool) {

@@ -9,7 +9,7 @@ use hopdesk_core::keymap::{named, Here, Translator};
 use hopdesk_core::layout::{Desk, Monitor, Places};
 use hopdesk_core::session::Role::{Controlled, Controlling, Idle};
 use hopdesk_core::session::{Host, Role, Session};
-use hopdesk_core::wire::{DragStep, Frame, Hello, Key, Os, ALT, CTRL, LATEST_POINTER, SHIFT};
+use hopdesk_core::wire::{DragStep, Frame, Hello, Key, Os, Way, ALT, CTRL, LATEST_POINTER, SHIFT};
 
 type Wire = (usize, usize);
 
@@ -119,6 +119,12 @@ impl Host for World<'_> {
     }
     fn scroll(&mut self, dx: i32, dy: i32) {
         self.body.log.push(format!("scroll {dx} {dy}"));
+    }
+    /// Going to the left ends what is shown here, as on Windows.
+    fn swipe(&mut self, way: Way) -> bool {
+        assert!(self.body.keys.is_empty(), "a modifier was held");
+        self.body.log.push(format!("swipe {way:?}"));
+        way != Way::Left
     }
     fn key(&mut self, usage: u16, down: bool, _: bool) {
         self.body.log.push(format!("key {usage} {down}"));
@@ -1062,4 +1068,45 @@ fn files_dropped_where_they_were_go_nowhere_after() {
     let haul = Frame::Drag { session: 2, step: DragStep::Haul, device: "c".into() };
     net.give(B, A, haul);
     assert!(net.drag(B).is_empty());
+}
+
+#[test]
+fn a_swipe_goes_back_from_what_another_showed() {
+    let mut net = Net::new(2);
+    net.push(A, 999., 400., 11., 0.);
+    net.settle();
+    assert_eq!(net.role(B), Controlled);
+    let swipe = |net: &mut Net, way| {
+        net.bodies[B].log.clear();
+        assert!(net.bodies[A].gate.swipe(way));
+        net.drain(A);
+        net.settle();
+        let swipes = net.bodies[B].log.iter().filter(|l| l.starts_with("swipe"));
+        swipes.cloned().collect::<Vec<_>>()
+    };
+    net.key(A, "LCtrl", true, CTRL);
+    assert_eq!(swipe(&mut net, Way::Down), ["swipe Down"]);
+    net.key(A, "LCtrl", false, 0);
+    // From the desktop with a swipe up, and from all windows with one down.
+    assert_eq!(swipe(&mut net, Way::Up), ["swipe Down"]);
+    assert_eq!(swipe(&mut net, Way::Up), ["swipe Up"]);
+    assert_eq!(swipe(&mut net, Way::Right), ["swipe Right"]);
+    assert_eq!(swipe(&mut net, Way::Down), ["swipe Up"]);
+    // Not when the way across ended it, or left the desktop.
+    swipe(&mut net, Way::Up);
+    swipe(&mut net, Way::Left);
+    assert_eq!(swipe(&mut net, Way::Down), ["swipe Down"]);
+    swipe(&mut net, Way::Right);
+    assert_eq!(swipe(&mut net, Way::Up), ["swipe Up"]);
+    // Shift alone chooses nothing. A key and a click do.
+    net.key(A, "LShift", true, SHIFT);
+    net.key(A, "LShift", false, 0);
+    assert_eq!(swipe(&mut net, Way::Down), ["swipe Up"]);
+    swipe(&mut net, Way::Up);
+    net.key(A, "Enter", true, 0);
+    net.key(A, "Enter", false, 0);
+    assert_eq!(swipe(&mut net, Way::Down), ["swipe Down"]);
+    net.button(A, true, 0);
+    net.button(A, false, 0);
+    assert_eq!(swipe(&mut net, Way::Up), ["swipe Up"]);
 }

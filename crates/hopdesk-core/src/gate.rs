@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::keymap::{CAPS_LOCK, ESCAPE};
 use crate::layout::{nearest, Monitor};
-use crate::wire::{Key, ALT, ALTGR, CTRL, SHIFT};
+use crate::wire::{Key, Way, ALT, ALTGR, CTRL, SHIFT};
 
 pub const HOTKEY: &str = "Ctrl+Alt+Shift+Esc";
 
@@ -40,6 +40,8 @@ pub enum Event {
         dx: f64,
         dy: f64,
     },
+    /// Three fingers swiped on a trackpad.
+    Swipe(Way),
     Key(Key),
     /// Someone used this device's own keyboard or mouse button. Says nothing
     /// about which key.
@@ -247,6 +249,17 @@ impl Gate {
         let remote = state.remote;
         if remote {
             self.put(state, Event::Wheel { dx, dy });
+        } else if state.watching {
+            self.put(state, Event::Activity);
+        }
+        remote
+    }
+
+    pub fn swipe(&self, way: Way) -> bool {
+        let state = self.state();
+        let remote = state.remote;
+        if remote {
+            self.put(state, Event::Swipe(way));
         } else if state.watching {
             self.put(state, Event::Activity);
         }

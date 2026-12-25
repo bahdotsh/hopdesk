@@ -12,9 +12,9 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use crate::gate::Event;
-use crate::keymap::{Here, Out, Translator, ESCAPE, PRINTED};
+use crate::keymap::{is_modifier, kind, Here, Out, Translator, ESCAPE, PRINTED};
 use crate::layout::{nearest, Desk, Spot};
-use crate::wire::{DragStep, Frame, ALT, CTRL, GUI, LATEST_POINTER, LATEST_SCROLL, SCALE};
+use crate::wire::{DragStep, Frame, Way, ALT, CTRL, GUI, LATEST_POINTER, LATEST_SCROLL, SCALE};
 
 /// A bumped desk must not take control away: this many pixels, without a
 /// pause.
@@ -63,6 +63,9 @@ pub trait Host: Here {
     fn move_to(&mut self, x: i32, y: i32);
     fn button(&mut self, button: u8, down: bool);
     fn scroll(&mut self, dx: i32, dy: i32);
+    /// Does what a swipe with three fingers does on this system. Says whether
+    /// all windows, or the desktop, are still shown after it.
+    fn swipe(&mut self, way: Way) -> bool;
     fn key(&mut self, usage: u16, down: bool, repeat: bool);
     fn text(&mut self, text: &str);
 
@@ -149,6 +152,9 @@ pub struct Session {
     keys: Option<Translator>,
     pressed: BTreeSet<u8>,
     scrolled: (i32, i32),
+    /// The swipe, up or down, that showed all windows or the desktop, while
+    /// nothing was chosen there yet.
+    shown: Option<Way>,
     /// A pointer frame that overtook its Enter: session, peer, totals.
     early: Option<(u32, String, (i32, i32))>,
     nudge: Option<(f64, Instant)>,
@@ -193,6 +199,7 @@ impl Session {
             keys: None,
             pressed: BTreeSet::new(),
             scrolled: (0, 0),
+            shown: None,
             early: None,
             nudge: None,
             held: false,
@@ -424,6 +431,9 @@ impl Session {
                 let (x, y) = (round(self.wheel.0), round(self.wheel.1));
                 host.latest(&self.peer, LATEST_SCROLL, &Frame::Scroll { session, x, y });
             }
+            Event::Swipe(way) => {
+                host.reliable(&self.peer, &Frame::Swipe { session, way });
+            }
             Event::Click { button, down, mods } => {
                 if down {
                     self.buttons.insert(button);
@@ -599,6 +609,7 @@ impl Session {
         self.peer = peer.to_owned();
         self.origin = (x, y);
         self.scrolled = (0, 0);
+        self.shown = None;
         self.nudge = None;
         self.keys = Some(host.translator(peer));
         host.watch(true);
@@ -658,8 +669,32 @@ impl Session {
                     host.scroll(dx, dy);
                 }
             }
+            Frame::Swipe { session, way } if session == current => {
+                // It has nothing to do with the modifiers that are held.
+                if let Some(keys) = &mut self.keys {
+                    let outs = keys.pointer_mods(0, host);
+                    perform(outs, host);
+                }
+                let across = matches!(way, Way::Left | Way::Right);
+                self.shown = match self.shown {
+                    // What shows all windows, or the desktop, also ends that.
+                    Some(shown) if !across => {
+                        host.swipe(shown);
+                        None
+                    }
+                    shown => {
+                        let stays = host.swipe(way);
+                        let shown =
+                            if across { shown.filter(|s| *s == Way::Up) } else { Some(way) };
+                        shown.filter(|_| stays)
+                    }
+                };
+            }
             Frame::Button { session, x, y, button, down, mods } if session == current => {
                 self.point(x, y, host);
+                if down {
+                    self.shown = None;
+                }
                 // Not the end of a click, nor of a drag whose files never came.
                 let holds = |d: &Drop| d.session == current && !d.spoiled && d.up.is_none();
                 let click = self.pressed.contains(&1);
@@ -684,6 +719,10 @@ impl Session {
                 host.button(button, down);
             }
             Frame::Key { session, key, .. } if session == current => {
+                // Shift and the like choose nothing by themselves.
+                if key.down && (!is_modifier(key.usage) || kind(key.usage) == GUI) {
+                    self.shown = None;
+                }
                 // Escape ends a drag, also one that the system has not begun.
                 if key.down && key.usage == ESCAPE {
                     if let Some(drop) = self.drop.take_if(|d| d.stage != Stage::Live) {

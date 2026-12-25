@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 
 use hopdesk_core::gate::Gate;
 use hopdesk_core::keymap::{is_modifier, kind};
-use hopdesk_core::wire::{Key, ALT, ALTGR, CTRL, GUI, SHIFT};
+use hopdesk_core::wire::{Key, Way, ALT, ALTGR, CTRL, GUI, SHIFT};
 
 use super::ffi::*;
 use super::layout::KeyboardLayout;
@@ -17,6 +17,19 @@ use crate::{lock, MARK};
 /// Points to a wheel notch, for devices that scroll by the point.
 pub const POINTS_PER_NOTCH: i32 = 40;
 
+/// How far three fingers go before it is a swipe, or how quick they are when
+/// they leave sooner than that.
+const SWIPE_LEAST: f64 = 0.1;
+const FLICK_LEAST: f64 = 1.0;
+
+/// A gesture for the Dock, from its first event to its last.
+struct Swipe {
+    /// It began with the pointer on another device, so none of it is for this
+    /// one, even if the pointer comes back meanwhile.
+    away: bool,
+    told: bool,
+}
+
 /// Lives on the tap's thread.
 pub struct Reader {
     gate: Arc<Gate>,
@@ -24,6 +37,9 @@ pub struct Reader {
     /// Held modifier keys, one bit for each usage from 0xE0.
     held: u8,
     dead: u32,
+    swipe: Option<Swipe>,
+    /// Whether natural scrolling is on.
+    pub(super) natural: fn() -> bool,
     tap: Ref,
 }
 
@@ -74,6 +90,7 @@ fn run(mut reader: Reader, ready: &mpsc::Sender<Option<AtomicPtr<c_void>>>) {
         FLAGS_CHANGED,
         SCROLL,
         SYSTEM_DEFINED,
+        DOCK_GESTURE,
     ];
     let mask = kinds.iter().fold(0u64, |mask, kind| mask | 1 << kind);
     // SAFETY: `reader` outlives the tap, which is invalidated below, and the
@@ -169,9 +186,22 @@ fn field(event: Ref, field: u32) -> i64 {
     unsafe { CGEventGetIntegerValueField(event, field) }
 }
 
+/// The user can change it at any time. Quick enough for the tap, once a swipe.
+fn natural_scrolling() -> bool {
+    let mut valid = 0;
+    let key = string(c"com.apple.swipescrolldirection");
+    // SAFETY: plain calls with a live string.
+    let on = unsafe {
+        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+        CFPreferencesGetAppBooleanValue(key.0, kCFPreferencesAnyApplication, &raw mut valid)
+    };
+    on || valid == 0 // it is on until somebody changes it
+}
+
 impl Reader {
     pub fn new(gate: Arc<Gate>, layout: Arc<KeyboardLayout>) -> Reader {
-        Reader { gate, layout, held: 0, dead: 0, tap: std::ptr::null() }
+        let tap = std::ptr::null();
+        Reader { gate, layout, held: 0, dead: 0, swipe: None, natural: natural_scrolling, tap }
     }
 
     /// Whether to keep the event from this Mac.
@@ -180,6 +210,7 @@ impl Reader {
             TAP_TIMED_OUT | TAP_STOPPED_BY_USER => {
                 // SAFETY: the tap is alive, for it called this.
                 unsafe { CGEventTapEnable(self.tap, true) }
+                self.swipe = None; // its end may have gone by
                 self.catch_up();
                 false
             }
@@ -212,6 +243,7 @@ impl Reader {
                 };
                 self.gate.wheel(dx, dy)
             }
+            DOCK_GESTURE => self.swipe(event),
             SYSTEM_DEFINED => match media::read(event) {
                 Some((usage, down, repeat)) => self.gate.key(Key {
                     usage,
@@ -226,6 +258,60 @@ impl Reader {
             KEY_DOWN | KEY_UP | FLAGS_CHANGED => self.key(kind, event),
             _ => false,
         }
+    }
+
+    fn swipe(&mut self, event: Ref) -> bool {
+        if field(event, GESTURE_KIND) != DOCK_SWIPE {
+            return self.gate.remote();
+        }
+        let phase = field(event, GESTURE_PHASE);
+        if phase == PHASE_BEGAN {
+            self.swipe = None; // the end of the last one may have been missed
+        }
+        let remote = self.gate.remote();
+        // One whose beginning was missed may have been told already.
+        let unseen = Swipe { away: remote, told: phase != PHASE_BEGAN };
+        let mut swipe = self.swipe.take().unwrap_or(unseen);
+        if !swipe.told && phase != PHASE_CANCELLED {
+            if let Some(way) = self.way(event, phase == PHASE_ENDED) {
+                swipe.told = true;
+                if swipe.away == remote {
+                    self.gate.swipe(way);
+                }
+            }
+        }
+        let away = swipe.away;
+        if phase != PHASE_ENDED && phase != PHASE_CANCELLED {
+            self.swipe = Some(swipe);
+        }
+        away
+    }
+
+    /// Which way the fingers go, once that is clear.
+    fn way(&self, event: Ref, ended: bool) -> Option<Way> {
+        // SAFETY: a live event.
+        let value = |field| unsafe { CGEventGetDoubleValueField(event, field) };
+        let across = match field(event, SWIPE_AXIS) {
+            1 => true,
+            2 => false,
+            _ => return None,
+        };
+        let far = value(SWIPE_FAR);
+        let speed = value(if across { SWIPE_SPEED_ACROSS } else { SWIPE_SPEED_ALONG });
+        let more = if far.abs() >= SWIPE_LEAST {
+            far > 0.0
+        } else if ended && speed.abs() >= FLICK_LEAST {
+            speed > 0.0
+        } else {
+            return None;
+        };
+        // Left is to the next desktop, whichever way the fingers went for it.
+        Some(match (across, more) {
+            (true, true) => Way::Left,
+            (true, false) => Way::Right,
+            (false, more) if more == (self.natural)() => Way::Down,
+            (false, _) => Way::Up,
+        })
     }
 
     fn mods(&self) -> u8 {

@@ -22,6 +22,10 @@ class FingersTest : Fingers.Hands {
         if (did.lastOrNull() != "scroll") did += "scroll"
     }
 
+    override fun swiped(way: Fingers.Way) {
+        did += way.name
+    }
+
     override fun button(button: Int, down: Boolean) {
         did += "$button ${if (down) "down" else "up"}"
     }
@@ -111,6 +115,50 @@ class FingersTest : Fingers.Hands {
         assertEquals(listOf("scroll"), did)
         assertTrue("$scrolled", scrolled > before)
         assertEquals(null, wake)
+    }
+
+    @Test
+    fun `three fingers swipe once for each touch`() {
+        val ways = listOf(0f to -100f, 0f to 100f, -100f to 10f, 100f to 10f)
+        for ((dx, dy) in ways) {
+            touch(3)
+            drag(3, dx, dy)
+            lift()
+            pass(500)
+        }
+        assertEquals(listOf("UP", "DOWN", "LEFT", "RIGHT"), did)
+    }
+
+    @Test
+    fun `the ways have the numbers that Rust knows`() {
+        assertEquals(listOf("UP", "DOWN", "LEFT", "RIGHT"), Fingers.Way.values().map { it.name })
+    }
+
+    @Test
+    fun `a quick swipe counts and a small one does not`() {
+        touch(3)
+        pass(20)
+        fingers.moved(3, 0f, -60f, now)
+        lift()
+        touch(3)
+        drag(3, 20f, 0f)
+        lift()
+        pass(500)
+        assertEquals(listOf("UP"), did)
+    }
+
+    @Test
+    fun `fingers that come and go are no swipe`() {
+        touch(3)
+        fingers.changed(4, 0f, 0f, now)
+        drag(4, 0f, -100f)
+        lift()
+        touch(3)
+        fingers.changed(2, 50f, 50f, now)
+        drag(2, 0f, -100f)
+        lift()
+        pass(500)
+        assertEquals(emptyList<String>(), did)
     }
 
     @Test

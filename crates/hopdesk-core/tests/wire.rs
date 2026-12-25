@@ -1,4 +1,4 @@
-use hopdesk_core::wire::{DragStep, Frame, Hello, Key, Os, Screen, ALT, SHIFT};
+use hopdesk_core::wire::{DragStep, Frame, Hello, Key, Os, Screen, Way, ALT, SHIFT};
 
 fn key(char: &str) -> Key {
     Key { usage: 4, down: true, repeat: true, dead: false, mods: SHIFT, char: char.into() }
@@ -63,6 +63,17 @@ fn what_is_said_about_a_drag_reads_as_it_was_written() {
         assert_eq!(Frame::decode(&bytes[..6]), None);
     }
     assert_eq!(Frame::decode(&[1, 10, 0, 0, 0, 7, 5]), None);
+}
+
+#[test]
+fn a_swipe_reads_as_it_was_written() {
+    for (n, way) in [Way::Up, Way::Down, Way::Left, Way::Right].into_iter().enumerate() {
+        let frame = Frame::Swipe { session: 7, way };
+        assert_eq!(frame.encode().unwrap(), [1, 11, 0, 0, 0, 7, n as u8]);
+        assert_eq!(Frame::decode(&frame.encode().unwrap()), Some(frame));
+    }
+    assert_eq!(Frame::decode(&[1, 11, 0, 0, 0, 7, 4]), None);
+    assert_eq!(Frame::decode(&[1, 11, 0, 0, 0, 7]), None);
 }
 
 #[test]

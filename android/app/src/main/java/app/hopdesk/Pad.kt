@@ -46,6 +46,10 @@ class Pad(context: Context, private val look: Look, private val typed: () -> Uni
     private val fingers: Fingers = Fingers(object : Fingers.Hands {
         override fun moved(dx: Double, dy: Double) = Native.moved(dx, dy)
         override fun scrolled(dx: Double, dy: Double) = Native.scrolled(dx, dy)
+        override fun swiped(way: Fingers.Way) {
+            Native.swiped(way.ordinal.toByte())
+            typed()
+        }
         override fun button(button: Int, down: Boolean) {
             Native.button(button.toByte(), down)
             this@Pad.down = down
@@ -109,7 +113,7 @@ class Pad(context: Context, private val look: Look, private val typed: () -> Uni
         if (told > 0f) {
             ink.alpha = (told * 255).toInt()
             HINTS.forEachIndexed { i, line ->
-                canvas.drawText(line, width / 2f, height / 2f + (i - 1.2f) * ink.textSize * 1.8f, ink)
+                canvas.drawText(line, width / 2f, height / 2f + (i - 1.7f) * ink.textSize * 1.8f, ink)
             }
             more = usedAt != 0L
         }
@@ -262,7 +266,8 @@ class Pad(context: Context, private val look: Look, private val typed: () -> Uni
         private const val RING = 280f
         private val HINTS = listOf(
             "Tap to click", "Tap with two fingers to right-click",
-            "Move two fingers to scroll", "Tap, then hold, to drag",
+            "Move two fingers to scroll", "Swipe up with three to see all windows",
+            "Tap, then hold, to drag",
         )
         private val KEYS = mapOf(
             KeyEvent.KEYCODE_DEL to "Backspace",
