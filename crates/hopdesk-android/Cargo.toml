@@ -5,7 +5,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+# Only the Android app uses it, so it stays off crates.io.
+publish = false
 
 [lib]
 name = "hopdesk_android"

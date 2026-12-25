@@ -224,6 +224,18 @@ git clone https://github.com/bahdotsh/hopdesk.git
 cd hopdesk
 ```
 
+On Windows and Linux, once you have what the sections below ask for, you can also
+build the newest release straight from [crates.io](https://crates.io/crates/hopdesk),
+without the code:
+
+```sh
+cargo install --locked hopdesk
+```
+
+Keep `--locked`: without it, Cargo picks newer versions of some libraries that do
+not build. On a Mac, build the app as below instead, because macOS gives its
+permissions to an app and not to a bare program.
+
 **macOS.** You need the Xcode command line tools (`xcode-select --install`).
 
 ```sh
