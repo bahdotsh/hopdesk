@@ -224,9 +224,9 @@ git clone https://github.com/bahdotsh/hopdesk.git
 cd hopdesk
 ```
 
-On Windows and Linux, once you have what the sections below ask for, you can also
-build the newest release straight from [crates.io](https://crates.io/crates/hopdesk),
-without the code:
+Releases after 0.2.0 are also on [crates.io](https://crates.io/crates/hopdesk). On
+Windows and Linux, once you have what the sections below ask for, you can build the
+newest one from there, without the code:
 
 ```sh
 cargo install --locked hopdesk
