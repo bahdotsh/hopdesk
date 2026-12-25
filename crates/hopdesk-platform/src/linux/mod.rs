@@ -16,7 +16,7 @@ use std::sync::Arc;
 use hopdesk_core::gate::Gate;
 use hopdesk_core::keymap::{is_modifier, CAPS_LOCK, LINUX_CODES};
 use hopdesk_core::layout::{Monitor, Side};
-use hopdesk_core::wire::Os;
+use hopdesk_core::wire::{Os, Way};
 
 use crate::{lock, Clipboard, Inject, Platform, Shell};
 
@@ -57,6 +57,24 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
 
 fn is_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+/// The desktop's own shortcuts, as they are when nobody changed them.
+fn swipe_keys(way: Way) -> &'static [&'static str] {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    swipe_keys_on(&desktop, way)
+}
+
+fn swipe_keys_on(desktop: &str, way: Way) -> &'static [&'static str] {
+    if !desktop.split(':').any(|name| name.eq_ignore_ascii_case("KDE")) {
+        return crate::swipe_keys(Os::Linux, way);
+    }
+    match way {
+        Way::Up => &["LGui", "W"],
+        Way::Down => &["LGui", "D"],
+        Way::Left => &["LGui", "LCtrl", "Right"],
+        Way::Right => &["LGui", "LCtrl", "Left"],
+    }
 }
 
 pub fn native(gate: Arc<Gate>, state: &Path) -> Result<Arc<dyn Platform>, String> {
@@ -145,6 +163,10 @@ impl Platform for Wayland {
         Box::new(hands::EiInject { hands, shared: self.shared.clone(), asker })
     }
 
+    fn swipe_keys(&self, way: Way) -> &'static [&'static str] {
+        swipe_keys(way)
+    }
+
     fn typed(&self, usage: u16, shift: bool) -> String {
         self.shared.keys.typed(usage, shift)
     }
@@ -181,5 +203,13 @@ mod tests {
         }
         assert_eq!(code_of(0), None);
         assert_eq!(button_of(0x120), None);
+    }
+
+    #[test]
+    fn kde_has_swipe_keys_of_its_own() {
+        assert_eq!(swipe_keys_on("KDE", Way::Up), ["LGui", "W"]);
+        for desktop in ["ubuntu:GNOME", "XFCE", ""] {
+            assert_eq!(swipe_keys_on(desktop, Way::Up), ["LGui"]);
+        }
     }
 }

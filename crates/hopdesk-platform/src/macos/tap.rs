@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 
 use hopdesk_core::gate::Gate;
 use hopdesk_core::keymap::{is_modifier, kind};
-use hopdesk_core::wire::{Key, ALT, ALTGR, CTRL, GUI, SHIFT};
+use hopdesk_core::wire::{Key, Way, ALT, ALTGR, CTRL, GUI, SHIFT};
 
 use super::ffi::*;
 use super::layout::KeyboardLayout;
@@ -17,6 +17,19 @@ use crate::{lock, MARK};
 /// Points to a wheel notch, for devices that scroll by the point.
 pub const POINTS_PER_NOTCH: i32 = 40;
 
+/// How far three fingers go before it is a swipe, or how quick they are when
+/// they leave sooner than that.
+const SWIPE_LEAST: f64 = 0.1;
+const FLICK_LEAST: f64 = 1.0;
+
+/// A gesture for the Dock, from its first event to its last.
+struct Swipe {
+    /// It began with the pointer on another device, so none of it is for this
+    /// one, even if the pointer comes back meanwhile.
+    away: bool,
+    told: bool,
+}
+
 /// Lives on the tap's thread.
 pub struct Reader {
     gate: Arc<Gate>,
@@ -24,6 +37,7 @@ pub struct Reader {
     /// Held modifier keys, one bit for each usage from 0xE0.
     held: u8,
     dead: u32,
+    swipe: Option<Swipe>,
     tap: Ref,
 }
 
@@ -74,6 +88,7 @@ fn run(mut reader: Reader, ready: &mpsc::Sender<Option<AtomicPtr<c_void>>>) {
         FLAGS_CHANGED,
         SCROLL,
         SYSTEM_DEFINED,
+        DOCK_GESTURE,
     ];
     let mask = kinds.iter().fold(0u64, |mask, kind| mask | 1 << kind);
     // SAFETY: `reader` outlives the tap, which is invalidated below, and the
@@ -171,7 +186,7 @@ fn field(event: Ref, field: u32) -> i64 {
 
 impl Reader {
     pub fn new(gate: Arc<Gate>, layout: Arc<KeyboardLayout>) -> Reader {
-        Reader { gate, layout, held: 0, dead: 0, tap: std::ptr::null() }
+        Reader { gate, layout, held: 0, dead: 0, swipe: None, tap: std::ptr::null() }
     }
 
     /// Whether to keep the event from this Mac.
@@ -212,6 +227,7 @@ impl Reader {
                 };
                 self.gate.wheel(dx, dy)
             }
+            DOCK_GESTURE => self.swipe(event),
             SYSTEM_DEFINED => match media::read(event) {
                 Some((usage, down, repeat)) => self.gate.key(Key {
                     usage,
@@ -226,6 +242,47 @@ impl Reader {
             KEY_DOWN | KEY_UP | FLAGS_CHANGED => self.key(kind, event),
             _ => false,
         }
+    }
+
+    fn swipe(&mut self, event: Ref) -> bool {
+        if field(event, GESTURE_KIND) != DOCK_SWIPE {
+            return self.gate.remote();
+        }
+        let phase = field(event, GESTURE_PHASE);
+        if phase == PHASE_BEGAN {
+            self.swipe = None; // the end of the last one may have been missed
+        }
+        let remote = self.gate.remote();
+        let mut swipe = self.swipe.take().unwrap_or(Swipe { away: remote, told: false });
+        // SAFETY: a live event.
+        let value = |field| unsafe { CGEventGetDoubleValueField(event, field) };
+        let (far, speed) = (value(SWIPE_FAR), value(SWIPE_SPEED));
+        let forward = if far.abs() >= SWIPE_LEAST {
+            Some(far > 0.0)
+        } else if phase == PHASE_ENDED && speed.abs() >= FLICK_LEAST {
+            Some(speed > 0.0)
+        } else {
+            None
+        };
+        // Named for the fingers, with natural scrolling.
+        let way = match (field(event, SWIPE_AXIS), forward) {
+            (1, Some(true)) => Some(Way::Right),
+            (1, Some(false)) => Some(Way::Left),
+            (2, Some(true)) => Some(Way::Up),
+            (2, Some(false)) => Some(Way::Down),
+            _ => None,
+        };
+        if let Some(way) = way.filter(|_| !swipe.told && phase != PHASE_CANCELLED) {
+            swipe.told = true;
+            if swipe.away == remote {
+                self.gate.swipe(way);
+            }
+        }
+        let away = swipe.away;
+        if phase != PHASE_ENDED && phase != PHASE_CANCELLED {
+            self.swipe = Some(swipe);
+        }
+        away
     }
 
     fn mods(&self) -> u8 {

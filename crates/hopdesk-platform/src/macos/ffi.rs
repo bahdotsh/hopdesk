@@ -36,6 +36,9 @@ pub const FLAGS_CHANGED: u32 = 12;
 /// NX_SYSDEFINED: the volume and play keys, among others.
 pub const SYSTEM_DEFINED: u32 = 14;
 pub const SCROLL: u32 = 22;
+/// Not in the headers: a trackpad gesture for the Dock, such as a swipe with
+/// three fingers.
+pub const DOCK_GESTURE: u32 = 30;
 pub const OTHER_DOWN: u32 = 25;
 pub const OTHER_UP: u32 = 26;
 pub const OTHER_DRAGGED: u32 = 27;
@@ -54,6 +57,19 @@ pub const SCROLL_CONTINUOUS: u32 = 88;
 pub const SCROLL_POINTS_Y: u32 = 96;
 pub const SCROLL_POINTS_X: u32 = 97;
 pub const USER_DATA: u32 = 42;
+// Not in the headers either. What a DOCK_GESTURE says, as macOS 27 sends it.
+pub const GESTURE_KIND: u32 = 110;
+/// 1 across, 2 along. A pinch is another.
+pub const SWIPE_AXIS: u32 = 123;
+/// How far so far, where 1 is about a whole screen.
+pub const SWIPE_FAR: u32 = 124;
+/// How quick it was when the fingers left.
+pub const SWIPE_SPEED: u32 = 129;
+pub const GESTURE_PHASE: u32 = 132;
+pub const DOCK_SWIPE: i64 = 23;
+pub const PHASE_BEGAN: i64 = 1;
+pub const PHASE_ENDED: i64 = 4;
+pub const PHASE_CANCELLED: i64 = 8;
 
 pub const CAPS: u64 = 0x1_0000;
 pub const SHIFT_FLAG: u64 = 0x2_0000;
@@ -82,6 +98,11 @@ unsafe extern "C-unwind" {
     ) -> Ref;
     pub fn CGEventTapEnable(tap: Ref, enable: bool);
     pub fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
+    pub fn CGEventGetDoubleValueField(event: Ref, field: u32) -> f64;
+    #[cfg(test)]
+    pub fn CGEventSetDoubleValueField(event: Ref, field: u32, value: f64);
+    #[cfg(test)]
+    pub fn CGEventSetType(event: Ref, kind: u32);
     pub fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
     pub fn CGEventGetFlags(event: Ref) -> u64;
     pub fn CGEventSetFlags(event: Ref, flags: u64);

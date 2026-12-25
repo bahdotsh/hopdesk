@@ -165,6 +165,12 @@ pub enum Frame {
         /// The device the step is about, where it is about one.
         device: String,
     },
+    /// Three fingers swiped, and the receiver does what its system does then.
+    /// Older versions drop it.
+    Swipe {
+        session: u32,
+        way: Way,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +196,23 @@ impl DragStep {
     }
 }
 
+/// Which way three fingers went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Way {
+    Up = 0,
+    Down = 1,
+    Left = 2,
+    Right = 3,
+}
+
+impl Way {
+    pub fn read(byte: u8) -> Option<Way> {
+        use Way::*;
+        [Up, Down, Left, Right].into_iter().find(|way| *way as u8 == byte)
+    }
+}
+
 const POINTER: u8 = 1;
 const SCROLL: u8 = 2;
 const KEY: u8 = 3;
@@ -200,6 +223,7 @@ const CLAIM: u8 = 7;
 const HELLO: u8 = 8;
 const PING: u8 = 9;
 const DRAG: u8 = 10;
+const SWIPE: u8 = 11;
 
 impl Frame {
     /// The bytes to send, or `None` for a frame too large to be one.
@@ -255,6 +279,11 @@ impl Frame {
                 out.push(*step as u8);
                 out.extend(device.as_bytes());
             }
+            Frame::Swipe { session, way } => {
+                out.push(SWIPE);
+                out.extend(session.to_be_bytes());
+                out.push(*way as u8);
+            }
         }
         (out.len() <= MAX_FRAME).then_some(out)
     }
@@ -306,6 +335,11 @@ impl Frame {
                 let [step] = r.take()?;
                 let step = DragStep::read(step)?;
                 Frame::Drag { session, step, device: r.text()? }
+            }
+            SWIPE => {
+                let session = r.u32()?;
+                let [way] = r.take()?;
+                Frame::Swipe { session, way: Way::read(way)? }
             }
             _ => return None,
         };

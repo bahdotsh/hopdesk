@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hopdesk_core::layout::{Monitor, Side};
-use hopdesk_core::wire::Os;
+use hopdesk_core::wire::{Os, Way};
 
 /// Marks the events this app sends, so its own hooks let them by.
 pub const MARK: i64 = 0x486F_7064;
@@ -50,6 +50,11 @@ pub trait Platform: Send + Sync {
     /// Acts as this device's keyboard and mouse, for one thread. Everything it
     /// sends is marked, so the hook ignores it.
     fn injector(&self) -> Box<dyn Inject>;
+    /// The keys that do here what a swipe with three fingers does, by their
+    /// names, in the order they go down.
+    fn swipe_keys(&self, way: Way) -> &'static [&'static str] {
+        swipe_keys(self.os(), way)
+    }
     /// What this key types on the layout in use, or an empty string.
     fn typed(&self, usage: u16, shift: bool) -> String;
     /// The app in front, as it is named in the list of terminals.
@@ -107,6 +112,28 @@ pub trait Platform: Send + Sync {
     /// The pretend screen, when this is a pretend computer.
     fn fake(&self) -> Option<&fake::Fake> {
         None
+    }
+}
+
+fn swipe_keys(os: Os, way: Way) -> &'static [&'static str] {
+    match (os, way) {
+        // Mission Control, App Exposé, and the next desktop. With natural
+        // scrolling, what is on the screen goes with the fingers.
+        (Os::Macos, Way::Up) => &["LCtrl", "Up"],
+        (Os::Macos, Way::Down) => &["LCtrl", "Down"],
+        (Os::Macos, Way::Left) => &["LCtrl", "Right"],
+        (Os::Macos, Way::Right) => &["LCtrl", "Left"],
+        // Task View, the desktop, and the other apps.
+        (Os::Windows, Way::Up) => &["LGui", "Tab"],
+        (Os::Windows, Way::Down) => &["LGui", "D"],
+        (Os::Windows, Way::Left) => &["LAlt", "LShift", "Tab"],
+        (Os::Windows, Way::Right) => &["LAlt", "Tab"],
+        // GNOME, and what most others share with it.
+        (Os::Linux, Way::Up) => &["LGui"],
+        (Os::Linux, Way::Down) => &["LGui", "D"],
+        (Os::Linux, Way::Left) => &["LCtrl", "LAlt", "Right"],
+        (Os::Linux, Way::Right) => &["LCtrl", "LAlt", "Left"],
+        (Os::Android, _) => &[],
     }
 }
 

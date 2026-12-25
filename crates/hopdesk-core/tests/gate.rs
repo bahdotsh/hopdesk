@@ -4,7 +4,7 @@ use std::sync::Arc;
 use hopdesk_core::gate::{Event, Gate};
 use hopdesk_core::keymap::named;
 use hopdesk_core::layout::Monitor;
-use hopdesk_core::wire::{Key, ALT, CTRL, SHIFT};
+use hopdesk_core::wire::{Key, Way, ALT, CTRL, SHIFT};
 
 fn key(name: &str, down: bool, repeat: bool, mods: u8) -> Key {
     Key { usage: named(name).unwrap(), down, repeat, dead: false, mods, char: String::new() }
@@ -35,6 +35,20 @@ fn a_controlled_device_learns_of_activity_but_not_of_the_key() {
     let g = gate(false, true);
     assert!(!g.key(key("A", true, false, 0)));
     assert_eq!(g.drain(), [Event::Activity]);
+}
+
+#[test]
+fn a_swipe_goes_where_the_input_goes() {
+    assert!(gate(true, false).swipe(Way::Up));
+    for (remote, watching, event) in [
+        (true, false, Some(Event::Swipe(Way::Up))),
+        (false, true, Some(Event::Activity)),
+        (false, false, None),
+    ] {
+        let g = gate(remote, watching);
+        assert_eq!(g.swipe(Way::Up), remote);
+        assert_eq!(g.drain().into_iter().next(), event);
+    }
 }
 
 #[test]

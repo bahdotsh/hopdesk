@@ -320,15 +320,32 @@ settings page. Then tap a computer to control it.
 | Right-click | Tap with two fingers |
 | Middle-click | Tap with three fingers |
 | Scroll | Slide two fingers |
+| Show all windows, or the desktop | Swipe up or down with three fingers |
+| Switch desktops, or apps on Windows | Swipe left or right with three fingers |
 | Drag | Tap, then touch again and keep the finger down |
 | Type | **Keyboard** opens the phone's own keyboard, in any language it has |
 
-Ctrl and the other modifiers stay held until the next key or click.
+Ctrl and the other modifiers stay held until the next key, click or swipe.
 
 **Clipboard** lists what was copied lately, on the phone or on a computer. Tap an
 item to copy it again. You can also save or share files from there. The list is
 gone when the app ends. To copy a file on the phone, choose "Copy to clipboard" in
 its file manager: a plain "Copy" may never leave that app.
+
+### Swipes with three fingers
+
+They work from a phone and from a Mac's trackpad, and do what they usually do on
+the computer that you control:
+
+| Swipe | Windows | Mac | Linux |
+| --- | --- | --- | --- |
+| Up | Task View | Mission Control | All windows |
+| Down | The desktop | App Exposé | The desktop |
+| Left or right | Another app | The next desktop | The next workspace |
+
+A swipe down after one up goes back. hopdesk presses that system's own shortcuts
+for this, so a swipe does nothing where you have changed or switched off the
+shortcut. GNOME by itself has none for the desktop, though Ubuntu does.
 
 ### From the command line
 
@@ -532,6 +549,9 @@ log first: it can name your devices and their addresses.
 
 - While secure input is on (a password field, or a terminal's Secure Keyboard
   Entry), the Mac's keyboard and mouse stay on it. hopdesk says why.
+- Swipes go to another device only if they do something on the Mac too: see
+  **System Settings > Trackpad > More Gestures**. If you chose four fingers there,
+  it is four for hopdesk as well.
 - If macOS does not let hopdesk read the folder you copied from, the settings page
   says so and links to the setting.
 
@@ -564,6 +584,8 @@ The desktop allows no more than this:
 - A phone controls computers but is not controlled.
 - It lets go when its app is not in front, and files may then stop on their way.
   Keep the app open until they have arrived.
+- Some phones use three fingers themselves, as for a screenshot. Switch that off in
+  the phone's settings to swipe with three in hopdesk.
 
 </details>
 
@@ -593,6 +615,8 @@ The desktop allows no more than this:
 <details>
 <summary><b>All systems</b></summary>
 
+- Swipes with three fingers on the trackpad of a Windows or Linux computer stay on
+  it. Both devices need a version of hopdesk that knows swipes.
 - A lost connection is noticed after about a second. The hotkey does not wait.
 - A device is in one group at a time. To add one, make the code on a linked
   computer and use it on the new device. A linked device that uses another group's

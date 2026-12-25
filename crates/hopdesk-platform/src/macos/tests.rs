@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use hopdesk_core::gate::{Event, Gate};
 use hopdesk_core::keymap::named;
+use hopdesk_core::wire::Way;
 use objc2_app_kit::NSPasteboardTypeString;
 use objc2_foundation::NSString;
 
@@ -126,6 +127,57 @@ fn the_tap_turns_events_into_keys() {
         })
         .collect();
     assert_eq!(keys, [(usage("LShift"), 1), (usage("A"), 1), (usage("Left"), 1)]);
+}
+
+fn dock_swipe(axis: i64, phase: i64, far: f64, speed: f64) -> Owned {
+    let event = Owned(unsafe { CGEventCreate(std::ptr::null()) });
+    unsafe {
+        CGEventSetType(event.0, DOCK_GESTURE);
+        CGEventSetIntegerValueField(event.0, GESTURE_KIND, DOCK_SWIPE);
+        CGEventSetIntegerValueField(event.0, SWIPE_AXIS, axis);
+        CGEventSetIntegerValueField(event.0, GESTURE_PHASE, phase);
+        CGEventSetDoubleValueField(event.0, SWIPE_FAR, far);
+        CGEventSetDoubleValueField(event.0, SWIPE_SPEED, speed);
+    }
+    event
+}
+
+#[test]
+fn a_dock_swipe_is_told_once_and_stays_from_this_mac() {
+    let gate = Arc::new(Gate::default());
+    gate.set_remote(true);
+    let mut reader = Reader::new(gate.clone(), Arc::default());
+    let mut feed =
+        |axis, phase, far, speed| reader.keep(DOCK_GESTURE, dock_swipe(axis, phase, far, speed).0);
+    // As a real one went.
+    assert!(feed(1, PHASE_BEGAN, -0.029, 0.0));
+    assert!(feed(1, 2, -0.084, 0.0));
+    assert!(gate.drain().is_empty());
+    assert!(feed(1, 2, -0.121, 0.0));
+    assert!(feed(1, 2, -0.31, 0.0));
+    assert!(feed(1, PHASE_ENDED, -0.31, -4.2));
+    assert_eq!(gate.drain(), [Event::Swipe(Way::Left)]);
+    // Short but quick, and short and slow.
+    assert!(feed(2, PHASE_BEGAN, 0.02, 0.0));
+    assert!(feed(2, PHASE_ENDED, 0.05, 3.0));
+    assert!(feed(2, PHASE_BEGAN, 0.02, 0.0));
+    assert!(feed(2, PHASE_ENDED, 0.05, 0.1));
+    assert_eq!(gate.drain(), [Event::Swipe(Way::Up)]);
+}
+
+#[test]
+fn a_swipe_ends_on_the_side_where_it_began() {
+    let gate = Arc::new(Gate::default());
+    let mut reader = Reader::new(gate.clone(), Arc::default());
+    let mut feed = |phase, far| reader.keep(DOCK_GESTURE, dock_swipe(1, phase, far, 0.0).0);
+    assert!(!feed(PHASE_BEGAN, 0.02));
+    gate.set_remote(true);
+    assert!(!feed(2, 0.3) && !feed(PHASE_ENDED, 0.3));
+    assert!(feed(PHASE_BEGAN, 0.02));
+    gate.set_remote(false);
+    assert!(feed(2, 0.3) && feed(PHASE_ENDED, 0.3));
+    assert!(!feed(PHASE_BEGAN, 0.02));
+    assert!(gate.drain().is_empty());
 }
 
 #[test]

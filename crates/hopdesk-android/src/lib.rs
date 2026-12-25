@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use hopdesk::app::{App, Options, RECEIVED};
 use hopdesk::phone::{folder_of, within, Touch};
 use hopdesk_core::gate::Gate;
-use hopdesk_core::wire::Os;
+use hopdesk_core::wire::{Os, Way};
 use hopdesk_net::lan::PeerEntry;
 use hopdesk_net::LINKED_ALREADY;
 use hopdesk_platform::phone::Phone;
@@ -255,6 +255,13 @@ pub extern "system" fn Java_app_hopdesk_Native_scrolled(
     dy: jdouble,
 ) {
     touch(|t| t.scrolled(dx, dy));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_hopdesk_Native_swiped(_: JNIEnv, _: JObject, way: jbyte) {
+    if let Some(way) = Way::read(way as u8) {
+        touch(|t| t.swiped(way));
+    }
 }
 
 #[no_mangle]

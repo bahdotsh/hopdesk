@@ -8,14 +8,18 @@ import kotlin.math.pow
  * Turns fingers into what a trackpad does. It knows nothing of Android, so a
  * test can play it: times are in milliseconds and distances in dp.
  *
- * One finger moves the pointer and two scroll. A tap clicks, with two fingers
+ * One finger moves the pointer, two scroll and three swipe. A tap clicks, with two fingers
  * the right button and with three the middle one. A tap and then a finger that
  * stays down holds the left button, to drag.
  */
 class Fingers(private val hands: Hands) {
+    /** In the order of the numbers that the Rust half knows them by. */
+    enum class Way { UP, DOWN, LEFT, RIGHT }
+
     interface Hands {
         fun moved(dx: Double, dy: Double)
         fun scrolled(dx: Double, dy: Double)
+        fun swiped(way: Way)
         fun button(button: Int, down: Boolean)
 
         /** Calls [Fingers.late] at this time, unless another time is set first. */
@@ -28,6 +32,11 @@ class Fingers(private val hands: Hands) {
     private var movedAt = 0L
     private var lastX = 0f
     private var lastY = 0f
+
+    /** How far three fingers went together, and whether that was a swipe. */
+    private var sweepX = 0f
+    private var sweepY = 0f
+    private var swiped = false
 
     /** The left button is down after a tap, until then, or while it drags. */
     private var heldUntil = 0L
@@ -44,6 +53,9 @@ class Fingers(private val hands: Hands) {
         if (most == 0 && count > 0) {
             downAt = now
             travel = 0f
+            sweepX = 0f
+            sweepY = 0f
+            swiped = false
             speedX = 0f
             speedY = 0f
             glideAt = 0
@@ -105,6 +117,10 @@ class Fingers(private val hands: Hands) {
         lastY = y
         movedAt = now
         travel += hypot(dx, dy)
+        if (most == 3 && count == 3 && !dragging) {
+            sweepX += dx
+            sweepY += dy
+        }
         if (now - downAt <= TAP_TIME && travel <= TAP_TRAVEL) return // still may be a tap
         val speed = hypot(dx, dy) / time
         when {
@@ -118,7 +134,21 @@ class Fingers(private val hands: Hands) {
                 speedX = speedX * 0.6f + dx / time * 0.4f
                 speedY = speedY * 0.6f + dy / time * 0.4f
             }
+            most == 3 && !swiped -> sweep()
         }
+    }
+
+    /** One swipe for each touch, as soon as it is clear which way it goes. */
+    private fun sweep() {
+        val across = abs(sweepX) > abs(sweepY)
+        if (maxOf(abs(sweepX), abs(sweepY)) < SWIPE) return
+        swiped = true
+        hands.swiped(
+            when {
+                across -> if (sweepX < 0) Way.LEFT else Way.RIGHT
+                else -> if (sweepY < 0) Way.UP else Way.DOWN
+            },
+        )
     }
 
     /** The time asked for with [Hands.wake] has come. */
@@ -147,6 +177,7 @@ class Fingers(private val hands: Hands) {
     companion object {
         const val TAP_TIME = 200L
         const val TAP_TRAVEL = 8f
+        const val SWIPE = 40f
         const val HOLD = 180L
         const val FRAME = 8L
 

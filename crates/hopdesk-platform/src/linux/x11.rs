@@ -14,7 +14,7 @@ use std::time::Duration;
 use hopdesk_core::gate::Gate;
 use hopdesk_core::keymap::LINUX_CODES;
 use hopdesk_core::layout::Monitor;
-use hopdesk_core::wire::Os;
+use hopdesk_core::wire::{Os, Way};
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyOrIdError;
 use x11rb::protocol::randr::ConnectionExt as _;
@@ -658,6 +658,10 @@ impl Platform for X11 {
             wheel: (0, 0),
             spare: Spare::default(),
         })
+    }
+
+    fn swipe_keys(&self, way: Way) -> &'static [&'static str] {
+        super::swipe_keys(way)
     }
 
     fn typed(&self, usage: u16, shift: bool) -> String {

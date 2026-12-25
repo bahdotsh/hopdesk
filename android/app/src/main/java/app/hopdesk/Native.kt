@@ -20,6 +20,9 @@ object Native {
     /** 120 to a notch of a wheel. */
     external fun scrolled(dx: Double, dy: Double)
 
+    /** Three fingers went up (0), down (1), left (2) or right (3). */
+    external fun swiped(way: Byte)
+
     /** 1 left, 2 right, 3 middle. */
     external fun button(button: Byte, down: Boolean)
 

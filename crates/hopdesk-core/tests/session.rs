@@ -9,7 +9,7 @@ use hopdesk_core::keymap::{named, Here, Translator};
 use hopdesk_core::layout::{Desk, Monitor, Places};
 use hopdesk_core::session::Role::{Controlled, Controlling, Idle};
 use hopdesk_core::session::{Host, Role, Session};
-use hopdesk_core::wire::{DragStep, Frame, Hello, Key, Os, ALT, CTRL, LATEST_POINTER, SHIFT};
+use hopdesk_core::wire::{DragStep, Frame, Hello, Key, Os, Way, ALT, CTRL, LATEST_POINTER, SHIFT};
 
 type Wire = (usize, usize);
 
@@ -119,6 +119,10 @@ impl Host for World<'_> {
     }
     fn scroll(&mut self, dx: i32, dy: i32) {
         self.body.log.push(format!("scroll {dx} {dy}"));
+    }
+    fn swipe(&mut self, way: Way) {
+        assert!(self.body.keys.is_empty(), "a modifier was held");
+        self.body.log.push(format!("swipe {way:?}"));
     }
     fn key(&mut self, usage: u16, down: bool, _: bool) {
         self.body.log.push(format!("key {usage} {down}"));
@@ -1062,4 +1066,31 @@ fn files_dropped_where_they_were_go_nowhere_after() {
     let haul = Frame::Drag { session: 2, step: DragStep::Haul, device: "c".into() };
     net.give(B, A, haul);
     assert!(net.drag(B).is_empty());
+}
+
+#[test]
+fn a_swipe_down_goes_back_from_all_windows_and_not_after_a_click() {
+    let mut net = Net::new(2);
+    net.push(A, 999., 400., 11., 0.);
+    net.settle();
+    assert_eq!(net.role(B), Controlled);
+    let swipe = |net: &mut Net, way| {
+        net.bodies[B].log.clear();
+        assert!(net.bodies[A].gate.swipe(way));
+        net.drain(A);
+        net.settle();
+        let swipes = net.bodies[B].log.iter().filter(|l| l.starts_with("swipe"));
+        swipes.cloned().collect::<Vec<_>>()
+    };
+    net.key(A, "LCtrl", true, CTRL);
+    assert_eq!(swipe(&mut net, Way::Down), ["swipe Down"]);
+    net.key(A, "LCtrl", false, 0);
+    assert_eq!(swipe(&mut net, Way::Up), ["swipe Up"]);
+    assert_eq!(swipe(&mut net, Way::Left), ["swipe Left"]);
+    assert_eq!(swipe(&mut net, Way::Down), ["swipe Up"]);
+    assert_eq!(swipe(&mut net, Way::Down), ["swipe Down"]);
+    swipe(&mut net, Way::Up);
+    net.button(A, true, 0);
+    net.button(A, false, 0);
+    assert_eq!(swipe(&mut net, Way::Down), ["swipe Down"]);
 }

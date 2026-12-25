@@ -14,7 +14,7 @@ use hopdesk_core::gate::Gate;
 use hopdesk_core::keymap::named;
 use hopdesk_core::layout::Monitor;
 use hopdesk_core::session::Role;
-use hopdesk_core::wire::{Key, Os, CTRL, GUI, SHIFT};
+use hopdesk_core::wire::{Key, Os, Way, CTRL, GUI, SHIFT};
 use hopdesk_net::lan::PeerEntry;
 use hopdesk_platform::fake::{Did, Fake, FakeClipboard, Seen};
 use hopdesk_platform::phone::Phone;
@@ -236,6 +236,12 @@ fn a_phone_works_a_computer_that_has_no_other_device() {
     until("only Ctrl stays held", || pc.seen().keys == keys(&["LCtrl"]));
     touch.let_go();
     touch.scrolled(0.0, 240.0);
+    touch.swiped(Way::Right);
+    until("a swipe switches apps", || {
+        let keys = [("LAlt", true), ("Tab", true), ("Tab", false), ("LAlt", false)];
+        let want = keys.map(|(name, down)| Did::Key(named(name).unwrap(), down));
+        pc.seen().log.windows(4).any(|did| *did == want)
+    });
     touch.button(1, true);
     until("the wheel and a button", || {
         let seen = pc.seen();
