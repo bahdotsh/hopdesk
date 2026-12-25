@@ -38,6 +38,8 @@ pub struct Reader {
     held: u8,
     dead: u32,
     swipe: Option<Swipe>,
+    /// Whether natural scrolling is on.
+    pub(super) natural: fn() -> bool,
     tap: Ref,
 }
 
@@ -184,9 +186,22 @@ fn field(event: Ref, field: u32) -> i64 {
     unsafe { CGEventGetIntegerValueField(event, field) }
 }
 
+/// The user can change it at any time. Quick enough for the tap, once a swipe.
+fn natural_scrolling() -> bool {
+    let mut valid = 0;
+    let key = string(c"com.apple.swipescrolldirection");
+    // SAFETY: plain calls with a live string.
+    let on = unsafe {
+        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+        CFPreferencesGetAppBooleanValue(key.0, kCFPreferencesAnyApplication, &raw mut valid)
+    };
+    on || valid == 0 // it is on until somebody changes it
+}
+
 impl Reader {
     pub fn new(gate: Arc<Gate>, layout: Arc<KeyboardLayout>) -> Reader {
-        Reader { gate, layout, held: 0, dead: 0, swipe: None, tap: std::ptr::null() }
+        let tap = std::ptr::null();
+        Reader { gate, layout, held: 0, dead: 0, swipe: None, natural: natural_scrolling, tap }
     }
 
     /// Whether to keep the event from this Mac.
@@ -195,6 +210,7 @@ impl Reader {
             TAP_TIMED_OUT | TAP_STOPPED_BY_USER => {
                 // SAFETY: the tap is alive, for it called this.
                 unsafe { CGEventTapEnable(self.tap, true) }
+                self.swipe = None; // its end may have gone by
                 self.catch_up();
                 false
             }
@@ -253,29 +269,15 @@ impl Reader {
             self.swipe = None; // the end of the last one may have been missed
         }
         let remote = self.gate.remote();
-        let mut swipe = self.swipe.take().unwrap_or(Swipe { away: remote, told: false });
-        // SAFETY: a live event.
-        let value = |field| unsafe { CGEventGetDoubleValueField(event, field) };
-        let (far, speed) = (value(SWIPE_FAR), value(SWIPE_SPEED));
-        let forward = if far.abs() >= SWIPE_LEAST {
-            Some(far > 0.0)
-        } else if phase == PHASE_ENDED && speed.abs() >= FLICK_LEAST {
-            Some(speed > 0.0)
-        } else {
-            None
-        };
-        // Named for the fingers, with natural scrolling.
-        let way = match (field(event, SWIPE_AXIS), forward) {
-            (1, Some(true)) => Some(Way::Right),
-            (1, Some(false)) => Some(Way::Left),
-            (2, Some(true)) => Some(Way::Up),
-            (2, Some(false)) => Some(Way::Down),
-            _ => None,
-        };
-        if let Some(way) = way.filter(|_| !swipe.told && phase != PHASE_CANCELLED) {
-            swipe.told = true;
-            if swipe.away == remote {
-                self.gate.swipe(way);
+        // One whose beginning was missed may have been told already.
+        let unseen = Swipe { away: remote, told: phase != PHASE_BEGAN };
+        let mut swipe = self.swipe.take().unwrap_or(unseen);
+        if !swipe.told && phase != PHASE_CANCELLED {
+            if let Some(way) = self.way(event, phase == PHASE_ENDED) {
+                swipe.told = true;
+                if swipe.away == remote {
+                    self.gate.swipe(way);
+                }
             }
         }
         let away = swipe.away;
@@ -283,6 +285,33 @@ impl Reader {
             self.swipe = Some(swipe);
         }
         away
+    }
+
+    /// Which way the fingers go, once that is clear.
+    fn way(&self, event: Ref, ended: bool) -> Option<Way> {
+        // SAFETY: a live event.
+        let value = |field| unsafe { CGEventGetDoubleValueField(event, field) };
+        let across = match field(event, SWIPE_AXIS) {
+            1 => true,
+            2 => false,
+            _ => return None,
+        };
+        let far = value(SWIPE_FAR);
+        let speed = value(if across { SWIPE_SPEED_ACROSS } else { SWIPE_SPEED_ALONG });
+        let more = if far.abs() >= SWIPE_LEAST {
+            far > 0.0
+        } else if ended && speed.abs() >= FLICK_LEAST {
+            speed > 0.0
+        } else {
+            return None;
+        };
+        // Left is to the next desktop, whichever way the fingers went for it.
+        Some(match (across, more) {
+            (true, true) => Way::Left,
+            (true, false) => Way::Right,
+            (false, more) if more == (self.natural)() => Way::Down,
+            (false, _) => Way::Up,
+        })
     }
 
     fn mods(&self) -> u8 {

@@ -341,11 +341,12 @@ the computer that you control:
 | --- | --- | --- | --- |
 | Up | Task View | Mission Control | All windows |
 | Down | The desktop | App Exposé | The desktop |
-| Left or right | Another app | The next desktop | The next workspace |
+| Left or right | The app used before | The next desktop | The next workspace |
 
-A swipe down after one up goes back. hopdesk presses that system's own shortcuts
-for this, so a swipe does nothing where you have changed or switched off the
-shortcut. GNOME by itself has none for the desktop, though Ubuntu does.
+A swipe down after one up goes back, and so does one up after one down. hopdesk
+presses that system's own shortcuts for this, so a swipe does nothing where you
+have changed or switched off the shortcut. GNOME by itself has none for the
+desktop, though Ubuntu does.
 
 ### From the command line
 

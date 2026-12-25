@@ -61,10 +61,12 @@ pub const USER_DATA: u32 = 42;
 pub const GESTURE_KIND: u32 = 110;
 /// 1 across, 2 along. A pinch is another.
 pub const SWIPE_AXIS: u32 = 123;
-/// How far so far, where 1 is about a whole screen.
+/// How far so far, where 1 is about a whole screen. Across, more than 0 is to
+/// the next desktop. Along, it is down with natural scrolling and up without.
 pub const SWIPE_FAR: u32 = 124;
-/// How quick it was when the fingers left.
-pub const SWIPE_SPEED: u32 = 129;
+/// How quick it was when the fingers left, with the same signs.
+pub const SWIPE_SPEED_ACROSS: u32 = 129;
+pub const SWIPE_SPEED_ALONG: u32 = 130;
 pub const GESTURE_PHASE: u32 = 132;
 pub const DOCK_SWIPE: i64 = 23;
 pub const PHASE_BEGAN: i64 = 1;
@@ -149,6 +151,9 @@ unsafe extern "C-unwind" {
 unsafe extern "C-unwind" {
     pub static kCFRunLoopCommonModes: Ref;
     pub static kCFBooleanTrue: Ref;
+    pub static kCFPreferencesAnyApplication: Ref;
+    pub fn CFPreferencesAppSynchronize(app: Ref) -> bool;
+    pub fn CFPreferencesGetAppBooleanValue(key: Ref, app: Ref, valid: *mut u8) -> bool;
     pub fn CFRelease(object: Ref);
     pub fn CFMachPortCreateRunLoopSource(allocator: Ref, port: Ref, order: c_long) -> Ref;
     pub fn CFMachPortInvalidate(port: Ref);

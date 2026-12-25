@@ -664,6 +664,10 @@ impl Platform for X11 {
         super::swipe_keys(way)
     }
 
+    fn swipe_stays(&self, way: Way) -> bool {
+        super::swipe_stays(way)
+    }
+
     fn typed(&self, usage: u16, shift: bool) -> String {
         learn_state(&self.conn, &self.keys);
         self.keys.typed(usage, shift)

@@ -120,9 +120,11 @@ impl Host for World<'_> {
     fn scroll(&mut self, dx: i32, dy: i32) {
         self.body.log.push(format!("scroll {dx} {dy}"));
     }
-    fn swipe(&mut self, way: Way) {
+    /// Going to the left ends what is shown here, as on Windows.
+    fn swipe(&mut self, way: Way) -> bool {
         assert!(self.body.keys.is_empty(), "a modifier was held");
         self.body.log.push(format!("swipe {way:?}"));
+        way != Way::Left
     }
     fn key(&mut self, usage: u16, down: bool, _: bool) {
         self.body.log.push(format!("key {usage} {down}"));
@@ -1069,7 +1071,7 @@ fn files_dropped_where_they_were_go_nowhere_after() {
 }
 
 #[test]
-fn a_swipe_down_goes_back_from_all_windows_and_not_after_a_click() {
+fn a_swipe_goes_back_from_what_another_showed() {
     let mut net = Net::new(2);
     net.push(A, 999., 400., 11., 0.);
     net.settle();
@@ -1085,12 +1087,26 @@ fn a_swipe_down_goes_back_from_all_windows_and_not_after_a_click() {
     net.key(A, "LCtrl", true, CTRL);
     assert_eq!(swipe(&mut net, Way::Down), ["swipe Down"]);
     net.key(A, "LCtrl", false, 0);
+    // From the desktop with a swipe up, and from all windows with one down.
+    assert_eq!(swipe(&mut net, Way::Up), ["swipe Down"]);
     assert_eq!(swipe(&mut net, Way::Up), ["swipe Up"]);
-    assert_eq!(swipe(&mut net, Way::Left), ["swipe Left"]);
+    assert_eq!(swipe(&mut net, Way::Right), ["swipe Right"]);
     assert_eq!(swipe(&mut net, Way::Down), ["swipe Up"]);
-    assert_eq!(swipe(&mut net, Way::Down), ["swipe Down"]);
+    // Not when the way across ended it, or left the desktop.
     swipe(&mut net, Way::Up);
+    swipe(&mut net, Way::Left);
+    assert_eq!(swipe(&mut net, Way::Down), ["swipe Down"]);
+    swipe(&mut net, Way::Right);
+    assert_eq!(swipe(&mut net, Way::Up), ["swipe Up"]);
+    // Shift alone chooses nothing. A key and a click do.
+    net.key(A, "LShift", true, SHIFT);
+    net.key(A, "LShift", false, 0);
+    assert_eq!(swipe(&mut net, Way::Down), ["swipe Up"]);
+    swipe(&mut net, Way::Up);
+    net.key(A, "Enter", true, 0);
+    net.key(A, "Enter", false, 0);
+    assert_eq!(swipe(&mut net, Way::Down), ["swipe Down"]);
     net.button(A, true, 0);
     net.button(A, false, 0);
-    assert_eq!(swipe(&mut net, Way::Down), ["swipe Down"]);
+    assert_eq!(swipe(&mut net, Way::Up), ["swipe Up"]);
 }

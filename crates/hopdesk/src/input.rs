@@ -285,7 +285,7 @@ impl Host for Hands {
         self.inject.scroll(dx, dy);
     }
 
-    fn swipe(&mut self, way: Way) {
+    fn swipe(&mut self, way: Way) -> bool {
         let keys = self.platform.swipe_keys(way).iter().filter_map(|name| named(name));
         let keys: Vec<u16> = keys.collect();
         for usage in &keys {
@@ -294,6 +294,7 @@ impl Host for Hands {
         for usage in keys.iter().rev() {
             self.key(*usage, false, false);
         }
+        self.platform.swipe_stays(way)
     }
 
     fn key(&mut self, usage: u16, down: bool, repeat: bool) {

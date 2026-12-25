@@ -130,6 +130,11 @@ class FingersTest : Fingers.Hands {
     }
 
     @Test
+    fun `the ways have the numbers that Rust knows`() {
+        assertEquals(listOf("UP", "DOWN", "LEFT", "RIGHT"), Fingers.Way.values().map { it.name })
+    }
+
+    @Test
     fun `a quick swipe counts and a small one does not`() {
         touch(3)
         pass(20)

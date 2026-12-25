@@ -55,6 +55,11 @@ pub trait Platform: Send + Sync {
     fn swipe_keys(&self, way: Way) -> &'static [&'static str] {
         swipe_keys(self.os(), way)
     }
+    /// Whether all windows, or the desktop, are still shown after a swipe this
+    /// way, so that the same keys end that.
+    fn swipe_stays(&self, way: Way) -> bool {
+        swipe_stays(self.os(), way)
+    }
     /// What this key types on the layout in use, or an empty string.
     fn typed(&self, usage: u16, shift: bool) -> String;
     /// The app in front, as it is named in the list of terminals.
@@ -123,17 +128,27 @@ fn swipe_keys(os: Os, way: Way) -> &'static [&'static str] {
         (Os::Macos, Way::Down) => &["LCtrl", "Down"],
         (Os::Macos, Way::Left) => &["LCtrl", "Right"],
         (Os::Macos, Way::Right) => &["LCtrl", "Left"],
-        // Task View, the desktop, and the other apps.
+        // Task View, the desktop, and the app used before. With Shift it would
+        // be the one not used for longest, which is not the way back.
         (Os::Windows, Way::Up) => &["LGui", "Tab"],
         (Os::Windows, Way::Down) => &["LGui", "D"],
-        (Os::Windows, Way::Left) => &["LAlt", "LShift", "Tab"],
-        (Os::Windows, Way::Right) => &["LAlt", "Tab"],
+        (Os::Windows, Way::Left | Way::Right) => &["LAlt", "Tab"],
         // GNOME, and what most others share with it.
         (Os::Linux, Way::Up) => &["LGui"],
         (Os::Linux, Way::Down) => &["LGui", "D"],
         (Os::Linux, Way::Left) => &["LCtrl", "LAlt", "Right"],
         (Os::Linux, Way::Right) => &["LCtrl", "LAlt", "Left"],
         (Os::Android, _) => &[],
+    }
+}
+
+fn swipe_stays(os: Os, way: Way) -> bool {
+    match (os, way) {
+        // Another app closes Task View.
+        (Os::Windows, Way::Left | Way::Right) => false,
+        // Not every desktop has a shortcut for this, so it may not be shown.
+        (Os::Linux, Way::Down) => false,
+        _ => true,
     }
 }
 
@@ -225,4 +240,23 @@ pub fn native(
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hopdesk_core::keymap::named;
+
+    #[test]
+    fn every_swipe_has_keys_that_there_are() {
+        for os in [Os::Macos, Os::Windows, Os::Linux] {
+            for way in [Way::Up, Way::Down, Way::Left, Way::Right] {
+                let keys = swipe_keys(os, way);
+                assert!(!keys.is_empty() && keys.iter().all(|k| named(k).is_some()), "{keys:?}");
+            }
+        }
+        // With natural scrolling, the next desktop comes from the right.
+        assert_eq!(swipe_keys(Os::Macos, Way::Left), ["LCtrl", "Right"]);
+        assert_eq!(swipe_keys(Os::Linux, Way::Left), ["LCtrl", "LAlt", "Right"]);
+    }
 }
