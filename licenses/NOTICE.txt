@@ -10,4 +10,4 @@ The source of this build:
 
 - hopdesk: https://github.com/bahdotsh/hopdesk, at the tag of this version.
 - The SDK: https://github.com/Offline-Protocol/offline-protocol-sdk, at the
-  commit that Cargo.lock names in hopdesk's source.
+  tag of the offline-protocol version that Cargo.lock names in hopdesk's source.
