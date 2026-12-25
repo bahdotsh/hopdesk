@@ -130,6 +130,29 @@ jobs:
           name: android-arm64
           path: dist/*
           if-no-files-found: error
+  # crates.io keeps what it gets for good, so this waits for every build. Only a
+  # pushed tag publishes: any other run checks that the crates would be accepted.
+  crates:
+    if: >-
+      !cancelled() && needs.desktop.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.android.result)
+    needs: [desktop, android]
+    runs-on: ubuntu-latest
+    # Stopped halfway, it would leave some crates published and some not.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+          rustup toolchain install stable --profile minimal
+      # Cargo publishes the members of the workspace in the order they need each
+      # other, and leaves out hopdesk-android, which says `publish = false`.
+      - if: github.event_name != 'push'
+        run: cargo publish --workspace --locked --dry-run
+      - if: github.event_name == 'push'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --workspace --locked
   publish:
     # The android job is skipped without a keystore, and that is fine.
     if: >-

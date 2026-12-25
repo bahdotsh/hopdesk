@@ -40,6 +40,17 @@ jobs:
         run: cargo test --workspace --locked
       - if: runner.os == 'Linux'
         run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --workspace --locked
+      # What a release would only find out after its tag is pushed. Cargo just warns
+      # about a missing description, but crates.io refuses the crate.
+      - if: runner.os == 'Linux'
+        run: |
+          cargo publish --workspace --locked --dry-run --no-verify
+          missing=$(cargo metadata --no-deps --locked --format-version 1 |
+            jq -r '.packages[] | select(.publish != [] and (.description // "") == "") | .name')
+          if [ -n "$missing" ]; then
+            echo "::error::no description in the Cargo.toml of:" $missing
+            exit 1
+          fi
       # It moves the pointer, so it asks to be told that nobody sits there.
       - if: runner.os != 'Linux'
         run: cargo test -p hopdesk-platform --test drag --locked
