@@ -12,7 +12,7 @@ android {
         applicationId = "app.hopdesk"
         minSdk = 26
         targetSdk = 36
-        versionName = "0.2.0"
+        versionName = "0.3.0"
         // 1.2.3 is 10203, so that each release counts as newer than the last.
         val (major, minor, patch) = versionName!!.substringBefore("-").split(".").map { it.toInt() }
         versionCode = major * 10000 + minor * 100 + patch

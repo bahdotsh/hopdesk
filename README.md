@@ -24,7 +24,7 @@ straight from one device to the other over your own network, encrypted. There is
 no server, no account and nothing to set up on a router.
 
 > [!NOTE]
-> hopdesk is young: the version is 0.2.0. macOS and Windows have had the most
+> hopdesk is young: the version is 0.3.0. macOS and Windows have had the most
 > use. Linux and Android have had less testing on real devices. The downloads are
 > not signed with a paid certificate, so macOS and Windows ask you to confirm the
 > first start. [Install](#install) says how.
@@ -91,6 +91,8 @@ What is different:
 - **Drag files across.** This works between Macs and Windows PCs, once you turn it
   on in the settings of both.
 - **Media keys follow too.** Volume and play keys go where the pointer is.
+- **Swipes with three fingers.** From a phone or a Mac's trackpad, they show all
+  windows or switch desktops on the computer that you control.
 - **No stuck keys.** If a connection drops, every key and button is let go on
   both sides, and hopdesk reconnects by itself.
 - **A way back, always.** **Ctrl+Alt+Shift+Esc** returns the pointer to your own
@@ -224,9 +226,9 @@ git clone https://github.com/bahdotsh/hopdesk.git
 cd hopdesk
 ```
 
-Releases after 0.2.0 are also on [crates.io](https://crates.io/crates/hopdesk). On
-Windows and Linux, once you have what the sections below ask for, you can build the
-newest one from there, without the code:
+From 0.3.0 on, releases are also on [crates.io](https://crates.io/crates/hopdesk).
+On Windows and Linux, once you have what the sections below ask for, you can build
+the newest one from there, without the code:
 
 ```sh
 cargo install --locked hopdesk
@@ -617,7 +619,7 @@ The desktop allows no more than this:
 <summary><b>All systems</b></summary>
 
 - Swipes with three fingers on the trackpad of a Windows or Linux computer stay on
-  it. Both devices need a version of hopdesk that knows swipes.
+  it. Both devices need hopdesk 0.3.0 or later: an older version ignores swipes.
 - A lost connection is noticed after about a second. The hotkey does not wait.
 - A device is in one group at a time. To add one, make the code on a linked
   computer and use it on the new device. A linked device that uses another group's

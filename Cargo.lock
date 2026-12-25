@@ -1705,7 +1705,7 @@ dependencies = [
 
 [[package]]
 name = "hopdesk"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "ctrlc",
@@ -1730,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "hopdesk-android"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "android_logger",
  "hopdesk",
@@ -1744,14 +1744,14 @@ dependencies = [
 
 [[package]]
 name = "hopdesk-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "hopdesk-net"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hopdesk-core",
  "libc",
@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "hopdesk-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ashpd",
  "futures-util",
