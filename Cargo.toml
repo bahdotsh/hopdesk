@@ -3,16 +3,16 @@ resolver = "2"
 members = ["crates/hopdesk", "crates/hopdesk-android", "crates/hopdesk-core", "crates/hopdesk-net", "crates/hopdesk-platform"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/bahdotsh/hopdesk"
 
 [workspace.dependencies]
-hopdesk-core = { path = "crates/hopdesk-core", version = "=0.2.0" }
-hopdesk-net = { path = "crates/hopdesk-net", version = "=0.2.0" }
-hopdesk-platform = { path = "crates/hopdesk-platform", version = "=0.2.0" }
+hopdesk-core = { path = "crates/hopdesk-core", version = "=0.3.0" }
+hopdesk-net = { path = "crates/hopdesk-net", version = "=0.3.0" }
+hopdesk-platform = { path = "crates/hopdesk-platform", version = "=0.3.0" }
 # Cargo.lock starts from the SDK's own: a later loro-internal does not build.
 offline-protocol = { version = "0.36.0", default-features = false, features = ["data", "file-store"] }
 offline-protocol-core = "0.36.0"
