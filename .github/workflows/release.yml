@@ -136,7 +136,7 @@ jobs:
     if: >-
       !cancelled() && needs.desktop.result == 'success' &&
       contains(fromJSON('["success", "skipped"]'), needs.android.result)
-    needs: [version, desktop, android]
+    needs: [desktop, android]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -144,22 +144,14 @@ jobs:
       - run: |
           sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
           rustup toolchain install stable --profile minimal
+      # Cargo publishes the members of the workspace in the order they need each
+      # other, and leaves out hopdesk-android, which says `publish = false`.
       - if: github.event_name != 'push'
-        run: cargo publish --dry-run --locked -p hopdesk-core -p hopdesk-net -p hopdesk-platform -p hopdesk
-      # Each crate needs the one before it. One that is there already is left
-      # alone, so a run that stopped halfway can be run again.
+        run: cargo publish --workspace --locked --dry-run
       - if: github.event_name == 'push'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          for crate in hopdesk-core hopdesk-net hopdesk-platform hopdesk; do
-            if curl -sf -o /dev/null -A hopdesk-release "https://crates.io/api/v1/crates/$crate/$VERSION"; then
-              echo "$crate $VERSION is on crates.io already"
-            else
-              cargo publish --locked -p "$crate"
-            fi
-          done
+        run: cargo publish --workspace --locked
   publish:
     # The android job is skipped without a keystore, and that is fine.
     if: >-
