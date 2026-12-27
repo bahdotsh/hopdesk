@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use crate::clips::{self, Able, Clips, Job, Moving};
 use crate::config::{make_private_dir, valid_places, Config};
 use crate::input::{Do, Input, Keys, Live, Note, Seat, Start, LOCKED};
+use crate::meet::{self, Act, Meet};
 use crate::{lock, os};
 
 const POLL: Duration = Duration::from_millis(500);
@@ -75,6 +76,8 @@ struct State {
     blocked_there: HashMap<String, String>,
     code: Option<(String, SystemTime)>,
     link_result: Option<Result<(), String>>,
+    /// Linking with a device that was found, without a code.
+    meet: Meet,
 }
 
 pub struct App {
@@ -128,6 +131,7 @@ impl App {
                 root: root.clone(),
                 key,
                 name: name.clone(),
+                os: platform.os(),
                 listen,
                 peers,
                 discovery,
@@ -152,6 +156,7 @@ impl App {
             blocked_there: HashMap::new(),
             code: None,
             link_result: None,
+            meet: Meet::new(&me, &name),
         };
         let notes = todo.clone();
         let able = Able::default();
@@ -342,6 +347,8 @@ impl App {
             }
             last = clock;
             self.look_blocked();
+            let acts = lock(&self.state).meet.tick(Instant::now());
+            self.do_acts(acts);
             count += 1;
             if !count.is_multiple_of(4) {
                 continue;
@@ -395,8 +402,15 @@ impl App {
                 drop(state);
                 self.follow_devices();
             }
-            Event::Refused { reason, .. } => {
-                lock(&self.state).link_result = Some(Err(refused(&reason)));
+            Event::Refused { peer, reason } => {
+                let mut state = lock(&self.state);
+                state.meet.done(&peer);
+                state.link_result = Some(Err(refused(&reason)));
+            }
+            Event::Meet { peer, body } => {
+                let grouped = self.is_grouped();
+                let acts = lock(&self.state).meet.hear(&peer, &body, grouped, Instant::now());
+                self.do_acts(acts);
             }
             Event::Message { peer, body } => {
                 if clips::route(&self.clips, &peer, &body) {
@@ -424,7 +438,69 @@ impl App {
         let devices = self.node.devices();
         let others = devices.iter().filter(|d| !d.this_device);
         self.input.ask(Do::Linked(others.map(|d| d.address.clone()).collect()));
-        self.rebuild(&lock(&self.state));
+        let mut state = lock(&self.state);
+        if let Some(peer) = state.meet.peer().filter(|peer| self.node.is_linked(peer)) {
+            let peer = peer.to_owned();
+            state.meet.done(&peer);
+        }
+        self.rebuild(&state);
+    }
+
+    // -- linking with a device that was found --------------------------------
+
+    /// Whether this device is linked with others.
+    fn is_grouped(&self) -> bool {
+        self.node.devices().iter().any(|d| !d.this_device)
+    }
+
+    /// Without holding the state, for the engine may take its time.
+    fn do_acts(&self, acts: Vec<Act>) {
+        for act in acts {
+            match act {
+                Act::Send(peer, body) => self.send(&peer, body),
+                Act::MakeCode(peer) => match self.node.create_agreed_code() {
+                    Ok(code) => self.send(&peer, meet::code(&code)),
+                    Err(why) => self.end_meet(&peer, why),
+                },
+                Act::UseCode { peer, code, leave } => {
+                    if let Err(why) = self.node.link_with_code(&code, leave) {
+                        self.end_meet(&peer, why);
+                    }
+                }
+                Act::Failed(why) => lock(&self.state).link_result = Some(Err(why)),
+            }
+        }
+    }
+
+    fn end_meet(&self, peer: &str, why: String) {
+        self.send(peer, meet::no());
+        let mut state = lock(&self.state);
+        state.meet.done(peer);
+        state.link_result = Some(Err(why));
+    }
+
+    /// Asks a device that was found to link with this one. Then the user says
+    /// on both that they show the same number.
+    pub fn ask_device(&self, address: &str) -> Result<(), String> {
+        let found = self.node.found().into_iter().find(|d| d.address == address);
+        let found = found.ok_or("That device is not on the network now.")?;
+        let grouped = self.is_grouped();
+        let mut state = lock(&self.state);
+        let acts = state.meet.ask(address, &found.name, grouped, Instant::now())?;
+        state.link_result = None;
+        drop(state);
+        self.do_acts(acts);
+        Ok(())
+    }
+
+    /// The user's answer to whether both devices show the number `shown`.
+    pub fn answer_device(&self, yes: bool, shown: &str) -> Result<(), String> {
+        let mut state = lock(&self.state);
+        let acts = state.meet.answer(yes, shown, Instant::now())?;
+        state.link_result = None;
+        drop(state);
+        self.do_acts(acts);
+        Ok(())
     }
 
     fn on_note(&self, note: Note) {
@@ -661,6 +737,10 @@ impl App {
     pub fn state(&self) -> Value {
         let (me, live, status) = (self.node.address(), self.input.live(), self.status_line());
         let barred = self.files_barred();
+        let found = self.node.found().into_iter().map(
+            |d| json!({ "address": d.address, "name": d.name, "os": d.os.map(|os| os.name()) }),
+        );
+        let found: Value = found.collect();
         let mut state = lock(&self.state);
         state.code.take_if(|(_, until)| *until < SystemTime::now());
         let state = &*state;
@@ -718,6 +798,8 @@ impl App {
             "permission": state.permission,
             "files_barred": barred,
             "nearby": live.near.len(),
+            "found": found,
+            "meet": state.meet.view(),
             "code": code,
             "link_result": result,
             "devices": devices.collect::<Value>(),
@@ -900,6 +982,9 @@ impl App {
                 Some(why) => cut(&format!("{name}: {why}"), 240),
                 None => format!("Controlling {name}"),
             };
+        }
+        if let Some(name) = state.meet.waiting() {
+            return format!("{name} wants to link: open Settings");
         }
         if let Some(why) = &state.blocked {
             return why.clone();

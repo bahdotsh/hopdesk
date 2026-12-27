@@ -39,7 +39,9 @@ Usage: hopdesk [--profile NAME] [COMMAND]
   open                 open the settings page, and start the app if need be
   settings             open the settings page
   status               show the devices and who has control
-  code                 make a code that links another device
+  nearby               show the devices on this network that can be linked
+  link DEVICE          link with one of them, or answer one that asks
+  code                 make a code, for a device that is not found
   link CODE            link this device with a code from another
       --leave            leave the devices it is linked with now
   unlink DEVICE        unlink a device
@@ -363,10 +365,67 @@ fn find(state: &serde_json::Value, wanted: Option<&str>) -> Result<String, Strin
     }
 }
 
+/// The one device of `found` that `wanted` means.
+fn pick(found: &serde_json::Value, wanted: &str) -> Result<String, String> {
+    let all = found.as_array().cloned().unwrap_or_default();
+    let name = |d: &serde_json::Value| d["name"].as_str().unwrap_or_default().to_owned();
+    let fits = |d: &&serde_json::Value| {
+        d["address"] == *wanted || name(d).to_lowercase() == wanted.to_lowercase()
+    };
+    match all.iter().filter(fits).collect::<Vec<_>>()[..] {
+        [one] => Ok(one["address"].as_str().unwrap_or_default().to_owned()),
+        [] => {
+            let names: Vec<_> = all.iter().map(name).collect();
+            let names = if names.is_empty() { "none".into() } else { names.join(", ") };
+            Err(format!("{wanted} was not found on this network. Found: {names}"))
+        }
+        _ => Err(format!("more than one device is called {wanted}. Use the settings page.")),
+    }
+}
+
+/// Links with a device that was found, and waits until that is done.
+fn link_found(client: &Client, wanted: &str) -> Result<(), String> {
+    let address = pick(&client.call(None)?["found"], wanted)?;
+    let mut state = client.call(Some(("ask", json!({ "address": address }))))?;
+    let mut said = false;
+    loop {
+        let meet = &state["meet"];
+        if state["devices"].as_array().into_iter().flatten().any(|d| d["address"] == *address) {
+            println!("Linked.");
+            return Ok(());
+        }
+        if meet["address"] != *address {
+            let why = state["link_result"]["reason"].as_str().filter(|why| !why.is_empty());
+            return Err(why.unwrap_or("It was not linked. Try again.").to_owned());
+        }
+        if let Some(number) = meet["number"].as_str().filter(|_| !said && meet["yes"] != true) {
+            let name = meet["name"].as_str().unwrap_or_default();
+            println!("{name} shows a number on its settings page.");
+            if meet["leaves"] == true {
+                println!("This device will leave the others it is linked with.");
+            }
+            print!("Is it {number}? [y/N] ");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+            let yes = matches!(line.trim().to_lowercase().as_str(), "y" | "yes");
+            client.call(Some(("answer", json!({ "yes": yes, "number": number }))))?;
+            if !yes {
+                return Err("It was not linked.".into());
+            }
+            println!("Now say yes on {name} too.");
+            said = true;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        state = client.call(None)?;
+    }
+}
+
 fn ask(args: &Args) -> Result<(), String> {
     let known = [
         "settings",
         "status",
+        "nearby",
         "code",
         "link",
         "unlink",
@@ -400,6 +459,22 @@ fn ask(args: &Args) -> Result<(), String> {
                 println!("{why}");
             }
         }
+        "nearby" => {
+            let state = client.call(None)?;
+            let found = state["found"].as_array().cloned().unwrap_or_default();
+            for d in &found {
+                println!("{}", d["name"].as_str().unwrap_or_default());
+            }
+            if found.is_empty() {
+                println!("No other device that runs hopdesk was found on this network.");
+            }
+            if let Some(name) = state["meet"]["name"].as_str() {
+                println!("{name} is being linked. Answer with: hopdesk link \"{name}\"");
+            }
+        }
+        "link" if word.is_some_and(|word| !word.starts_with("oplink")) => {
+            link_found(&client, word.unwrap_or_default())?;
+        }
         "code" => {
             let state = call("code", json!({}))?;
             println!("{}", state["code"]["text"].as_str().unwrap_or_default());
@@ -408,7 +483,7 @@ fn ask(args: &Args) -> Result<(), String> {
         "link" => {
             call(
                 "link",
-                json!({ "code": word.ok_or("link needs the code")?, "leave": args.leave }),
+                json!({ "code": word.ok_or("link needs a device or a code")?, "leave": args.leave }),
             )?;
             println!("Asked the other device. `hopdesk status` shows it once it is linked.");
         }
@@ -469,6 +544,18 @@ mod tests {
         {
             assert!(parsed(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_device_to_link_is_named_and_two_of_one_name_are_not_guessed_at() {
+        let found = json!([
+            { "address": "off1a", "name": "Mac" },
+            { "address": "off1b", "name": "PC" }, { "address": "off1c", "name": "pc" },
+        ]);
+        assert_eq!(pick(&found, "mac").unwrap(), "off1a");
+        assert_eq!(pick(&found, "off1c").unwrap(), "off1c");
+        assert!(pick(&found, "PC").unwrap_err().contains("more than one"));
+        assert!(pick(&found, "phone").unwrap_err().contains("Mac, PC, pc"));
     }
 
     #[test]

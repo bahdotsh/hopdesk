@@ -11,8 +11,9 @@ pub mod lan;
 pub mod links;
 pub mod node;
 
+pub use lan::Found;
 pub use links::{LinkEvent, Links};
-pub use node::{Device, Event, Node, Settings, LINKED_ALREADY};
+pub use node::{maker_of, Device, Event, Node, Settings, LINKED_ALREADY, MEET};
 pub use offline_protocol::realtime::{RealtimeBody, RealtimeSignal};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -23,7 +24,34 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A name that a device gave itself, fit to show: nothing in it that is not
+/// seen, or that turns the text around it.
+pub fn plain_name(name: &str, address: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    let name: String = name.chars().filter(|c| !hidden(*c)).take(64).collect();
+    match name.trim() {
+        "" => short(address).to_owned(),
+        name => name.to_owned(),
+    }
+}
+
 /// Enough of an address to tell devices apart in a log.
 pub fn short(address: &str) -> &str {
     address.get(..12).unwrap_or(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_name;
+
+    #[test]
+    fn a_name_shows_as_it_is_or_not_at_all() {
+        assert_eq!(plain_name(" Zoë’s Mac \n", "off1"), "Zoë’s Mac");
+        assert_eq!(plain_name("PC\u{202e}cam", "off1"), "PCcam");
+        assert_eq!(plain_name("\u{200b} \t", "off1abcdefghijkl"), "off1abcdefgh");
+        assert_eq!(plain_name(&"x".repeat(500), "off1").len(), 64);
+    }
 }

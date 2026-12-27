@@ -23,6 +23,7 @@ log = { workspace = true }
 mio = { workspace = true }
 qrcode = { version = "0.14", default-features = false }
 serde_json = { workspace = true }
+sha2 = "0.10"
 tiny_http = { version = "0.12", default-features = false }
 
 [dev-dependencies]

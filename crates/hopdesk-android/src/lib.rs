@@ -207,6 +207,9 @@ pub extern "system" fn Java_app_hopdesk_Native_act<'a>(
                 return Some(if why == LINKED_ALREADY { "leave?".to_owned() } else { why });
             }
             "leave and link" => return r.app.use_code(&with, true).err(),
+            "ask" => return r.app.ask_device(&with).err(),
+            "yes" => return r.app.answer_device(true, &with).err(),
+            "no" => return r.app.answer_device(false, "").err(),
             "unlink" => return r.app.unlink(&with).err(),
             "control" => r.app.control(&with),
             "back" => {

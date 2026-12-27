@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use hopdesk_core::wire::Os;
 use offline_protocol::realtime::{RealtimeBody, RealtimeInbox, RealtimeSignal};
 use offline_protocol::{
     account_storage_namespace, Event as CoreEvent, FileStorePair, OfflineProtocol, OverflowPolicy,
@@ -22,7 +23,7 @@ use offline_protocol_core::MessagePriority;
 use offline_protocol_transport::{Transport, TransportStatus, TransportType, WifiDirectTransport};
 use serde_json::{json, Value};
 
-use crate::lan::{Lan, Near, PeerEntry};
+use crate::lan::{Card, Found, Lan, Near, PeerEntry};
 use crate::{lock, short};
 
 const APP_LABEL: &str = "hopdesk";
@@ -33,6 +34,10 @@ pub const LINKED_ALREADY: &str = "This device is already linked. To add another,
     on a computer that is linked and use it on the new device. Or let this one leave the others.";
 /// What one message may carry, wrapping included.
 pub const MAX_MESSAGE: usize = 256 * 1024;
+
+/// The kind of message that a device may send before it is linked.
+pub const MEET: &str = "meet";
+const MAX_MEET: usize = 4 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -48,6 +53,7 @@ pub struct Settings {
     pub key: [u8; 32],
     /// What the other devices call this one.
     pub name: String,
+    pub os: Os,
     pub listen: SocketAddr,
     /// Devices to reach without discovery.
     pub peers: Vec<PeerEntry>,
@@ -67,6 +73,11 @@ pub enum Event {
     },
     /// From a linked device, always.
     Message {
+        peer: String,
+        body: Value,
+    },
+    /// About linking with a device that was found, from any device nearby.
+    Meet {
         peer: String,
         body: Value,
     },
@@ -220,11 +231,20 @@ impl Shared {
             CoreEvent::DeviceLinkRefused { peer_id, reason } => {
                 (self.sink)(Event::Refused { peer: peer_id, reason });
             }
-            CoreEvent::MessageReceived { sender, content, .. } if self.is_linked(&sender) => {
-                if let Ok(body) = serde_json::from_str::<Value>(&content) {
-                    if body.get("hop") == Some(&json!(1)) {
-                        (self.sink)(Event::Message { peer: sender, body });
-                    }
+            CoreEvent::MessageReceived { sender, content, .. } => {
+                let linked = self.is_linked(&sender);
+                // From a stranger, only the one short kind there is.
+                if !linked && content.len() > MAX_MEET {
+                    return;
+                }
+                let Ok(body) = serde_json::from_str::<Value>(&content) else { return };
+                if body.get("hop") != Some(&json!(1)) {
+                    return;
+                }
+                if body["t"] == MEET {
+                    (self.sink)(Event::Meet { peer: sender, body });
+                } else if linked {
+                    (self.sink)(Event::Message { peer: sender, body });
                 }
             }
             _ => {}
@@ -286,7 +306,7 @@ pub struct Node {
     shared: Arc<Shared>,
     stores: FileStorePair,
     worker: Option<JoinHandle<()>>,
-    network: (SocketAddr, Vec<PeerEntry>, bool),
+    network: (SocketAddr, Vec<PeerEntry>, Option<Card>),
 }
 
 /// Tells the engine's thread what the real-time links have to say, to each
@@ -303,6 +323,11 @@ impl Signaller {
     pub fn silent(&self, peer: &str, heard: Instant) {
         let _ = self.0.send(Todo::Silent(peer.to_owned(), heard));
     }
+}
+
+/// The address of the device that made `code`.
+pub fn maker_of(code: &str) -> &str {
+    code.split('.').nth(1).unwrap_or_default()
 }
 
 fn failed(what: &str, error: impl std::fmt::Display) -> io::Error {
@@ -378,6 +403,7 @@ impl Node {
         while name.len() > MAX_DEVICE_NAME_BYTES.min(64) {
             name.pop();
         }
+        let card = settings.discovery.then(|| Card { name: name.clone(), os: settings.os });
         if let Err(error) = protocol.set_device_name(Some(name)) {
             log::warn!("this device could not be named: {error}");
         }
@@ -399,14 +425,14 @@ impl Node {
             shared,
             stores,
             worker: Some(worker),
-            network: (settings.listen, settings.peers, settings.discovery),
+            network: (settings.listen, settings.peers, card),
         };
         node.start_network()?;
         Ok(node)
     }
 
     fn start_network(&self) -> io::Result<()> {
-        let (listen, peers, discovery) = &self.network;
+        let (listen, peers, card) = &self.network;
         self.shared.core.set_status(TransportStatus::Available);
         let (sink, known) = (self.shared.sink.clone(), self.shared.near.clone());
         let lan = Lan::start(
@@ -414,7 +440,7 @@ impl Node {
             self.shared.address.clone(),
             *listen,
             peers,
-            *discovery,
+            card.clone(),
             Box::new(move |near| {
                 *lock(&known) = near.iter().map(|n| n.peer.clone()).collect();
                 sink(Event::Nearby(near));
@@ -473,6 +499,13 @@ impl Node {
         self.shared.devices()
     }
 
+    /// Devices nearby that run hopdesk and are not linked with this one.
+    pub fn found(&self) -> Vec<Found> {
+        let mut found = lock(&self.shared.lan).as_ref().map(Lan::found).unwrap_or_default();
+        found.retain(|device| !self.shared.is_linked(&device.address));
+        found
+    }
+
     /// Whether `address` is another device of this user's. The one permission
     /// check for input, the clipboard and the arrangement.
     pub fn is_linked(&self, address: &str) -> bool {
@@ -483,6 +516,13 @@ impl Node {
         lock(&self.shared.core.protocol)
             .create_device_link_code(Some(LINK_CODE_SECONDS))
             .map_err(|e| e.to_string())
+    }
+
+    /// A code for a device that the user just agreed to link with. It gives up
+    /// an earlier try to join another, which could still be waiting.
+    pub fn create_agreed_code(&self) -> Result<String, String> {
+        lock(&self.shared.core.protocol).create_personal_space().map_err(|e| e.to_string())?;
+        self.create_link_code()
     }
 
     /// Asks the device that made `code` to let this one in. The answer is an
@@ -506,7 +546,7 @@ impl Node {
             if !why.contains("already has a personal space") {
                 return Err(why);
             }
-            let maker = code.split('.').nth(1).unwrap_or_default();
+            let maker = maker_of(code);
             if devices.iter().any(|d| d.address == maker) {
                 return Err("These devices are linked with each other already.".into());
             }

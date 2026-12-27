@@ -55,6 +55,8 @@ function show(next) {
   $("#files-barred button").hidden = next.os !== "macos";
   if (!drag) drawDesk();
   drawDevices(before);
+  drawFound(before);
+  drawMeet(next.meet);
   $("#code").hidden = !next.code;
   if (next.code) {
     $("#code textarea").value = next.code.text;
@@ -91,6 +93,45 @@ function drawDevices(before) {
     return row;
   }));
   if (state.devices.length < 2) $("#devices").append(make("li", "No other device is linked yet."));
+}
+
+const SYSTEMS = { macos: "Mac", windows: "Windows", linux: "Linux", android: "Phone" };
+function drawFound(before) {
+  const list = (s) => JSON.stringify([s.found, s.meet && s.meet.address]);
+  if (before && list(before) === list(state) && $("#found").children.length) return;
+  const others = state.found.filter((d) => !state.meet || d.address !== state.meet.address);
+  $("#found").replaceChildren(...others.map((d) => {
+    const row = make("li");
+    row.append(make("b", d.name), make("small", SYSTEMS[d.os] || ""),
+      make("button", "Link", { ariaLabel: `Link with ${d.name}`, onclick: () => { tell(""); act("ask", { address: d.address }); } }));
+    return row;
+  }));
+  if (!others.length && !state.meet)
+    $("#found").append(make("li", "Looking for other devices. Start hopdesk on them, on this same network.", { className: "none" }));
+}
+
+// Linking with a device that was found: the same number has to show on both.
+function drawMeet(m) {
+  $("#meet").hidden = !m;
+  document.title = m && !m.asked && !m.yes ? `${m.name} wants to link` : "hopdesk";
+  if (!m) return;
+  // Written only when it changes, so that a screen reader says it once.
+  const put = (q, text) => { if ($(q).textContent !== text) $(q).textContent = text; };
+  put("#meet-what", !m.number ? `Asking ${m.name}…`
+    : m.linking ? `Linking with ${m.name}…`
+    : m.yes ? `Now say yes on ${m.name} too.`
+    : m.asked ? `Open hopdesk’s settings on ${m.name}. Does it show this number?`
+    : `${m.name} wants to link with this device. Does it show this number?`);
+  put("#meet-number", m.number || "");
+  put("#meet-hint", !m.number || m.yes ? ""
+    : (m.leaves ? "This device then leaves the others it is linked with. " : "") +
+      "Linked devices can control each other. If the number is not the same, it is some other device.");
+  put("#meet-yes", m.leaves ? "Yes, leave the others and link" : "Yes, link");
+  put("#meet-no", m.asked || m.yes ? "Cancel" : "No");
+  $("#meet-yes").hidden = !m.number || m.yes;
+  $("#meet-no").hidden = m.linking;
+  $("#meet-yes").onclick = () => act("answer", { yes: true, number: m.number });
+  $("#meet-no").onclick = () => act("answer", { yes: false });
 }
 
 async function speed(button, device) {

@@ -1,17 +1,23 @@
 //! Finding devices on this network by DNS-SD, and being found.
 //!
 //! A record is an unsigned answer from anyone on the network. It says only
-//! where to connect; the stream's preamble proves who is there.
+//! where to connect, and what the device there calls itself; the stream's
+//! preamble proves who is there.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use hopdesk_core::wire::Os;
 use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use sha2::{Digest, Sha256};
 
-use crate::lan::{Inner, PeerEntry, FOUND};
+use crate::lan::{Card, Inner, PeerEntry, FOUND};
 
 const SERVICE_TYPE: &str = "_offlineprotocol._tcp.local.";
+/// What hopdesk adds to the record, which other apps on the SDK have too. A
+/// record without a name is not hopdesk's, or is from 0.3.0 or before.
+const NAME: &str = "hopname";
+const OS: &str = "hopos";
 
 pub(crate) struct Discovery {
     daemon: ServiceDaemon,
@@ -67,7 +73,12 @@ fn entries(
 }
 
 impl Discovery {
-    pub(crate) fn start(me: &str, port: u16, lan: Arc<Inner>) -> mdns_sd::Result<Discovery> {
+    pub(crate) fn start(
+        me: &str,
+        card: &Card,
+        port: u16,
+        lan: Arc<Inner>,
+    ) -> mdns_sd::Result<Discovery> {
         let daemon = ServiceDaemon::new()?;
         let label = instance(me);
         // The daemon follows this computer's addresses as they change.
@@ -77,7 +88,7 @@ impl Discovery {
             &format!("{label}.local."),
             "",
             port,
-            &[("txtvers", "1"), ("addr", me)][..],
+            &[("txtvers", "1"), ("addr", me), (NAME, &card.name), (OS, card.os.name())][..],
         )?
         .enable_addr_auto();
         let name = info.get_fullname().to_owned();
@@ -98,6 +109,10 @@ impl Discovery {
                             else {
                                 continue;
                             };
+                            if let Some(name) = info.get_property_val_str(NAME) {
+                                let os = info.get_property_val_str(OS).and_then(Os::from_name);
+                                lan.named(address, name, os);
+                            }
                             let ips = info.get_addresses().iter().map(|ip| {
                                 let scope = match ip {
                                     ScopedIp::V6(v6) => v6.scope_id().index,

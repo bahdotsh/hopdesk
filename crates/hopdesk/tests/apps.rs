@@ -146,6 +146,62 @@ fn desk(root: &Path) -> (Side, Side) {
     (mac, pc)
 }
 
+/// The number that both show, once they do.
+fn shown(asks: &Side, other: &Side) -> String {
+    let number = |side: &Side| side.app.state()["meet"]["number"].as_str().map(str::to_owned);
+    within(SETUP, "a number", || number(asks).is_some() && number(other).is_some());
+    assert_eq!(number(asks), number(other));
+    number(asks).unwrap()
+}
+
+#[test]
+fn a_device_that_was_found_is_linked_without_a_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let mac = Side::start(dir.path(), Os::Macos, &[]);
+    let pc = Side::start(dir.path(), Os::Windows, &[&mac]);
+    let linked = |side: &Side| side.app.state()["devices"].as_array().unwrap().len() == 2;
+    within(SETUP, "the PC finds the Mac", || {
+        pc.app.state()["found"][0]["address"] == *mac.app.address()
+    });
+    assert!(pc.app.ask_device("off1nobody").is_err());
+
+    // The one that asked gives up.
+    pc.app.ask_device(mac.app.address()).unwrap();
+    shown(&pc, &mac);
+    assert_eq!(mac.app.state()["meet"]["name"], "windows");
+    assert_eq!(mac.app.status_line(), "windows wants to link: open Settings");
+    pc.app.answer_device(false, "").unwrap();
+    until("it is over on the Mac", || mac.app.state()["meet"].is_null());
+    assert!(!linked(&mac) && !linked(&pc));
+
+    // Both say yes.
+    pc.app.ask_device(mac.app.address()).unwrap();
+    let number = shown(&pc, &mac);
+    assert!(mac.app.answer_device(true, "another").is_err());
+    pc.app.answer_device(true, &number).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!linked(&mac) && !linked(&pc), "one yes is not enough");
+    mac.app.answer_device(true, &number).unwrap();
+    within(SETUP, "both connect", || mac.is_up() && pc.is_up());
+    assert!(linked(&mac) && linked(&pc));
+    for side in [&mac, &pc] {
+        let state = side.app.state();
+        assert!(state["meet"].is_null() && state["link_result"]["ok"] == "yes", "{state}");
+        assert_eq!(state["found"], json!([]));
+    }
+
+    // A third one that asks a linked one joins both.
+    let linux = Side::start(dir.path(), Os::Linux, &[&mac, &pc]);
+    within(SETUP, "it finds both", || linux.app.state()["found"].as_array().unwrap().len() == 2);
+    linux.app.ask_device(mac.app.address()).unwrap();
+    let number = shown(&linux, &mac);
+    mac.app.answer_device(true, &number).unwrap();
+    linux.app.answer_device(true, &number).unwrap();
+    within(SETUP, "all three are linked", || {
+        [&mac, &pc, &linux].iter().all(|s| s.app.state()["devices"].as_array().unwrap().len() == 3)
+    });
+}
+
 fn cross(mac: &Side, pc: &Side) {
     mac.gate.moved(1499.0, 500.0, 20.0, 0.0);
     until("the pointer crosses", || pc.role() == Role::Controlled);

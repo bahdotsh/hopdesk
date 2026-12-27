@@ -37,6 +37,17 @@
     <h2>Devices</h2>
     <ul id="devices"></ul>
     <div id="speed" hidden></div>
+    <h3>On this network</h3>
+    <div id="meet" role="alert" hidden>
+      <p id="meet-what"></p>
+      <output id="meet-number"></output>
+      <p class="hint" id="meet-hint"></p>
+      <div><button id="meet-yes"></button> <button id="meet-no"></button></div>
+    </div>
+    <ul id="found"></ul>
+    <p id="result" role="alert"></p>
+    <details>
+    <summary>Not in the list? Link with a code</summary>
     <div class="link">
       <div>
         <h3>Link another device to this one</h3>
@@ -56,7 +67,7 @@
         <button>Link</button>
       </form>
     </div>
-    <p id="result" role="alert"></p>
+    </details>
   </section>
 
   <section>
