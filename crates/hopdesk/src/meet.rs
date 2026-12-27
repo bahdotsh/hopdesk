@@ -7,8 +7,10 @@
 //!
 //! Each side adds something random to the number. The one that asks promises
 //! its part (as a hash) before it sees the other's, so that a device between
-//! the two cannot search for a part that makes both numbers the same: it has
-//! one guess in a million.
+//! the two cannot search for a part that makes both numbers the same. Each
+//! question is one guess in a million. The one that asks knows the number
+//! first and could drop it to ask again, so every question that comes to
+//! nothing counts, whoever ended it, and soon the next has to wait.
 //!
 //! Nothing here touches the network or the clock. What to do comes back as
 //! [`Act`]s.
@@ -31,6 +33,12 @@ const LIFE: Duration = Duration::from_secs(120);
 const LINK: Duration = Duration::from_secs(60);
 /// A device that was refused is not heard for this long.
 const REFUSED: Duration = Duration::from_secs(60);
+/// This many questions from others may come to nothing before the next has to
+/// wait. Then the wait doubles each time. It is for all devices together, as
+/// anyone can have as many addresses as they like.
+const FREE: u32 = 2;
+const WAIT: Duration = Duration::from_secs(10);
+const WAIT_LONGEST: Duration = Duration::from_secs(600);
 
 type Part = [u8; 32];
 
@@ -97,6 +105,10 @@ pub struct Meet {
     name: String,
     talk: Option<Talk>,
     refused: Option<(String, Instant)>,
+    /// Questions from others that came to nothing since this user last asked.
+    guesses: u32,
+    /// Nobody else's question is heard until then.
+    shut: Option<Instant>,
 }
 
 fn hash(parts: &[&[u8]]) -> Part {
@@ -135,7 +147,26 @@ fn random() -> Result<Part, String> {
 
 impl Meet {
     pub fn new(me: &str, name: &str) -> Meet {
-        Meet { me: me.to_owned(), name: name.to_owned(), talk: None, refused: None }
+        Meet {
+            me: me.to_owned(),
+            name: name.to_owned(),
+            talk: None,
+            refused: None,
+            guesses: 0,
+            shut: None,
+        }
+    }
+
+    /// Ends it without a link. If the other device asked, that was a guess.
+    fn end(&mut self, now: Instant) -> Option<Talk> {
+        let talk = self.talk.take()?;
+        if !talk.asked {
+            self.guesses = self.guesses.saturating_add(1);
+            if let Some(over) = self.guesses.checked_sub(FREE + 1) {
+                self.shut = Some(now + (WAIT * 2u32.pow(over.min(10))).min(WAIT_LONGEST));
+            }
+        }
+        Some(talk)
     }
 
     fn question(&self, talk: &Talk) -> Act {
@@ -181,7 +212,8 @@ impl Meet {
         };
         acts.push(self.question(&talk));
         self.talk = Some(talk);
-        self.refused = None;
+        // The user is here and wants to link, so others may ask again too.
+        (self.refused, self.guesses, self.shut) = (None, 0, None);
         Ok(acts)
     }
 
@@ -191,7 +223,7 @@ impl Meet {
         let gone = || "That request is over. Start again.".to_owned();
         let talk = self.talk.as_mut().ok_or_else(gone)?;
         if !yes {
-            let talk = self.talk.take().ok_or_else(gone)?;
+            let talk = self.end(now).ok_or_else(gone)?;
             if !talk.asked {
                 self.refused = Some((talk.peer.clone(), now + REFUSED));
             }
@@ -237,7 +269,7 @@ impl Meet {
                 let theirs = part(&body["part"]).filter(|p| Some(promise(p)) == talk.promise);
                 let Some(theirs) = theirs else {
                     log::warn!("a device that asked to link did not keep its promise");
-                    self.talk = None;
+                    self.end(now);
                     return vec![Act::Send(peer.to_owned(), no())];
                 };
                 talk.number = Some(number((peer, &theirs), (&self.me, &talk.part)));
@@ -253,7 +285,7 @@ impl Meet {
             Some("code") if talk.yes && talk.joins() => {
                 let code = body["code"].as_str().unwrap_or_default();
                 if maker_of(code) != peer {
-                    self.talk = None;
+                    self.end(now);
                     return vec![Act::Send(peer.to_owned(), no())];
                 }
                 (talk.they_yes, talk.until) = (true, now + LINK);
@@ -262,7 +294,7 @@ impl Meet {
             }
             Some("no") => {
                 let (name, told) = (talk.name.clone(), talk.asked || talk.yes);
-                self.talk = None;
+                self.end(now);
                 told.then(|| Act::Failed(format!("{name} did not go on with it.")))
                     .into_iter()
                     .collect()
@@ -271,7 +303,7 @@ impl Meet {
                 let name = talk.name.clone();
                 self.talk = None;
                 vec![Act::Failed(format!(
-                    "{name} is being linked with another device. Try again in a minute."
+                    "{name} takes no request now. Try again in a minute, or press Link on {name}."
                 ))]
             }
             _ => vec![],
@@ -284,23 +316,31 @@ impl Meet {
         if self.refused.as_ref().is_some_and(|(who, until)| who == peer && now < *until) {
             return send(no());
         }
+        let busy = json!({ "t": MEET, "do": "busy" });
         match &self.talk {
-            Some(talk) if talk.peer != peer => {
-                return send(json!({ "t": MEET, "do": "busy" }));
+            Some(talk) if talk.peer != peer => return send(busy),
+            // Both asked at once: the question of the lower address counts,
+            // unless the other was answered already.
+            Some(talk) if talk.asked && (self.me.as_str() < peer || talk.number.is_some()) => {
+                return vec![];
             }
-            // Both asked at once: the question of the lower address counts.
-            Some(talk) if talk.asked && self.me.as_str() < peer => return vec![],
             _ => {}
         }
+        let me = self.name.clone();
         let reply = |part: &Part, grouped: bool| {
             json!({
-                "t": MEET, "do": "reply", "name": self.name, "grouped": grouped,
+                "t": MEET, "do": "reply", "name": me, "grouped": grouped,
                 "part": text(part),
             })
         };
         // The same question again gets the same answer, and changes nothing.
         if let Some(talk) = self.talk.as_ref().filter(|t| t.promise == Some(promise)) {
             return send(reply(&talk.part, talk.grouped));
+        }
+        // Another question ends the one before it, which was a guess too.
+        self.end(now);
+        if self.shut.is_some_and(|until| now < until) {
+            return send(busy);
         }
         let Ok(part) = random() else { return vec![] };
         let reply = reply(&part, grouped);
@@ -344,7 +384,7 @@ impl Meet {
         } else {
             None // nobody here had a part in it
         };
-        self.talk = None;
+        self.end(now);
         why.map(Act::Failed).into_iter().collect()
     }
 
@@ -491,6 +531,76 @@ mod tests {
         for other in [of(B, A, 1, 2), of(A, "off1c", 1, 2), of(A, B, 3, 2), of(A, B, 1, 3)] {
             assert_ne!(one, other);
         }
+    }
+
+    /// How many parts `b` gives away in `time` to one that asks all the time and
+    /// has no use for the number.
+    fn guesses(b: &mut Meet, start: Instant, time: Duration, then: &[&str], alone: bool) -> usize {
+        let mut got = 0;
+        for n in 0..time.as_secs() * 5 {
+            let now = start + Duration::from_millis(n * 200);
+            b.tick(now);
+            let mut p = [0; 32];
+            p[..8].copy_from_slice(&n.to_be_bytes());
+            let from = if alone { A.to_owned() } else { format!("{A}{n}") };
+            let ask = json!({ "do": "ask", "name": "Mac", "promise": text(&promise(&p)) });
+            let answered = |act: &Act| matches!(act, Act::Send(_, body) if body["do"] == "reply");
+            got += b.hear(&from, &ask, false, now).iter().filter(|act| answered(act)).count();
+            for what in then {
+                b.hear(&from, &json!({ "do": what, "part": text(&p) }), false, now);
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn a_device_that_asks_again_and_again_gets_few_guesses() {
+        let start = Instant::now();
+        // It asks something else, or gives up before or after its number shows.
+        for then in [&[][..], &["no"], &["open", "no"]] {
+            for alone in [true, false] {
+                let mut b = Meet::new(B, "PC");
+                let hour = guesses(&mut b, start, Duration::from_secs(3600), then, alone);
+                assert!((3..=16).contains(&hour), "{then:?}: {hour} in an hour");
+            }
+        }
+        // While the user waits for another device, with the lower address and
+        // so with the question that counts.
+        let mut b = Meet::new(B, "PC");
+        b.ask(A, "Mac", false, start).unwrap();
+        let few = guesses(&mut b, start, LIFE, &[], true);
+        assert!(few <= 7, "{few} while the user looks");
+    }
+
+    #[test]
+    fn after_too_many_requests_the_user_can_still_ask() {
+        let mut two = Two::new((false, false));
+        for _ in 0..=FREE {
+            two.ask();
+            let acts = two.a.answer(false, "", two.now).unwrap();
+            two.pass(A, acts);
+        }
+        let acts = two.a.ask(B, "PC", false, two.now).unwrap();
+        two.pass(A, acts);
+        assert!(matches!(two.did[..], [(A, Act::Failed(_))]), "{:?}", two.did);
+        // On the device that was asked too often, or anywhere a little later.
+        let acts = two.b.ask(A, "Mac", false, two.now).unwrap();
+        two.pass(B, acts);
+        assert!(two.a.waiting().is_some());
+        let acts = two.b.answer(false, "", two.now).unwrap();
+        two.pass(B, acts);
+        two.ask();
+    }
+
+    #[test]
+    fn a_question_that_was_answered_is_not_taken_over() {
+        let mut two = Two::new((false, false));
+        let acts = two.b.ask(A, "Mac", false, two.now).unwrap();
+        two.pass(B, acts);
+        let shown = two.b.view().unwrap();
+        let ask = json!({ "do": "ask", "name": "Mac", "promise": text(&[1; 32]) });
+        assert_eq!(two.b.hear(A, &ask, false, two.now), []);
+        assert_eq!(two.b.view().unwrap(), shown);
     }
 
     #[test]
