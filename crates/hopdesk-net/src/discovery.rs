@@ -1,14 +1,16 @@
 //! Finding devices on this network by DNS-SD, and being found.
 //!
-//! A record is an unsigned answer from anyone on the network. It says only
-//! where to connect, and what the device there calls itself; the stream's
-//! preamble proves who is there.
+//! A record is an answer from anyone on the network. It says only where to
+//! connect; the stream's preamble proves who is there. What the device there
+//! calls itself is signed, so that no other device can rename it.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD};
 use hopdesk_core::wire::Os;
 use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+use offline_protocol_mls::verify_identity_assertion;
 use sha2::{Digest, Sha256};
 
 use crate::lan::{Card, Inner, PeerEntry, FOUND};
@@ -18,10 +20,40 @@ const SERVICE_TYPE: &str = "_offlineprotocol._tcp.local.";
 /// record without a name is not hopdesk's, or is from 0.3.0 or before.
 const NAME: &str = "hopname";
 const OS: &str = "hopos";
+const PROOF: &str = "hopproof";
+/// A key and a signature, with which the proof starts. What was signed follows,
+/// and is left out of the record, which says it already.
+const KEY_AND_SIGNATURE: usize = 96;
 
 pub(crate) struct Discovery {
     daemon: ServiceDaemon,
     name: String,
+}
+
+/// The words that a device signs. They start with what they are for, as the
+/// same key signs other things.
+fn words(name: &str, os: &str) -> Vec<u8> {
+    format!("hopdesk name 1\n{os}\n{name}").into_bytes()
+}
+
+/// What proves that this device calls itself `name`. `proof` signs.
+pub(crate) fn sign(
+    name: &str,
+    os: Os,
+    proof: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Option<String> {
+    let proof = proof(&words(name, os.name()))?;
+    Some(BASE64_URL_SAFE_NO_PAD.encode(proof.get(..KEY_AND_SIGNATURE)?))
+}
+
+/// Whether the device at `address` says that this is its name and system.
+pub(crate) fn is_signed(address: &str, name: &str, os: &str, proof: &str) -> bool {
+    let Ok(mut proof) = BASE64_URL_SAFE_NO_PAD.decode(proof) else { return false };
+    if proof.len() != KEY_AND_SIGNATURE {
+        return false;
+    }
+    proof.extend(words(name, os));
+    verify_identity_assertion(&proof).is_ok_and(|proven| proven.to_string() == address)
 }
 
 /// A short digest, not the address itself, which the record already carries.
@@ -88,7 +120,13 @@ impl Discovery {
             &format!("{label}.local."),
             "",
             port,
-            &[("txtvers", "1"), ("addr", me), (NAME, &card.name), (OS, card.os.name())][..],
+            &[
+                ("txtvers", "1"),
+                ("addr", me),
+                (NAME, &card.name),
+                (OS, card.os.name()),
+                (PROOF, &card.proof),
+            ][..],
         )?
         .enable_addr_auto();
         let name = info.get_fullname().to_owned();
@@ -109,9 +147,10 @@ impl Discovery {
                             else {
                                 continue;
                             };
-                            if let Some(name) = info.get_property_val_str(NAME) {
-                                let os = info.get_property_val_str(OS).and_then(Os::from_name);
-                                lan.named(address, name, os);
+                            let said = |key| info.get_property_val_str(key).unwrap_or_default();
+                            let (name, os) = (said(NAME), said(OS));
+                            if is_signed(address, name, os, said(PROOF)) {
+                                lan.named(address, name, Os::from_name(os));
                             }
                             let ips = info.get_addresses().iter().map(|ip| {
                                 let scope = match ip {

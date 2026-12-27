@@ -91,10 +91,12 @@ pub struct Near {
 pub(crate) struct Card {
     pub(crate) name: String,
     pub(crate) os: Os,
+    /// That this device says so, from [`crate::discovery::sign`].
+    pub(crate) proof: String,
 }
 
-/// A device nearby that runs hopdesk. The address is proven. The name is only
-/// what it says, and anyone can say anything.
+/// A device nearby that runs hopdesk. The address is proven, and so is that the
+/// name comes from it. But a device can call itself anything.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub address: String,
@@ -441,7 +443,7 @@ impl Inner {
         self.changed.notify_all();
     }
 
-    /// Notes what a device's record calls it.
+    /// Notes what a device calls itself, by a record that proves it.
     pub(crate) fn named(&self, address: &str, name: &str, os: Option<Os>) {
         lock(&self.table).named(address, name, os);
     }
@@ -630,7 +632,7 @@ impl Inner {
     ) -> String {
         // Ours first, without waiting for theirs, and one deadline for both.
         let deadline = Instant::now() + PREAMBLE_TIMEOUT;
-        let Some(preamble) = self.core.preamble().and_then(|p| frame(&p).ok()) else {
+        let Some(preamble) = self.core.proof(&[]).and_then(|p| frame(&p).ok()) else {
             return "no proof of this device's address".into();
         };
         let _ = socket.set_write_timeout(Some(PREAMBLE_TIMEOUT));

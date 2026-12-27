@@ -1754,6 +1754,7 @@ dependencies = [
 name = "hopdesk-net"
 version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "hopdesk-core",
  "libc",
  "log",

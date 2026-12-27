@@ -23,6 +23,7 @@ use offline_protocol_core::MessagePriority;
 use offline_protocol_transport::{Transport, TransportStatus, TransportType, WifiDirectTransport};
 use serde_json::{json, Value};
 
+use crate::discovery::sign;
 use crate::lan::{Card, Found, Lan, Near, PeerEntry};
 use crate::{lock, short};
 
@@ -117,10 +118,11 @@ impl Core {
         transport.as_any().downcast_ref().map(act)
     }
 
-    /// Proof of this device's address, the first thing on every stream.
-    pub(crate) fn preamble(&self) -> Option<Vec<u8>> {
+    /// Proof of this device's address, the first thing on every stream. It
+    /// proves `said` to be this device's words too.
+    pub(crate) fn proof(&self, said: &[u8]) -> Option<Vec<u8>> {
         let mls = lock(&self.protocol).mls_manager()?.clone();
-        let assertion = mls.read().unwrap_or_else(PoisonError::into_inner).identity_assertion(&[]);
+        let assertion = mls.read().unwrap_or_else(PoisonError::into_inner).identity_assertion(said);
         assertion.ok()
     }
 
@@ -403,13 +405,20 @@ impl Node {
         while name.len() > MAX_DEVICE_NAME_BYTES.min(64) {
             name.pop();
         }
-        let card = settings.discovery.then(|| Card { name: name.clone(), os: settings.os });
-        if let Err(error) = protocol.set_device_name(Some(name)) {
+        if let Err(error) = protocol.set_device_name(Some(name.clone())) {
             log::warn!("this device could not be named: {error}");
         }
+        let core = Arc::new(Core { protocol: Mutex::new(protocol), todo });
+        let card = settings.discovery.then(|| {
+            let proof = sign(&name, settings.os, |words| core.proof(words));
+            if proof.is_none() {
+                log::warn!("other devices will not list this one: its name could not be signed");
+            }
+            Card { name, os: settings.os, proof: proof.unwrap_or_default() }
+        });
 
         let shared = Arc::new(Shared {
-            core: Arc::new(Core { protocol: Mutex::new(protocol), todo }),
+            core,
             address,
             devices: RwLock::default(),
             lan: Mutex::default(),
@@ -604,5 +613,41 @@ impl Drop for Node {
         }
         drop(protocol);
         self.stores.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::is_signed;
+
+    #[test]
+    fn only_a_device_itself_can_say_what_it_is_called() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |key: u8| {
+            let settings = Settings {
+                root: dir.path().join(key.to_string()),
+                profile: key.to_string(),
+                key: [key; 32],
+                name: "Mac".into(),
+                os: Os::Macos,
+                listen: ([127, 0, 0, 1], 0).into(),
+                peers: vec![],
+                discovery: false,
+            };
+            Node::start(settings, Arc::new(|_| {})).unwrap()
+        };
+        let (mac, other) = (start(1), start(2));
+        let by = |node: &Node, name| {
+            sign(name, Os::Macos, |words| node.shared.core.proof(words)).unwrap()
+        };
+        let proof = by(&mac, "Mac");
+        assert!(is_signed(mac.address(), "Mac", "macos", &proof));
+        assert!(!is_signed(mac.address(), "PC", "macos", &proof));
+        assert!(!is_signed(mac.address(), "Mac", "windows", &proof));
+        assert!(!is_signed(mac.address(), "PC", "macos", &by(&other, "PC")));
+        assert!(!is_signed(mac.address(), "Mac", "macos", ""));
+        // The proof that every stream starts with is not one of a name.
+        assert_eq!(mac.shared.core.proof(&[]).unwrap().len(), 96);
     }
 }
