@@ -43,7 +43,7 @@ Usage: hopdesk [--profile NAME] [COMMAND]
   link DEVICE          link with one of them, or answer one that asks
   code                 make a code, for a device that is not found
   link CODE            link this device with a code from another
-      --leave            leave the devices it is linked with now
+      --leave            with a code: leave the devices it is linked with now
   unlink DEVICE        unlink a device
   lock | unlock        keep the pointer on this device, or let it go again
   back                 bring the pointer back to this device
@@ -473,6 +473,9 @@ fn ask(args: &Args) -> Result<(), String> {
             }
         }
         "link" if word.is_some_and(|word| !word.starts_with("oplink")) => {
+            if args.leave {
+                return Err("--leave is for a code. With a device, hopdesk asks you first.".into());
+            }
             link_found(&client, word.unwrap_or_default())?;
         }
         "code" => {
