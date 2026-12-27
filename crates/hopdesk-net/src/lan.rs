@@ -147,13 +147,33 @@ struct Table {
     connectors: HashMap<String, Connector>,
     /// What devices call themselves, by address. Kept when a record goes: a
     /// stream says better whether the device is still there.
-    names: HashMap<String, (String, Option<Os>)>,
+    names: HashMap<String, Named>,
+}
+
+struct Named {
+    name: String,
+    os: Option<Os>,
+    /// The higher, the later.
+    turn: u64,
 }
 
 impl Table {
     fn number(&mut self) -> u64 {
         self.next += 1;
         self.next
+    }
+
+    /// Notes what a device calls itself. Without room, the oldest name of one
+    /// that no stream reaches goes, for a stream comes soon after the name.
+    fn named(&mut self, address: &str, name: &str, os: Option<Os>) {
+        if self.names.len() >= MAX_NAMED && !self.names.contains_key(address) {
+            let far = self.names.iter().filter(|(peer, _)| !self.by_peer.contains_key(*peer));
+            let oldest = far.min_by_key(|(_, named)| named.turn).map(|(peer, _)| peer.clone());
+            let Some(oldest) = oldest else { return };
+            self.names.remove(&oldest);
+        }
+        let named = Named { name: plain_name(name, address), os, turn: self.number() };
+        self.names.insert(address.to_owned(), named);
     }
 
     /// Whether a stream reaches one of `entries` now.
@@ -182,7 +202,7 @@ impl Table {
             .into_iter()
             .filter_map(|near| {
                 let (name, os) = match self.names.get(&near.peer) {
-                    Some((name, os)) => (name.clone(), *os),
+                    Some(named) => (named.name.clone(), named.os),
                     None if self.is_configured(near.remote) => (near.remote.ip().to_string(), None),
                     None => return None,
                 };
@@ -423,15 +443,7 @@ impl Inner {
 
     /// Notes what a device's record calls it.
     pub(crate) fn named(&self, address: &str, name: &str, os: Option<Os>) {
-        let mut table = lock(&self.table);
-        let Table { names, by_peer, .. } = &mut *table;
-        if names.len() >= MAX_NAMED && !names.contains_key(address) {
-            names.retain(|address, _| by_peer.contains_key(address));
-            if names.len() >= MAX_NAMED {
-                return;
-            }
-        }
-        names.insert(address.to_owned(), (plain_name(name, address), os));
+        lock(&self.table).named(address, name, os);
     }
 
     fn stopped(&self) -> bool {
@@ -759,10 +771,27 @@ fn write(mut socket: TcpStream, waiting: &Receiver<Vec<u8>>, flow: &Flow) -> io:
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn many_names_do_not_push_out_a_device_that_is_here_or_just_came() {
+        let mut table = Table::default();
+        table.named("off1here", "Mac", None);
+        table.by_peer.insert("off1here".into(), 1);
+        for n in 0..1000 {
+            table.named(&format!("off1x{n}"), "Mac", None);
+        }
+        table.named("off1new", "PC", Some(Os::Windows));
+        for n in 1000..1100 {
+            table.named(&format!("off1x{n}"), "Mac", None);
+        }
+        assert_eq!(table.names.len(), MAX_NAMED);
+        assert!(table.names.contains_key("off1here") && table.names.contains_key("off1new"));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_chosen_port_can_be_used_again_at_once() {
         let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
