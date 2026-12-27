@@ -77,7 +77,8 @@ pub enum Event {
         peer: String,
         body: Value,
     },
-    /// About linking with a device that was found, from any device nearby.
+    /// About linking with a device that was found, from any device nearby
+    /// that is not linked yet.
     Meet {
         peer: String,
         body: Value,
@@ -243,10 +244,10 @@ impl Shared {
                 if body.get("hop") != Some(&json!(1)) {
                     return;
                 }
-                if body["t"] == MEET {
-                    (self.sink)(Event::Meet { peer: sender, body });
-                } else if linked {
-                    (self.sink)(Event::Message { peer: sender, body });
+                match (body["t"] == MEET, linked) {
+                    (true, false) => (self.sink)(Event::Meet { peer: sender, body }),
+                    (false, true) => (self.sink)(Event::Message { peer: sender, body }),
+                    _ => {}
                 }
             }
             _ => {}
