@@ -463,7 +463,9 @@ fn files_follow_the_pointer_and_do_not_hold_it_up() {
         until("the pointer moves", || pc.seen().pointer != at);
         slowest = slowest.max(from.elapsed());
         moves += 1;
-        assert!(start.elapsed() < Duration::from_secs(60));
+        // Only so that it ends. With the other tests beside it, a slow computer
+        // takes more than a minute.
+        assert!(start.elapsed() < Duration::from_secs(240), "the files never came");
     }
     let took = start.elapsed().as_secs_f64();
     println!("40 MB in {took:.1} s, and the slowest of {moves} moves took {slowest:?}");
