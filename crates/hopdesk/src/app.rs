@@ -991,11 +991,11 @@ impl App {
                 None => format!("Controlling {name}"),
             };
         }
-        if let Some(name) = state.meet.waiting() {
-            return format!("{name} wants to link: open Settings");
-        }
         if let Some(why) = &state.blocked {
             return why.clone();
+        }
+        if let Some(name) = state.meet.waiting() {
+            return format!("{name} wants to link: open Settings");
         }
         if let Some(peer) = &live.peer {
             return format!("Controlled by {}", self.device_name(&state, peer));
