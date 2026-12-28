@@ -82,6 +82,8 @@ struct Talk {
     they_grouped: bool,
     yes: bool,
     they_yes: bool,
+    /// The code came, and is good for one use.
+    used: bool,
     until: Instant,
 }
 
@@ -199,7 +201,7 @@ impl Meet {
         }
         // The one that makes the code has heard enough once both said yes. The
         // one that joins hears nothing until the code comes.
-        if talk.yes && (talk.joins() || !talk.they_yes) {
+        if talk.yes && !talk.used && (talk.joins() || !talk.they_yes) {
             acts.push(talk.say_yes());
         }
         acts
@@ -236,6 +238,7 @@ impl Meet {
             they_grouped: false,
             yes: false,
             they_yes: false,
+            used: false,
             until: now + ANSWER,
         };
         acts.push(self.question(&talk));
@@ -309,13 +312,13 @@ impl Meet {
             }
             // The other one sends it once its user said yes, which this may
             // hear of later.
-            Some("code") if talk.yes && talk.joins() => {
+            Some("code") if talk.yes && talk.joins() && !talk.used => {
                 let code = body["code"].as_str().unwrap_or_default();
                 if maker_of(code) != peer {
                     self.end(now);
                     return vec![Act::Send(peer.to_owned(), no())];
                 }
-                (talk.they_yes, talk.until) = (true, now + LINK);
+                (talk.they_yes, talk.used, talk.until) = (true, true, now + LINK);
                 let (code, leave) = (code.to_owned(), talk.grouped);
                 vec![Act::UseCode { peer: peer.to_owned(), code, leave }]
             }
@@ -383,6 +386,7 @@ impl Meet {
             they_grouped: body["grouped"] == true,
             yes: false,
             they_yes: false,
+            used: false,
             until: now + ANSWER,
         });
         send(reply)
@@ -515,6 +519,10 @@ mod tests {
             two.pass(B, vec![Act::Send(A.into(), code(&made))]);
             let used = Act::UseCode { peer: B.into(), code: made, leave: false };
             assert_eq!(two.did, [(A, used)]);
+            // Once. To use it again could undo what the first use did.
+            two.pass(B, vec![Act::Send(A.into(), code(&format!("oplink1.{B}.9.y")))]);
+            assert_eq!(two.did.len(), 1);
+            assert_eq!(two.a.tick(two.now + AGAIN), []);
             two.a.done(B);
             assert!(two.a.view().is_none());
         }
@@ -645,6 +653,19 @@ mod tests {
         assert_eq!(two.a.hear(B, &other, false, now), [Act::Send(B.into(), no())]);
         // Or from one that was never asked.
         assert_eq!(two.b.hear("off1c", &json!({ "do": "yes" }), false, now), []);
+    }
+
+    #[test]
+    fn a_link_that_never_comes_about_is_told_on_both() {
+        let mut two = Two::new((false, false));
+        let shown = two.ask();
+        two.yes(A, &shown);
+        two.yes(B, &shown);
+        for meet in [&mut two.a, &mut two.b] {
+            assert!(!matches!(meet.tick(two.now + LINK / 2)[..], [Act::Failed(_)]));
+            assert!(matches!(meet.tick(two.now + LINK)[..], [Act::Failed(_)]));
+            assert!(meet.view().is_none());
+        }
     }
 
     #[test]
