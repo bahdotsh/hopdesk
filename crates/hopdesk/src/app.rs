@@ -459,7 +459,10 @@ impl App {
             match act {
                 Act::Send(peer, body) => self.send(&peer, body),
                 Act::MakeCode(peer) => match self.node.create_agreed_code() {
-                    Ok(code) => self.send(&peer, meet::code(&code)),
+                    Ok(code) => {
+                        let act = lock(&self.state).meet.made(&peer, code);
+                        self.do_acts(act.into_iter().collect());
+                    }
                     Err(why) => self.end_meet(&peer, why),
                 },
                 Act::UseCode { peer, code, leave } => {

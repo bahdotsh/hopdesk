@@ -61,7 +61,7 @@ type Part = [u8; 32];
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     Send(String, Value),
-    /// Make a code and send it to this device, with [`code`].
+    /// Make a code for this device, and hand it to [`Meet::made`].
     MakeCode(String),
     UseCode {
         peer: String,
@@ -73,7 +73,7 @@ pub enum Act {
 }
 
 /// The message that carries a code.
-pub fn code(code: &str) -> Value {
+fn code(code: &str) -> Value {
     json!({ "t": MEET, "do": "code", "code": code })
 }
 
@@ -102,6 +102,8 @@ struct Talk {
     they_yes: bool,
     /// The other device takes no question now. This one goes on asking.
     busy: bool,
+    /// The code that this device made for the other.
+    made: Option<String>,
     /// The code came, and is good for one use.
     used: bool,
     until: Instant,
@@ -267,6 +269,7 @@ impl Meet {
             yes: false,
             they_yes: false,
             busy: false,
+            made: None,
             used: false,
             until: now + ANSWER,
         };
@@ -307,6 +310,15 @@ impl Meet {
         (!talk.joins()).then(|| Act::MakeCode(talk.peer.clone()))
     }
 
+    /// The code that [`Act::MakeCode`] asked for. It goes to nobody if the
+    /// request ended meanwhile.
+    pub fn made(&mut self, peer: &str, made: String) -> Option<Act> {
+        let talk = self.talk.as_mut().filter(|t| t.peer == peer && t.both() && !t.joins())?;
+        let act = Act::Send(talk.peer.clone(), code(&made));
+        talk.made = Some(made);
+        Some(act)
+    }
+
     /// A message of this kind from `peer`, which may be anyone nearby.
     pub fn hear(&mut self, peer: &str, body: &Value, grouped: bool, now: Instant) -> Vec<Act> {
         if body["do"] == "ask" {
@@ -338,6 +350,11 @@ impl Meet {
             Some("yes") if talk.number.is_some() && !talk.they_yes => {
                 talk.they_yes = true;
                 self.agreed(now).into_iter().collect()
+            }
+            // The one that joins says yes until it has the code.
+            Some("yes") => {
+                let made = talk.made.as_deref();
+                made.map(|made| Act::Send(peer.to_owned(), code(made))).into_iter().collect()
             }
             // The other one sends it once its user said yes, which this may
             // hear of later.
@@ -417,6 +434,7 @@ impl Meet {
             yes: false,
             they_yes: false,
             busy: false,
+            made: None,
             used: false,
             until: now + ANSWER,
         });
@@ -779,6 +797,28 @@ mod tests {
         assert!(matches!(a.tick(start + ANSWER)[..], [Act::Send(..)]));
         assert!(matches!(a.tick(start + LIFE)[..], [Act::Failed(_)]));
         assert!(a.view().is_none());
+    }
+
+    #[test]
+    fn a_code_that_was_lost_is_sent_again() {
+        let mut two = Two::new((false, false));
+        let shown = two.ask();
+        // Not for one that did not agree yet.
+        assert_eq!(two.b.made(A, format!("oplink1.{B}.9.x")), None);
+        two.yes(A, &shown);
+        two.yes(B, &shown);
+        two.did.clear();
+        let made = format!("oplink1.{B}.9.x");
+        assert!(two.b.made(A, made.clone()).is_some(), "and it is lost");
+        two.now += AGAIN;
+        let again = two.a.tick(two.now);
+        two.pass(A, again);
+        let used = Act::UseCode { peer: B.into(), code: made.clone(), leave: false };
+        assert_eq!(two.did, [(A, used)]);
+        assert_eq!(two.a.tick(two.now + AGAIN), [], "it has what it needs");
+        // Nor for one that gave up.
+        two.b.done(A);
+        assert_eq!(two.b.made(A, made), None);
     }
 
     #[test]
