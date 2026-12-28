@@ -620,7 +620,7 @@ impl Drop for Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::is_signed;
+    use crate::discovery::{is_signed, read_back};
 
     #[test]
     fn only_a_device_itself_can_say_what_it_is_called() {
@@ -652,6 +652,16 @@ mod tests {
         let proof = by(&mac, "my\nMac");
         assert!(is_signed(mac.address(), "my\nMac", "macos", &proof));
         assert!(!is_signed(mac.address(), "Mac", "macos\nmy", &proof));
+        // The longest name there is gets through a record whole, and a name that
+        // another device signed does not.
+        let name = "é".repeat(32);
+        let card = |by: &Node| {
+            let proof = sign(&name, Os::Macos, |words| by.shared.core.proof(words)).unwrap();
+            Card { name: name.clone(), os: Os::Macos, proof }
+        };
+        let read = read_back(mac.address(), &card(&mac));
+        assert_eq!(read, Some((name.clone(), Some(Os::Macos))));
+        assert_eq!(read_back(mac.address(), &card(&other)), None);
         // The proof that every stream starts with is not one of a name.
         assert_eq!(mac.shared.core.proof(&[]).unwrap().len(), 96);
     }

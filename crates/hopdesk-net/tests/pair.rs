@@ -359,6 +359,23 @@ fn unlinking_ends_the_link_and_forgets_the_device_on_both_sides() {
 }
 
 #[test]
+fn a_device_that_was_unlinked_while_it_was_off_hears_of_it_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = pair(dir.path());
+    link(&a, &b);
+    both_up(&a, &b);
+    let gone = b.address();
+    drop(b);
+    until("it is gone", || !a.is_up());
+    a.node.unlink(&gone).unwrap();
+    assert!(!a.node.is_linked(&gone));
+    // Until it knows, it takes no question about linking from the other.
+    let b = start(&Store::new(dir.path(), "b"), "b", &[&a]);
+    assert!(b.node.is_linked(a.node.address()));
+    within(SETUP, "it knows", || !b.node.is_linked(a.node.address()));
+}
+
+#[test]
 fn messages_come_only_from_linked_devices_and_no_link_opens_without_linking() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = pair(dir.path());
