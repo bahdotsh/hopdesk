@@ -482,14 +482,19 @@ impl App {
         state.link_result = Some(Err(why));
     }
 
-    /// Asks a device that was found to link with this one. Then the user says
-    /// on both that they show the same number.
+    /// Asks a device that was found to link with this one, or takes up what it
+    /// asked. Then the user says on both that they show the same number.
     pub fn ask_device(&self, address: &str) -> Result<(), String> {
         let found = self.node.found().into_iter().find(|d| d.address == address);
-        let found = found.ok_or("That device is not on the network now.")?;
         let grouped = self.is_grouped();
         let mut state = lock(&self.state);
-        let acts = state.meet.ask(address, &found.name, grouped, Instant::now())?;
+        // One that asked need not be in the list: it may know where this device
+        // is while its own name never got here.
+        if found.is_none() && state.meet.peer() != Some(address) {
+            return Err("That device is not on the network now.".into());
+        }
+        let name = found.map(|d| d.name).unwrap_or_default();
+        let acts = state.meet.ask(address, &name, grouped, Instant::now())?;
         state.link_result = None;
         drop(state);
         self.do_acts(acts);

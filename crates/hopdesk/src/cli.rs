@@ -365,9 +365,14 @@ fn find(state: &serde_json::Value, wanted: Option<&str>) -> Result<String, Strin
     }
 }
 
-/// The one device of `found` that `wanted` means.
-fn pick(found: &serde_json::Value, wanted: &str) -> Result<String, String> {
-    let all = found.as_array().cloned().unwrap_or_default();
+/// The one device that `wanted` means, of those that were found and the one that
+/// asks, which need not be among them.
+fn pick(state: &serde_json::Value, wanted: &str) -> Result<String, String> {
+    let mut all = state["found"].as_array().cloned().unwrap_or_default();
+    let asks = &state["meet"];
+    if asks.is_object() && all.iter().all(|d| d["address"] != asks["address"]) {
+        all.push(asks.clone());
+    }
     let name = |d: &serde_json::Value| d["name"].as_str().unwrap_or_default().to_owned();
     let fits = |d: &&serde_json::Value| {
         d["address"] == *wanted || name(d).to_lowercase() == wanted.to_lowercase()
@@ -388,7 +393,7 @@ fn pick(found: &serde_json::Value, wanted: &str) -> Result<String, String> {
 /// Links with a device that was found, and waits until that is done. The user
 /// answers in `typed`.
 fn link_found(client: &Client, wanted: &str, typed: &mut impl BufRead) -> Result<(), String> {
-    let address = pick(&client.call(None)?["found"], wanted)?;
+    let address = pick(&client.call(None)?, wanted)?;
     let mut state = client.call(Some(("ask", json!({ "address": address }))))?;
     let (mut said, mut told) = (false, false);
     loop {
@@ -566,14 +571,19 @@ mod tests {
 
     #[test]
     fn a_device_to_link_is_named_and_two_of_one_name_are_not_guessed_at() {
-        let found = json!([
+        let mut found = json!({ "meet": null, "found": [
             { "address": "off1a", "name": "Mac" },
             { "address": "off1b", "name": "PC" }, { "address": "off1c", "name": "pc" },
-        ]);
+        ] });
         assert_eq!(pick(&found, "mac").unwrap(), "off1a");
         assert_eq!(pick(&found, "off1c").unwrap(), "off1c");
         assert!(pick(&found, "PC").unwrap_err().contains("more than one"));
         assert!(pick(&found, "phone").unwrap_err().contains("Mac, PC, pc"));
+        // One that asks counts too, once, whether it was found or not.
+        found["meet"] = json!({ "address": "off1d", "name": "phone" });
+        assert_eq!(pick(&found, "phone").unwrap(), "off1d");
+        found["meet"] = json!({ "address": "off1a", "name": "Mac" });
+        assert_eq!(pick(&found, "mac").unwrap(), "off1a");
     }
 
     /// Runs `link pc` against an app that gives these answers in turn. Also says
