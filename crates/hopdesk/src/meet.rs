@@ -74,6 +74,9 @@ struct Talk {
     name: String,
     /// This device asked the other.
     asked: bool,
+    /// The user of this device pressed Link, even if it is the other's question
+    /// that counts. So they are told how it goes from the start.
+    wanted: bool,
     /// When to say again what was not answered.
     again: Instant,
     part: Part,
@@ -226,9 +229,10 @@ impl Meet {
         now: Instant,
     ) -> Result<Vec<Act>, String> {
         let mut acts = Vec::new();
-        if let Some(talk) = &self.talk {
+        if let Some(talk) = &mut self.talk {
             if talk.peer == peer {
-                return Ok(acts); // it is on the screen already
+                talk.wanted = true;
+                return Ok(acts);
             }
             if talk.both() {
                 return Err(format!("Wait until {} is linked.", talk.name));
@@ -239,6 +243,7 @@ impl Meet {
             peer: peer.to_owned(),
             name: name.to_owned(),
             asked: true,
+            wanted: true,
             again: now + AGAIN,
             part: random()?,
             promise: None,
@@ -332,7 +337,7 @@ impl Meet {
                 vec![Act::UseCode { peer: peer.to_owned(), code, leave }]
             }
             Some("no") => {
-                let (name, told) = (talk.name.clone(), talk.asked || talk.yes);
+                let (name, told) = (talk.name.clone(), talk.wanted || talk.yes);
                 self.end(now);
                 told.then(|| Act::Failed(format!("{name} did not go on with it.")))
                     .into_iter()
@@ -377,7 +382,8 @@ impl Meet {
             return send(reply(&talk.part, talk.grouped));
         }
         // Another question ends the one before it, which was a guess too.
-        self.end(now);
+        // From the same device, so this user still waits for it.
+        let wanted = self.end(now).is_some_and(|talk| talk.wanted);
         if self.shut.is_some_and(|until| now < until) {
             return send(busy);
         }
@@ -387,6 +393,7 @@ impl Meet {
             peer: peer.to_owned(),
             name: plain_name(body["name"].as_str().unwrap_or_default(), peer),
             asked: false,
+            wanted,
             again: now,
             part,
             promise: Some(promise),
@@ -414,12 +421,12 @@ impl Meet {
         let name = &talk.name;
         let why = if talk.both() {
             Some(format!("{name} was not linked. Try again, or use a code."))
-        } else if talk.asked && talk.number.is_none() {
+        } else if talk.wanted && talk.number.is_none() {
             Some(format!(
                 "{name} did not answer. Check that hopdesk is running there and up to date, or \
                  use a code."
             ))
-        } else if talk.asked || talk.yes {
+        } else if talk.wanted || talk.yes {
             Some(format!("Nobody said yes on {name} in time. Try again."))
         } else {
             None // nobody here had a part in it
@@ -448,16 +455,16 @@ impl Meet {
     /// Who waits for the user of this device to say yes or no.
     pub fn waiting(&self) -> Option<&str> {
         let talk = self.talk.as_ref()?;
-        (!talk.asked && !talk.yes && talk.number.is_some()).then_some(&talk.name)
+        (!talk.wanted && !talk.yes && talk.number.is_some()).then_some(&talk.name)
     }
 
     /// What to show, once there is something to say.
     pub fn view(&self) -> Option<Value> {
-        let talk = self.talk.as_ref().filter(|t| t.asked || t.number.is_some())?;
+        let talk = self.talk.as_ref().filter(|t| t.wanted || t.number.is_some())?;
         Some(json!({
             "address": talk.peer,
             "name": talk.name,
-            "asked": talk.asked,
+            "asked": talk.wanted,
             "number": talk.number,
             "yes": talk.yes,
             "linking": talk.both(),
@@ -769,6 +776,27 @@ mod tests {
         two.pass(A, from_a);
         let shown = [&two.a, &two.b].map(|m| m.view().unwrap()["number"].clone());
         assert!(shown[0].is_string() && shown[0] == shown[1]);
+    }
+
+    #[test]
+    fn one_that_pressed_link_is_told_from_the_start() {
+        let ask = json!({ "do": "ask", "name": "Mac", "promise": text(&promise(&[1; 32])) });
+        // Before the other's question came, and after it.
+        for first in [true, false] {
+            let (mut b, now) = (Meet::new(B, "PC"), Instant::now());
+            if first {
+                b.ask(A, "Mac", false, now).unwrap();
+            }
+            assert_eq!(b.hear(A, &ask, false, now).len(), 1);
+            if !first {
+                assert!(b.view().is_none());
+                assert_eq!(b.ask(A, "Mac", false, now), Ok(vec![]));
+            }
+            let view = b.view().unwrap();
+            assert!(view["asked"] == true && view["number"].is_null(), "{view}");
+            // The other goes away, and the user hears of it.
+            assert!(matches!(b.tick(now + ANSWER)[..], [Act::Failed(_)]));
+        }
     }
 
     #[test]
