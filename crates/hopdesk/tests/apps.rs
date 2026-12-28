@@ -202,6 +202,47 @@ fn a_device_that_was_found_is_linked_without_a_code() {
     });
 }
 
+#[test]
+fn one_that_is_in_a_group_leaves_it_for_the_group_it_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mac = Side::start(dir.path(), Os::Macos, &[]);
+    let pc = Side::start(dir.path(), Os::Windows, &[&mac]);
+    let linux = Side::start(dir.path(), Os::Linux, &[&mac, &pc]);
+    let phone = Side::start(dir.path(), Os::Android, &[&linux]);
+    let knows = |side: &Side, others: &[&Side]| {
+        let state = side.app.state();
+        let all = state["devices"].as_array().unwrap();
+        let has = |other: &&Side| all.iter().any(|d| d["address"] == *other.app.address());
+        all.len() == others.len() + 1 && others.iter().all(has)
+    };
+    let ask = |asks: &Side, other: &Side| {
+        within(SETUP, "it finds the other", || asks.app.ask_device(other.app.address()).is_ok());
+        shown(asks, other)
+    };
+    for (asks, other) in [(&pc, &mac), (&phone, &linux)] {
+        let number = ask(asks, other);
+        assert_eq!(asks.app.state()["meet"]["leaves"], false);
+        asks.app.answer_device(true, &number).unwrap();
+        other.app.answer_device(true, &number).unwrap();
+        within(SETUP, "two groups", || knows(asks, &[other]) && knows(other, &[asks]));
+    }
+
+    // It says so first, and leaves nothing before both said yes.
+    let number = ask(&linux, &mac);
+    assert_eq!(linux.app.state()["meet"]["leaves"], true);
+    assert_eq!(mac.app.state()["meet"]["leaves"], false);
+    linux.app.answer_device(true, &number).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(knows(&linux, &[&phone]) && knows(&mac, &[&pc]));
+    mac.app.answer_device(true, &number).unwrap();
+    within(SETUP, "it is in the other group", || {
+        knows(&linux, &[&mac, &pc]) && knows(&mac, &[&linux, &pc]) && knows(&pc, &[&linux, &mac])
+    });
+    within(SETUP, "the one it left is alone", || knows(&phone, &[]));
+    let state = linux.app.state();
+    assert!(state["meet"].is_null() && state["link_result"]["ok"] == "yes", "{state}");
+}
+
 fn cross(mac: &Side, pc: &Side) {
     mac.gate.moved(1499.0, 500.0, 20.0, 0.0);
     until("the pointer crosses", || pc.role() == Role::Controlled);
