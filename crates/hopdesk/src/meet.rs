@@ -40,6 +40,9 @@ const REFUSED: Duration = Duration::from_secs(60);
 const FREE: u32 = 2;
 const WAIT: Duration = Duration::from_secs(10);
 const WAIT_LONGEST: Duration = Duration::from_secs(600);
+/// So long after the last one, they are forgotten. It is much longer than any
+/// wait, so that to keep still for it gains hardly any guesses.
+const FORGET: Duration = Duration::from_secs(3600);
 
 type Part = [u8; 32];
 
@@ -118,8 +121,10 @@ pub struct Meet {
     name: String,
     talk: Option<Talk>,
     refused: Option<(String, Instant)>,
-    /// Questions from others that came to nothing since this user last asked.
+    /// Questions from others that came to nothing since this user last asked or
+    /// linked, and when the last of them did.
     guesses: u32,
+    last: Option<Instant>,
     /// Nobody else's question is heard until then.
     shut: Option<Instant>,
 }
@@ -166,6 +171,7 @@ impl Meet {
             talk: None,
             refused: None,
             guesses: 0,
+            last: None,
             shut: None,
         }
     }
@@ -174,6 +180,9 @@ impl Meet {
     fn end(&mut self, now: Instant) -> Option<Talk> {
         let talk = self.talk.take()?;
         if !talk.asked {
+            if self.last.replace(now).is_some_and(|last| now >= last + FORGET) {
+                self.guesses = 0;
+            }
             self.guesses = self.guesses.saturating_add(1);
             if let Some(over) = self.guesses.checked_sub(FREE + 1) {
                 self.shut = Some(now + (WAIT * 2u32.pow(over.min(10))).min(WAIT_LONGEST));
@@ -419,9 +428,17 @@ impl Meet {
         why.map(Act::Failed).into_iter().collect()
     }
 
-    /// Ends it with `peer`, which is linked now or never will be.
+    /// Ends it with `peer`, which will not be linked.
     pub fn done(&mut self, peer: &str) {
         self.talk.take_if(|talk| talk.peer == peer);
+    }
+
+    /// Ends it with `peer`, which is linked now. This user said yes to that, so
+    /// what came to nothing before it counts no more.
+    pub fn linked(&mut self, peer: &str) {
+        if self.talk.take_if(|talk| talk.peer == peer).is_some() {
+            (self.guesses, self.shut) = (0, None);
+        }
     }
 
     pub fn peer(&self) -> Option<&str> {
@@ -523,7 +540,7 @@ mod tests {
             two.pass(B, vec![Act::Send(A.into(), code(&format!("oplink1.{B}.9.y")))]);
             assert_eq!(two.did.len(), 1);
             assert_eq!(two.a.tick(two.now + AGAIN), []);
-            two.a.done(B);
+            two.a.linked(B);
             assert!(two.a.view().is_none());
         }
     }
@@ -605,6 +622,66 @@ mod tests {
         b.ask(A, "Mac", false, start).unwrap();
         let few = guesses(&mut b, start, LIFE, &[], true);
         assert!(few <= 7, "{few} while the user looks");
+    }
+
+    /// One request that nobody answers. Whether it was heard at all.
+    fn ignored(b: &mut Meet, now: Instant) -> bool {
+        let ask = json!({ "do": "ask", "name": "Mac", "promise": text(&promise(&[1; 32])) });
+        let acts = b.hear(A, &ask, false, now);
+        b.hear(A, &no(), false, now);
+        matches!(&acts[..], [Act::Send(_, body)] if body["do"] == "reply")
+    }
+
+    #[test]
+    fn requests_that_came_to_nothing_are_forgotten_in_time() {
+        let mut b = Meet::new(B, "PC");
+        let mut now = Instant::now();
+        for _ in 0..20 {
+            assert!(ignored(&mut b, now));
+            now += WAIT_LONGEST;
+        }
+        assert!(ignored(&mut b, now));
+        assert!(!ignored(&mut b, now + WAIT_LONGEST / 2), "it has to wait");
+        now += FORGET;
+        for _ in 0..=FREE {
+            assert!(ignored(&mut b, now));
+        }
+        assert!(!ignored(&mut b, now));
+        assert!(ignored(&mut b, now + WAIT), "the waits start short again");
+    }
+
+    #[test]
+    fn to_keep_still_until_all_is_forgotten_gains_few_guesses() {
+        let start = Instant::now();
+        let day = Duration::from_secs(24 * 3600);
+        for burst in 1..30 {
+            let (mut b, mut now, mut got) = (Meet::new(B, "PC"), start, 0);
+            while now < start + day {
+                for _ in 0..burst {
+                    while !ignored(&mut b, now) {
+                        now += WAIT;
+                    }
+                    got += 1;
+                }
+                now += FORGET;
+            }
+            assert!(got <= 9 * 24, "{got} in a day, {burst} at a time");
+        }
+    }
+
+    #[test]
+    fn a_link_makes_up_for_what_came_to_nothing() {
+        let mut two = Two::new((false, false));
+        for _ in 0..FREE {
+            assert!(ignored(&mut two.b, two.now));
+        }
+        let shown = two.ask();
+        two.yes(A, &shown);
+        two.yes(B, &shown);
+        two.b.linked(A);
+        for _ in 0..=FREE {
+            assert!(ignored(&mut two.b, two.now));
+        }
     }
 
     #[test]

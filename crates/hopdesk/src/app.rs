@@ -441,7 +441,7 @@ impl App {
         let mut state = lock(&self.state);
         if let Some(peer) = state.meet.peer().filter(|peer| self.node.is_linked(peer)) {
             let peer = peer.to_owned();
-            state.meet.done(&peer);
+            state.meet.linked(&peer);
         }
         self.rebuild(&state);
     }
