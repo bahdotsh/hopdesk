@@ -12,6 +12,18 @@
 //! first and could drop it to ask again, so every question that comes to
 //! nothing counts, whoever ended it, and soon the next has to wait.
 //!
+//! What they say, in this order. `t` is [`MEET`] and `do` is one of these:
+//!
+//! | `do`    | From          | With                         |
+//! | ------- | ------------- | ---------------------------- |
+//! | `ask`   | the asker     | `name`, `grouped`, `promise` |
+//! | `reply` | the asked     | `name`, `grouped`, `part`    |
+//! | `open`  | the asker     | `part`, as promised          |
+//! | `yes`   | both          |                              |
+//! | `code`  | the one that the other joins | `code`        |
+//! | `busy`  | the asked, in place of a `reply` |           |
+//! | `no`    | either, to end it |                          |
+//!
 //! Nothing here touches the network or the clock. What to do comes back as
 //! [`Act`]s.
 
@@ -34,9 +46,9 @@ const LIFE: Duration = Duration::from_secs(120);
 const LINK: Duration = Duration::from_secs(60);
 /// A device that was refused is not heard for this long.
 const REFUSED: Duration = Duration::from_secs(60);
-/// This many questions from others may come to nothing before the next has to
-/// wait. Then the wait doubles each time. It is for all devices together, as
-/// anyone can have as many addresses as they like.
+/// This many questions from others may come to nothing for free. After one more,
+/// the next has to wait, and the wait doubles each time. It is for all devices
+/// together, as anyone can have as many addresses as they like.
 const FREE: u32 = 2;
 const WAIT: Duration = Duration::from_secs(10);
 const WAIT_LONGEST: Duration = Duration::from_secs(600);
