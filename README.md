@@ -358,7 +358,7 @@ desktop, though Ubuntu does.
 | `hopdesk` | Runs the app |
 | `hopdesk settings` | Opens the settings page |
 | `hopdesk status` | Shows the devices and who has control |
-| `hopdesk nearby` | Shows the devices on this network that can be linked |
+| `hopdesk nearby` | Shows the devices on this network that can be linked, and their addresses |
 | `hopdesk link DEVICE` | Links with one of them, or answers one that asks |
 | `hopdesk code`, `hopdesk link CODE` | Links two devices with a code |
 | `hopdesk unlink DEVICE` | Unlinks a device |

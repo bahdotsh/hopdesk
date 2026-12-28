@@ -379,7 +379,9 @@ fn pick(found: &serde_json::Value, wanted: &str) -> Result<String, String> {
             let names = if names.is_empty() { "none".into() } else { names.join(", ") };
             Err(format!("{wanted} was not found on this network. Found: {names}"))
         }
-        _ => Err(format!("more than one device is called {wanted}. Use the settings page.")),
+        _ => Err(format!(
+            "more than one device is called {wanted}. Use its address, which `hopdesk nearby` shows."
+        )),
     }
 }
 
@@ -467,15 +469,20 @@ fn ask(args: &Args) -> Result<(), String> {
         }
         "nearby" => {
             let state = client.call(None)?;
+            let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
             let found = state["found"].as_array().cloned().unwrap_or_default();
             for d in &found {
-                println!("{}", d["name"].as_str().unwrap_or_default());
+                println!("{}  {}", text(&d["name"]), text(&d["address"]));
             }
             if found.is_empty() {
                 println!("No other device that runs hopdesk was found on this network.");
             }
-            if let Some(name) = state["meet"]["name"].as_str() {
-                println!("{name} is being linked. Answer with: hopdesk link \"{name}\"");
+            // By its address: a stranger chose the name, and a shell would run
+            // what is in it.
+            let meet = &state["meet"];
+            if meet.is_object() {
+                let (name, address) = (text(&meet["name"]), text(&meet["address"]));
+                println!("{name} is being linked. Answer with: hopdesk link {address}");
             }
         }
         "link" if word.is_some_and(|word| !word.starts_with("oplink")) => {
