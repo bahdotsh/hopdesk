@@ -388,7 +388,7 @@ fn pick(found: &serde_json::Value, wanted: &str) -> Result<String, String> {
 fn link_found(client: &Client, wanted: &str, typed: &mut impl BufRead) -> Result<(), String> {
     let address = pick(&client.call(None)?["found"], wanted)?;
     let mut state = client.call(Some(("ask", json!({ "address": address }))))?;
-    let mut said = false;
+    let (mut said, mut told) = (false, false);
     loop {
         let meet = &state["meet"];
         if state["devices"].as_array().into_iter().flatten().any(|d| d["address"] == *address) {
@@ -398,6 +398,11 @@ fn link_found(client: &Client, wanted: &str, typed: &mut impl BufRead) -> Result
         if meet["address"] != *address {
             let why = state["link_result"]["reason"].as_str().filter(|why| !why.is_empty());
             return Err(why.unwrap_or("It was not linked. Try again.").to_owned());
+        }
+        if meet["busy"] == true && !told {
+            let name = meet["name"].as_str().unwrap_or_default();
+            println!("{name} takes no request now. Link with this device from there too.");
+            told = true;
         }
         if let Some(number) = meet["number"].as_str().filter(|_| !said && meet["yes"] != true) {
             let name = meet["name"].as_str().unwrap_or_default();

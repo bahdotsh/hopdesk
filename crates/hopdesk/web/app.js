@@ -117,7 +117,8 @@ function drawMeet(m) {
   if (!m) return;
   // Written only when it changes, so that a screen reader says it once.
   const put = (q, text) => { if ($(q).textContent !== text) $(q).textContent = text; };
-  put("#meet-what", !m.number ? `Asking ${m.name}…`
+  put("#meet-what", m.busy ? `${m.name} takes no request now. Press Link on ${m.name} too.`
+    : !m.number ? `Asking ${m.name}…`
     : m.linking ? `Linking with ${m.name}…`
     : m.yes ? `Now say yes on ${m.name} too.`
     : m.wanted ? `Open hopdesk’s settings on ${m.name}. Does it show this number?`

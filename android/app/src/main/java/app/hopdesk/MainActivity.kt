@@ -398,6 +398,7 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
         val what = when {
+            meet.optBoolean("busy") -> "$name takes no request now. Press Link on $name too."
             number.isEmpty() -> "Asking $name…"
             linking -> "Linking with $name…"
             yes -> "Now say yes on $name too."

@@ -100,6 +100,8 @@ struct Talk {
     they_grouped: bool,
     yes: bool,
     they_yes: bool,
+    /// The other device takes no question now. This one goes on asking.
+    busy: bool,
     /// The code came, and is good for one use.
     used: bool,
     until: Instant,
@@ -264,6 +266,7 @@ impl Meet {
             they_grouped: false,
             yes: false,
             they_yes: false,
+            busy: false,
             used: false,
             until: now + ANSWER,
         };
@@ -355,12 +358,11 @@ impl Meet {
                     .into_iter()
                     .collect()
             }
-            Some("busy") if talk.asked && talk.number.is_none() => {
-                let name = talk.name.clone();
-                self.talk = None;
-                vec![Act::Failed(format!(
-                    "{name} takes no request now. Try again in a minute, or press Link on {name}."
-                ))]
+            // To press Link on the other device too ends its wait. This one goes
+            // on asking until then, so that the two questions meet.
+            Some("busy") if talk.asked && talk.number.is_none() && !talk.busy => {
+                (talk.busy, talk.until) = (true, now + LIFE);
+                vec![]
             }
             _ => vec![],
         }
@@ -414,6 +416,7 @@ impl Meet {
             they_grouped: body["grouped"] == true,
             yes: false,
             they_yes: false,
+            busy: false,
             used: false,
             until: now + ANSWER,
         });
@@ -433,6 +436,8 @@ impl Meet {
         let name = &talk.name;
         let why = if talk.both() {
             Some(format!("{name} was not linked. Try again, or use a code."))
+        } else if talk.busy && talk.number.is_none() {
+            Some(format!("{name} took no request. Try again later, or use a code."))
         } else if talk.wanted && talk.number.is_none() {
             Some(format!(
                 "{name} did not answer. Check that hopdesk is running there and up to date, or \
@@ -477,6 +482,7 @@ impl Meet {
             "address": talk.peer,
             "name": talk.name,
             "wanted": talk.wanted,
+            "busy": talk.busy && talk.number.is_none(),
             "number": talk.number,
             "yes": talk.yes,
             "linking": talk.both(),
@@ -526,6 +532,10 @@ mod tests {
         fn ask(&mut self) -> String {
             let acts = self.a.ask(B, "PC", self.grouped.0, self.now).unwrap();
             self.pass(A, acts);
+            self.same_number()
+        }
+
+        fn same_number(&self) -> String {
             let shown = [&self.a, &self.b].map(|m| m.view().unwrap()["number"].clone());
             assert_eq!(shown[0], shown[1]);
             shown[0].as_str().unwrap().to_owned()
@@ -713,14 +723,62 @@ mod tests {
         }
         let acts = two.a.ask(B, "PC", false, two.now).unwrap();
         two.pass(A, acts);
-        assert!(matches!(two.did[..], [(A, Act::Failed(_))]), "{:?}", two.did);
+        let view = two.a.view().unwrap();
+        assert!(view["busy"] == true && view["number"].is_null(), "{view}");
+        assert!(two.b.view().is_none() && two.did.is_empty());
         // On the device that was asked too often, or anywhere a little later.
         let acts = two.b.ask(A, "Mac", false, two.now).unwrap();
         two.pass(B, acts);
-        assert!(two.a.waiting().is_some());
+        two.now += AGAIN;
+        let acts = two.a.tick(two.now);
+        two.pass(A, acts);
+        two.same_number();
         let acts = two.b.answer(false, "", two.now).unwrap();
         two.pass(B, acts);
+        two.now += REFUSED;
         two.ask();
+    }
+
+    #[test]
+    fn two_that_were_both_asked_too_often_still_link() {
+        for (first, second) in [(A, B), (B, A)] {
+            let mut two = Two::new((false, false));
+            for meet in [&mut two.a, &mut two.b] {
+                for _ in 0..=FREE {
+                    let ask = json!({ "do": "ask", "promise": text(&promise(&[1; 32])) });
+                    meet.hear("off1c", &ask, false, two.now);
+                    meet.hear("off1c", &no(), false, two.now);
+                }
+                assert!(meet.shut.is_some());
+            }
+            for who in [first, second] {
+                let (meet, other) = if who == A { (&mut two.a, B) } else { (&mut two.b, A) };
+                let acts = meet.ask(other, "x", false, two.now).unwrap();
+                two.pass(who, acts);
+                two.now += AGAIN;
+            }
+            for who in [A, B] {
+                let meet = if who == A { &mut two.a } else { &mut two.b };
+                let acts = meet.tick(two.now);
+                two.pass(who, acts);
+            }
+            two.same_number();
+            assert_eq!(two.did, []);
+        }
+    }
+
+    #[test]
+    fn one_that_takes_no_question_is_asked_until_it_does_or_time_is_up() {
+        let start = Instant::now();
+        let mut a = Meet::new(A, "Mac");
+        a.ask(B, "PC", false, start).unwrap();
+        let busy = json!({ "do": "busy" });
+        assert_eq!(a.hear(B, &busy, false, start), []);
+        // To hear it again does not make the time longer.
+        assert_eq!(a.hear(B, &busy, false, start + ANSWER), []);
+        assert!(matches!(a.tick(start + ANSWER)[..], [Act::Send(..)]));
+        assert!(matches!(a.tick(start + LIFE)[..], [Act::Failed(_)]));
+        assert!(a.view().is_none());
     }
 
     #[test]
