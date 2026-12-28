@@ -24,8 +24,9 @@ use sha2::{Digest, Sha256};
 
 /// For the other device, which answers by itself.
 const ANSWER: Duration = Duration::from_secs(30);
-/// The question is asked again this often until then. Two devices that have
-/// only just met may not have the keys yet to read each other.
+/// What the other device may not have heard is said again this often. Two that
+/// have only just met may not have the keys yet to read each other, and what is
+/// on its way when a stream ends is lost.
 const AGAIN: Duration = Duration::from_secs(1);
 /// For the user, on both devices.
 const LIFE: Duration = Duration::from_secs(120);
@@ -70,7 +71,7 @@ struct Talk {
     name: String,
     /// This device asked the other.
     asked: bool,
-    /// When to ask again.
+    /// When to say again what was not answered.
     again: Instant,
     part: Part,
     /// What the other device promised, when it asked.
@@ -96,6 +97,16 @@ impl Talk {
 
     fn both(&self) -> bool {
         self.yes && self.they_yes
+    }
+
+    /// This device's part, which it promised with its question.
+    fn open(&self) -> Act {
+        let body = json!({ "t": MEET, "do": "open", "part": text(&self.part) });
+        Act::Send(self.peer.clone(), body)
+    }
+
+    fn say_yes(&self) -> Act {
+        Act::Send(self.peer.clone(), json!({ "t": MEET, "do": "yes" }))
     }
 }
 
@@ -177,6 +188,23 @@ impl Meet {
         Act::Send(talk.peer.clone(), body)
     }
 
+    /// What the other device has not shown that it heard. To hear any of it
+    /// twice changes nothing there.
+    fn unheard(&self, talk: &Talk) -> Vec<Act> {
+        let mut acts = Vec::new();
+        if talk.asked && talk.number.is_none() {
+            acts.push(self.question(talk));
+        } else if talk.asked && !talk.they_yes {
+            acts.push(talk.open());
+        }
+        // The one that makes the code has heard enough once both said yes. The
+        // one that joins hears nothing until the code comes.
+        if talk.yes && (talk.joins() || !talk.they_yes) {
+            acts.push(talk.say_yes());
+        }
+        acts
+    }
+
     /// The user wants to link with `peer`. `grouped` says whether this device
     /// is linked with others.
     pub fn ask(
@@ -235,8 +263,8 @@ impl Meet {
         if talk.yes {
             return Ok(vec![]);
         }
-        talk.yes = true;
-        let said = Act::Send(talk.peer.clone(), json!({ "t": MEET, "do": "yes" }));
+        (talk.yes, talk.again) = (true, now + AGAIN);
+        let said = talk.say_yes();
         Ok([said].into_iter().chain(self.agreed(now)).collect())
     }
 
@@ -261,9 +289,8 @@ impl Meet {
                 talk.name = plain_name(body["name"].as_str().unwrap_or(&talk.name), peer);
                 talk.they_grouped = body["grouped"] == true;
                 talk.number = Some(number((&self.me, &talk.part), (peer, &theirs)));
-                talk.until = now + LIFE;
-                let open = json!({ "t": MEET, "do": "open", "part": text(&talk.part) });
-                vec![Act::Send(peer.to_owned(), open)]
+                (talk.until, talk.again) = (now + LIFE, now + AGAIN);
+                vec![talk.open()]
             }
             Some("open") if !talk.asked && talk.number.is_none() => {
                 let theirs = part(&body["part"]).filter(|p| Some(promise(p)) == talk.promise);
@@ -361,15 +388,15 @@ impl Meet {
         send(reply)
     }
 
-    /// Asks again what was not answered, and ends what took too long.
+    /// Says again what was not answered, and ends what took too long.
     pub fn tick(&mut self, now: Instant) -> Vec<Act> {
         let Some(talk) = &mut self.talk else { return vec![] };
         if now < talk.until {
-            if !talk.asked || talk.number.is_some() || now < talk.again {
+            if now < talk.again {
                 return vec![];
             }
             talk.again = now + AGAIN;
-            return self.talk.as_ref().map(|talk| self.question(talk)).into_iter().collect();
+            return self.talk.as_ref().map(|talk| self.unheard(talk)).unwrap_or_default();
         }
         let name = &talk.name;
         let why = if talk.both() {
@@ -675,8 +702,40 @@ mod tests {
         two.pass(A, again);
         assert!(shown["number"].is_string() && two.b.view().unwrap() == shown);
         assert_eq!(two.a.view().unwrap()["number"], shown["number"]);
-        assert_eq!(two.a.tick(two.now + AGAIN), [], "it was answered");
+        assert_eq!(two.b.tick(two.now + AGAIN), [], "it waits for its user");
         assert_eq!(two.b.tick(two.now + LIFE), []);
         assert!(two.b.view().is_none());
+    }
+
+    #[test]
+    fn what_was_lost_on_the_way_is_said_again() {
+        let mut two = Two::new((false, false));
+        let ask = two.a.ask(B, "PC", false, two.now).unwrap();
+        let [Act::Send(_, ask)] = &ask[..] else { panic!("{ask:?}") };
+        let reply = two.b.hear(A, ask, false, two.now);
+        let [Act::Send(_, reply)] = &reply[..] else { panic!("{reply:?}") };
+        // The part that was promised is lost, so only one shows a number.
+        assert_eq!(two.a.hear(B, reply, false, two.now).len(), 1);
+        assert!(two.b.view().is_none());
+        assert_eq!(two.a.tick(two.now), []);
+        two.now += AGAIN;
+        let again = two.a.tick(two.now);
+        two.pass(A, again);
+        let shown = two.a.view().unwrap()["number"].as_str().unwrap().to_owned();
+        assert_eq!(two.b.view().unwrap()["number"], shown);
+
+        // Then the yes of the one that joins, which hears the other's.
+        two.a.answer(true, &shown, two.now).unwrap();
+        two.yes(B, &shown);
+        assert_eq!(two.did, []);
+        two.now += AGAIN;
+        let again = two.a.tick(two.now);
+        two.pass(A, again);
+        assert_eq!(two.did, [(B, Act::MakeCode(A.into()))]);
+        // The other has nothing left to say, and hears no yes twice.
+        assert_eq!(two.b.tick(two.now + AGAIN), []);
+        let again = two.a.tick(two.now + AGAIN);
+        two.pass(A, again);
+        assert_eq!(two.did.len(), 1);
     }
 }
