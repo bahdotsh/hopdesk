@@ -1,7 +1,7 @@
 //! The command line. `run` is the app; the rest talk to a running one.
 
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
@@ -383,8 +383,9 @@ fn pick(found: &serde_json::Value, wanted: &str) -> Result<String, String> {
     }
 }
 
-/// Links with a device that was found, and waits until that is done.
-fn link_found(client: &Client, wanted: &str) -> Result<(), String> {
+/// Links with a device that was found, and waits until that is done. The user
+/// answers in `typed`.
+fn link_found(client: &Client, wanted: &str, typed: &mut impl BufRead) -> Result<(), String> {
     let address = pick(&client.call(None)?["found"], wanted)?;
     let mut state = client.call(Some(("ask", json!({ "address": address }))))?;
     let mut said = false;
@@ -407,7 +408,7 @@ fn link_found(client: &Client, wanted: &str) -> Result<(), String> {
             print!("Is it {number}? [y/N] ");
             let _ = std::io::stdout().flush();
             let mut line = String::new();
-            std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+            typed.read_line(&mut line).map_err(|e| e.to_string())?;
             let yes = matches!(line.trim().to_lowercase().as_str(), "y" | "yes");
             client.call(Some(("answer", json!({ "yes": yes, "number": number }))))?;
             if !yes {
@@ -476,7 +477,7 @@ fn ask(args: &Args) -> Result<(), String> {
             if args.leave {
                 return Err("--leave is for a code. With a device, hopdesk asks you first.".into());
             }
-            link_found(&client, word.unwrap_or_default())?;
+            link_found(&client, word.unwrap_or_default(), &mut std::io::stdin().lock())?;
         }
         "code" => {
             let state = call("code", json!({}))?;
@@ -523,6 +524,8 @@ fn ask(args: &Args) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value as Json;
+
     use super::*;
 
     fn parsed(line: &str) -> Result<Args, String> {
@@ -559,6 +562,71 @@ mod tests {
         assert_eq!(pick(&found, "off1c").unwrap(), "off1c");
         assert!(pick(&found, "PC").unwrap_err().contains("more than one"));
         assert!(pick(&found, "phone").unwrap_err().contains("Mac, PC, pc"));
+    }
+
+    /// Runs `link pc` against an app that gives these answers in turn. Also says
+    /// what the app was asked to do.
+    fn link_pc(typed: &str, answers: Vec<Json>) -> (Result<(), String>, Vec<(String, Json)>) {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for answer in answers {
+                let mut stream = std::io::BufReader::new(listener.accept().unwrap().0);
+                let (mut first, mut long) = (String::new(), 0);
+                stream.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    match line.trim().split_once(": ") {
+                        Some(("Content-Length", n)) => long = n.parse().unwrap(),
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+                let mut body = vec![0; long];
+                stream.read_exact(&mut body).unwrap();
+                if let Some(action) = first.strip_prefix("POST /api/") {
+                    let action = action.split(' ').next().unwrap().to_owned();
+                    asked.push((action, serde_json::from_slice(&body).unwrap()));
+                }
+                write!(stream.get_mut(), "HTTP/1.1 200 OK\r\n\r\n{answer}").unwrap();
+            }
+            asked
+        });
+        let client = Client { port, token: "t".into() };
+        let done = link_found(&client, "pc", &mut typed.as_bytes());
+        (done, app.join().unwrap())
+    }
+
+    #[test]
+    fn a_device_is_linked_from_the_command_line_after_a_yes() {
+        let state = |number: Json, yes: bool| {
+            json!({
+                "found": [{ "address": "off1b", "name": "PC" }], "devices": [],
+                "meet": { "address": "off1b", "name": "PC", "number": number, "yes": yes },
+            })
+        };
+        let (none, shown) = (state(Json::Null, false), state(json!("123 456"), false));
+        let said = state(json!("123 456"), true);
+        let linked = json!({ "devices": [{ "address": "off1b" }], "meet": null });
+        let ask = ("ask".to_owned(), json!({ "address": "off1b" }));
+        let answer = |yes: bool| ("answer".to_owned(), json!({ "yes": yes, "number": "123 456" }));
+
+        let start = [none.clone(), none, shown];
+        let with = |more: &[&Json]| start.iter().chain(more.iter().copied()).cloned().collect();
+        let (done, asked) = link_pc("y\n", with(&[&said, &said, &linked]));
+        assert_eq!((done, asked), (Ok(()), vec![ask.clone(), answer(true)]));
+        // Anything but a yes is a no, and so is the end of the input.
+        for typed in ["\n", "no\n", ""] {
+            let (done, asked) = link_pc(typed, with(&[&json!({})]));
+            assert!(done.is_err());
+            assert_eq!(asked, [ask.clone(), answer(false)]);
+        }
+        // It ends elsewhere, and the reason is told.
+        let over = json!({ "meet": null, "link_result": { "ok": "", "reason": "PC said no." } });
+        let (done, _) = link_pc("y\n", with(&[&said, &over]));
+        assert_eq!(done, Err("PC said no.".into()));
     }
 
     #[test]
