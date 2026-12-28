@@ -295,7 +295,7 @@ impl Meet {
     /// A message of this kind from `peer`, which may be anyone nearby.
     pub fn hear(&mut self, peer: &str, body: &Value, grouped: bool, now: Instant) -> Vec<Act> {
         if body["do"] == "ask" {
-            return self.asked(peer, body, grouped, now);
+            return self.hear_ask(peer, body, grouped, now);
         }
         let Some(talk) = self.talk.as_mut().filter(|t| t.peer == peer) else {
             return vec![];
@@ -354,7 +354,7 @@ impl Meet {
         }
     }
 
-    fn asked(&mut self, peer: &str, body: &Value, grouped: bool, now: Instant) -> Vec<Act> {
+    fn hear_ask(&mut self, peer: &str, body: &Value, grouped: bool, now: Instant) -> Vec<Act> {
         let send = |body| vec![Act::Send(peer.to_owned(), body)];
         let Some(promise) = part(&body["promise"]) else { return vec![] };
         if self.refused.as_ref().is_some_and(|(who, until)| who == peer && now < *until) {
@@ -464,7 +464,7 @@ impl Meet {
         Some(json!({
             "address": talk.peer,
             "name": talk.name,
-            "asked": talk.wanted,
+            "wanted": talk.wanted,
             "number": talk.number,
             "yes": talk.yes,
             "linking": talk.both(),
@@ -793,7 +793,7 @@ mod tests {
                 assert_eq!(b.ask(A, "Mac", false, now), Ok(vec![]));
             }
             let view = b.view().unwrap();
-            assert!(view["asked"] == true && view["number"].is_null(), "{view}");
+            assert!(view["wanted"] == true && view["number"].is_null(), "{view}");
             // The other goes away, and the user hears of it.
             assert!(matches!(b.tick(now + ANSWER)[..], [Act::Failed(_)]));
         }

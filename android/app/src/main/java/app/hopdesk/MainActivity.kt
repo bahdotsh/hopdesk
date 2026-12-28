@@ -390,7 +390,7 @@ class MainActivity : Activity() {
 
     /** Linking with a device that was found: both have to show the same number. */
     private fun meetCard(meet: JSONObject): View {
-        val (name, asked, yes) = Triple(meet.optString("name"), meet.optBoolean("asked"), meet.optBoolean("yes"))
+        val (name, wanted, yes) = Triple(meet.optString("name"), meet.optBoolean("wanted"), meet.optBoolean("yes"))
         val number = if (meet.isNull("number")) "" else meet.optString("number")
         val linking = meet.optBoolean("linking")
         val card = look.column().apply {
@@ -401,7 +401,7 @@ class MainActivity : Activity() {
             number.isEmpty() -> "Asking $name…"
             linking -> "Linking with $name…"
             yes -> "Now say yes on $name too."
-            asked -> "Open hopdesk’s settings on $name. Does it show this number?"
+            wanted -> "Open hopdesk’s settings on $name. Does it show this number?"
             else -> "$name wants to link with this phone. Does it show this number?"
         }
         card.addView(look.text(what, 16f))
@@ -418,7 +418,7 @@ class MainActivity : Activity() {
             card.addView(button(label, Kind.FILLED) { act("yes", number) }, look.below(14))
         }
         if (!linking) {
-            val label = if (asked || yes) "Cancel" else "No"
+            val label = if (wanted || yes) "Cancel" else "No"
             card.addView(button(label, Kind.OUTLINED) { act("no") }, look.below(10))
         }
         return card

@@ -113,21 +113,21 @@ function drawFound(before) {
 // Linking with a device that was found: the same number has to show on both.
 function drawMeet(m) {
   $("#meet").hidden = !m;
-  document.title = m && !m.asked && !m.yes ? `${m.name} wants to link` : "hopdesk";
+  document.title = m && !m.wanted && !m.yes ? `${m.name} wants to link` : "hopdesk";
   if (!m) return;
   // Written only when it changes, so that a screen reader says it once.
   const put = (q, text) => { if ($(q).textContent !== text) $(q).textContent = text; };
   put("#meet-what", !m.number ? `Asking ${m.name}…`
     : m.linking ? `Linking with ${m.name}…`
     : m.yes ? `Now say yes on ${m.name} too.`
-    : m.asked ? `Open hopdesk’s settings on ${m.name}. Does it show this number?`
+    : m.wanted ? `Open hopdesk’s settings on ${m.name}. Does it show this number?`
     : `${m.name} wants to link with this device. Does it show this number?`);
   put("#meet-number", m.number || "");
   put("#meet-hint", !m.number || m.yes ? ""
     : (m.leaves ? "This device then leaves the others it is linked with. " : "") +
       "Linked devices can control each other. If the number is not the same, it is some other device.");
   put("#meet-yes", m.leaves ? "Yes, leave the others and link" : "Yes, link");
-  put("#meet-no", m.asked || m.yes ? "Cancel" : "No");
+  put("#meet-no", m.wanted || m.yes ? "Cancel" : "No");
   $("#meet-yes").hidden = !m.number || m.yes;
   $("#meet-no").hidden = m.linking;
   $("#meet-yes").onclick = () => act("answer", { yes: true, number: m.number });
