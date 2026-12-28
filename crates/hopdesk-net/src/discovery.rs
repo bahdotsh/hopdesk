@@ -31,9 +31,10 @@ pub(crate) struct Discovery {
 }
 
 /// The words that a device signs. They start with what they are for, as the
-/// same key signs other things.
+/// same key signs other things. The length says where the system ends, for a
+/// name may have any character in it.
 fn words(name: &str, os: &str) -> Vec<u8> {
-    format!("hopdesk name 1\n{os}\n{name}").into_bytes()
+    format!("hopdesk name 1\n{}\n{os}\n{name}", os.len()).into_bytes()
 }
 
 /// What proves that this device calls itself `name`. `proof` signs.

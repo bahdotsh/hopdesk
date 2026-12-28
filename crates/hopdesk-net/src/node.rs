@@ -648,6 +648,10 @@ mod tests {
         assert!(!is_signed(mac.address(), "Mac", "windows", &proof));
         assert!(!is_signed(mac.address(), "PC", "macos", &by(&other, "PC")));
         assert!(!is_signed(mac.address(), "Mac", "macos", ""));
+        // Nor can one name be cut into another name and system.
+        let proof = by(&mac, "my\nMac");
+        assert!(is_signed(mac.address(), "my\nMac", "macos", &proof));
+        assert!(!is_signed(mac.address(), "Mac", "macos\nmy", &proof));
         // The proof that every stream starts with is not one of a name.
         assert_eq!(mac.shared.core.proof(&[]).unwrap().len(), 96);
     }
