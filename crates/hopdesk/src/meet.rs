@@ -81,6 +81,24 @@ pub fn no() -> Value {
     json!({ "t": MEET, "do": "no" })
 }
 
+/// The number that both devices show.
+enum Number {
+    Unknown,
+    /// Nor will it be known soon: the other device takes no question now. This
+    /// one goes on asking.
+    Busy,
+    Known(String),
+}
+
+/// The code that links the two, once both users have said yes.
+enum Code {
+    Awaited,
+    /// By this device, for the other.
+    Made(String),
+    /// It came from the other device, and is good for one use.
+    Used,
+}
+
 struct Talk {
     peer: String,
     name: String,
@@ -94,18 +112,13 @@ struct Talk {
     part: Part,
     /// What the other device promised, when it asked.
     promise: Option<Part>,
-    number: Option<String>,
+    number: Number,
     /// Which of the two is linked with others already.
     grouped: bool,
     they_grouped: bool,
     yes: bool,
     they_yes: bool,
-    /// The other device takes no question now. This one goes on asking.
-    busy: bool,
-    /// The code that this device made for the other.
-    made: Option<String>,
-    /// The code came, and is good for one use.
-    used: bool,
+    code: Code,
     until: Instant,
 }
 
@@ -117,6 +130,17 @@ impl Talk {
             true => !self.grouped || self.they_grouped,
             false => self.they_grouped && !self.grouped,
         }
+    }
+
+    fn number(&self) -> Option<&str> {
+        match &self.number {
+            Number::Known(number) => Some(number),
+            Number::Unknown | Number::Busy => None,
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        matches!(self.number, Number::Busy)
     }
 
     fn both(&self) -> bool {
@@ -222,14 +246,14 @@ impl Meet {
     /// twice changes nothing there.
     fn unheard(&self, talk: &Talk) -> Vec<Act> {
         let mut acts = Vec::new();
-        if talk.asked && talk.number.is_none() {
+        if talk.asked && talk.number().is_none() {
             acts.push(self.question(talk));
         } else if talk.asked && !talk.they_yes {
             acts.push(talk.open());
         }
         // The one that makes the code has heard enough once both said yes. The
         // one that joins hears nothing until the code comes.
-        if talk.yes && !talk.used && (talk.joins() || !talk.they_yes) {
+        if talk.yes && !matches!(talk.code, Code::Used) && (talk.joins() || !talk.they_yes) {
             acts.push(talk.say_yes());
         }
         acts
@@ -263,14 +287,12 @@ impl Meet {
             again: now + AGAIN,
             part: random()?,
             promise: None,
-            number: None,
+            number: Number::Unknown,
             grouped,
             they_grouped: false,
             yes: false,
             they_yes: false,
-            busy: false,
-            made: None,
-            used: false,
+            code: Code::Awaited,
             until: now + ANSWER,
         };
         acts.push(self.question(&talk));
@@ -292,7 +314,7 @@ impl Meet {
             }
             return Ok(vec![Act::Send(talk.peer, no())]);
         }
-        if talk.number.as_deref() != Some(shown) {
+        if talk.number() != Some(shown) {
             return Err(gone());
         }
         if talk.yes {
@@ -315,7 +337,7 @@ impl Meet {
     pub fn made(&mut self, peer: &str, made: String) -> Option<Act> {
         let talk = self.talk.as_mut().filter(|t| t.peer == peer && t.both() && !t.joins())?;
         let act = Act::Send(talk.peer.clone(), code(&made));
-        talk.made = Some(made);
+        talk.code = Code::Made(made);
         Some(act)
     }
 
@@ -328,43 +350,43 @@ impl Meet {
             return vec![];
         };
         match body["do"].as_str() {
-            Some("reply") if talk.asked && talk.number.is_none() => {
+            Some("reply") if talk.asked && talk.number().is_none() => {
                 let Some(theirs) = part(&body["part"]) else { return vec![] };
                 talk.name = plain_name(body["name"].as_str().unwrap_or(&talk.name), peer);
                 talk.they_grouped = body["grouped"] == true;
-                talk.number = Some(number((&self.me, &talk.part), (peer, &theirs)));
+                talk.number = Number::Known(number((&self.me, &talk.part), (peer, &theirs)));
                 (talk.until, talk.again) = (now + LIFE, now + AGAIN);
                 vec![talk.open()]
             }
-            Some("open") if !talk.asked && talk.number.is_none() => {
+            Some("open") if !talk.asked && talk.number().is_none() => {
                 let theirs = part(&body["part"]).filter(|p| Some(promise(p)) == talk.promise);
                 let Some(theirs) = theirs else {
                     log::warn!("a device that asked to link did not keep its promise");
                     self.end(now);
                     return vec![Act::Send(peer.to_owned(), no())];
                 };
-                talk.number = Some(number((peer, &theirs), (&self.me, &talk.part)));
+                talk.number = Number::Known(number((peer, &theirs), (&self.me, &talk.part)));
                 talk.until = now + LIFE;
                 vec![]
             }
-            Some("yes") if talk.number.is_some() && !talk.they_yes => {
+            Some("yes") if talk.number().is_some() && !talk.they_yes => {
                 talk.they_yes = true;
                 self.agreed(now).into_iter().collect()
             }
             // The one that joins says yes until it has the code.
-            Some("yes") => {
-                let made = talk.made.as_deref();
-                made.map(|made| Act::Send(peer.to_owned(), code(made))).into_iter().collect()
-            }
+            Some("yes") => match &talk.code {
+                Code::Made(made) => vec![Act::Send(peer.to_owned(), code(made))],
+                Code::Awaited | Code::Used => vec![],
+            },
             // The other one sends it once its user said yes, which this may
             // hear of later.
-            Some("code") if talk.yes && talk.joins() && !talk.used => {
+            Some("code") if talk.yes && talk.joins() && !matches!(talk.code, Code::Used) => {
                 let code = body["code"].as_str().unwrap_or_default();
                 if maker_of(code) != peer {
                     self.end(now);
                     return vec![Act::Send(peer.to_owned(), no())];
                 }
-                (talk.they_yes, talk.used, talk.until) = (true, true, now + LINK);
+                (talk.they_yes, talk.code, talk.until) = (true, Code::Used, now + LINK);
                 let (code, leave) = (code.to_owned(), talk.grouped);
                 vec![Act::UseCode { peer: peer.to_owned(), code, leave }]
             }
@@ -377,8 +399,8 @@ impl Meet {
             }
             // To press Link on the other device too ends its wait. This one goes
             // on asking until then, so that the two questions meet.
-            Some("busy") if talk.asked && talk.number.is_none() && !talk.busy => {
-                (talk.busy, talk.until) = (true, now + LIFE);
+            Some("busy") if talk.asked && matches!(talk.number, Number::Unknown) => {
+                (talk.number, talk.until) = (Number::Busy, now + LIFE);
                 vec![]
             }
             _ => vec![],
@@ -396,7 +418,7 @@ impl Meet {
             Some(talk) if talk.peer != peer => return send(busy),
             // Both asked at once: the question of the lower address counts,
             // unless the other was answered already.
-            Some(talk) if talk.asked && (self.me.as_str() < peer || talk.number.is_some()) => {
+            Some(talk) if talk.asked && (self.me.as_str() < peer || talk.number().is_some()) => {
                 return vec![];
             }
             _ => {}
@@ -428,14 +450,12 @@ impl Meet {
             again: now,
             part,
             promise: Some(promise),
-            number: None,
+            number: Number::Unknown,
             grouped,
             they_grouped: body["grouped"] == true,
             yes: false,
             they_yes: false,
-            busy: false,
-            made: None,
-            used: false,
+            code: Code::Awaited,
             until: now + ANSWER,
         });
         send(reply)
@@ -454,9 +474,9 @@ impl Meet {
         let name = &talk.name;
         let why = if talk.both() {
             Some(format!("{name} was not linked. Try again, or use a code."))
-        } else if talk.busy && talk.number.is_none() {
+        } else if talk.is_busy() {
             Some(format!("{name} took no request. Try again later, or use a code."))
-        } else if talk.wanted && talk.number.is_none() {
+        } else if talk.wanted && talk.number().is_none() {
             Some(format!(
                 "{name} did not answer. Check that hopdesk is running there and up to date, or \
                  use a code."
@@ -490,18 +510,18 @@ impl Meet {
     /// Who waits for the user of this device to say yes or no.
     pub fn waiting(&self) -> Option<&str> {
         let talk = self.talk.as_ref()?;
-        (!talk.wanted && !talk.yes && talk.number.is_some()).then_some(&talk.name)
+        (!talk.wanted && !talk.yes && talk.number().is_some()).then_some(&talk.name)
     }
 
     /// What to show, once there is something to say.
     pub fn view(&self) -> Option<Value> {
-        let talk = self.talk.as_ref().filter(|t| t.wanted || t.number.is_some())?;
+        let talk = self.talk.as_ref().filter(|t| t.wanted || t.number().is_some())?;
         Some(json!({
             "address": talk.peer,
             "name": talk.name,
             "wanted": talk.wanted,
-            "busy": talk.busy && talk.number.is_none(),
-            "number": talk.number,
+            "busy": talk.is_busy(),
+            "number": talk.number(),
             "yes": talk.yes,
             "linking": talk.both(),
             "leaves": talk.joins() && talk.grouped,
