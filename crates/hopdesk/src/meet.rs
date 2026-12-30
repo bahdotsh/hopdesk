@@ -318,7 +318,8 @@ impl Meet {
         let talk = self.talk.as_mut().ok_or_else(gone)?;
         if !yes {
             let talk = self.end(now).ok_or_else(gone)?;
-            if !talk.asked {
+            // Who wanted it too only cancels, and may be asked again at once.
+            if !talk.asked && !talk.wanted {
                 self.refused = Some((talk.peer.clone(), now + REFUSED));
             }
             return Ok(vec![talk.say("no")]);
@@ -446,9 +447,12 @@ impl Meet {
         }
         // Another question ends the one before it, which was a guess too.
         // From the same device, so this user still waits for it.
-        let wanted = self.end(now).is_some_and(|talk| talk.wanted);
+        let waits = self.end(now).filter(|talk| talk.wanted);
         if self.shut.is_some_and(|until| now < until) {
-            return send(busy);
+            let why = |talk: Talk| {
+                Act::Failed(format!("{} asked again too many times. Try again.", talk.name))
+            };
+            return send(busy).into_iter().chain(waits.map(why)).collect();
         }
         let Ok(part) = random() else { return vec![] };
         let reply = reply(&part, grouped);
@@ -456,7 +460,7 @@ impl Meet {
             peer: peer.to_owned(),
             name: plain_name(body["name"].as_str().unwrap_or_default(), peer),
             asked: false,
-            wanted,
+            wanted: waits.is_some(),
             again: now,
             part,
             question,
@@ -491,6 +495,8 @@ impl Meet {
                 "{name} did not answer. Check that hopdesk is running there and up to date, or \
                  use a code."
             ))
+        } else if talk.wanted && talk.they_yes {
+            Some("Nobody said yes on this device in time. Try again.".to_owned())
         } else if talk.wanted || talk.yes {
             Some(format!("Nobody said yes on {name} in time. Try again."))
         } else {
@@ -944,6 +950,52 @@ mod tests {
         assert!(two.a.view().is_none() && two.b.view().is_none());
         two.now += REFUSED;
         two.ask();
+    }
+
+    #[test]
+    fn to_cancel_what_both_wanted_is_no_refusal() {
+        let mut two = Two::new((false, false));
+        two.ask();
+        assert_eq!(two.b.ask(A, "Mac", false, two.now), Ok(vec![]));
+        let acts = two.b.answer(false, "", two.now).unwrap();
+        two.pass(B, acts);
+        two.ask();
+    }
+
+    #[test]
+    fn one_that_waits_is_told_when_the_other_asks_too_often() {
+        let (mut b, now) = (Meet::new(B, "PC"), Instant::now());
+        b.hear(A, &ask_with(&[0; 32]), false, now);
+        b.ask(A, "Mac", false, now).unwrap();
+        for n in 1..=FREE as u8 {
+            assert_eq!(b.hear(A, &ask_with(&[n; 32]), false, now).len(), 1);
+            assert!(b.view().is_some());
+        }
+        let acts = b.hear(A, &ask_with(&[9; 32]), false, now);
+        assert!(matches!(&acts[..], [Act::Send(_, body), Act::Failed(_)] if body["do"] == "busy"));
+        assert!(b.view().is_none());
+        // To press Link again, as it says, goes on.
+        assert_eq!(b.ask(A, "Mac", false, now).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn who_did_not_say_yes_in_time_is_told_right() {
+        for (says, a_told, b_told) in
+            [(A, Some("Nobody said yes on PC"), None), (B, Some("on this device"), Some("on Mac"))]
+        {
+            let mut two = Two::new((false, false));
+            let shown = two.ask();
+            two.yes(says, &shown);
+            for (meet, told) in [(&mut two.a, a_told), (&mut two.b, b_told)] {
+                let acts = meet.tick(two.now + LIFE);
+                let why = acts.iter().find_map(|act| match act {
+                    Act::Failed(why) => Some(why.as_str()),
+                    _ => None,
+                });
+                assert_eq!(why.is_some(), told.is_some(), "{says}: {why:?}");
+                assert!(why.unwrap_or_default().contains(told.unwrap_or_default()), "{why:?}");
+            }
+        }
     }
 
     #[test]
