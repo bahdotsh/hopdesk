@@ -7,6 +7,7 @@ pub mod config;
 mod files;
 mod input;
 mod logfile;
+mod meet;
 mod os;
 pub mod phone;
 mod speedtest;

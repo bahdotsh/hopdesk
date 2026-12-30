@@ -16,13 +16,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use hopdesk_core::wire::Os;
 use offline_protocol_mls::verify_identity_assertion;
 use offline_protocol_transport::{frame, PeerStreamReader, StreamEvent};
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 
 use crate::discovery::Discovery;
 use crate::node::Core;
-use crate::{lock, short};
+use crate::{lock, plain_name, short};
 
 const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,6 +49,10 @@ const REFUSED_LONGEST: Duration = Duration::from_secs(600);
 /// A peer that takes no byte for this long is gone.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_QUEUED: usize = 4 * 1024 * 1024;
+/// Anyone on the network may publish as many names as they like.
+const MAX_NAMED: usize = 256;
+/// And as many devices to connect to, each of which takes a thread.
+const MAX_FOUND: usize = 256;
 
 /// What the keys of devices that discovery found start with.
 pub(crate) const FOUND: &str = "dns-sd:";
@@ -81,6 +86,24 @@ pub struct Near {
     pub peer: String,
     pub local: SocketAddr,
     pub remote: SocketAddr,
+}
+
+/// What this device tells the network about itself.
+#[derive(Clone)]
+pub(crate) struct Card {
+    pub(crate) name: String,
+    pub(crate) os: Os,
+    /// That this device says so, from [`crate::discovery::sign`].
+    pub(crate) proof: String,
+}
+
+/// A device nearby that runs hopdesk. The address is proven, and so is that the
+/// name comes from it. But a device can call itself anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub address: String,
+    pub name: String,
+    pub os: Option<Os>,
 }
 
 /// `::ffff:192.168.1.2` is 192.168.1.2 reached through an IPv6 socket.
@@ -126,12 +149,48 @@ struct Table {
     rows: HashMap<u64, Row>,
     by_peer: HashMap<String, u64>,
     connectors: HashMap<String, Connector>,
+    /// What devices call themselves, by address. Kept when a record goes: a
+    /// stream says better whether the device is still there.
+    names: HashMap<String, Named>,
+}
+
+struct Named {
+    name: String,
+    os: Option<Os>,
+    /// The higher, the later.
+    turn: u64,
 }
 
 impl Table {
     fn number(&mut self) -> u64 {
         self.next += 1;
         self.next
+    }
+
+    /// Notes what a device calls itself. Without room, the oldest name of one
+    /// that no stream reaches goes, for a stream comes soon after the name.
+    fn named(&mut self, address: &str, name: &str, os: Option<Os>) {
+        if self.names.len() >= MAX_NAMED && !self.names.contains_key(address) {
+            let far = self.names.iter().filter(|(peer, _)| !self.by_peer.contains_key(*peer));
+            let oldest = far.min_by_key(|(_, named)| named.turn).map(|(peer, _)| peer.clone());
+            let Some(oldest) = oldest else { return };
+            self.names.remove(&oldest);
+        }
+        let named = Named { name: plain_name(name, address), os, turn: self.number() };
+        self.names.insert(address.to_owned(), named);
+    }
+
+    /// Makes room for one more device that discovery found. Without any, the
+    /// oldest that no stream reaches goes, as with the names. `false` if all are
+    /// reached.
+    fn make_room(&mut self) -> bool {
+        let found = || self.connectors.iter().filter(|(key, _)| key.starts_with(FOUND));
+        if found().count() < MAX_FOUND {
+            return true;
+        }
+        let far = found().filter(|(_, connector)| !self.reaches(&connector.entries));
+        let oldest = far.min_by_key(|(_, connector)| connector.run).map(|(key, _)| key.clone());
+        oldest.is_some_and(|key| self.connectors.remove(&key).is_some())
     }
 
     /// Whether a stream reaches one of `entries` now.
@@ -142,6 +201,33 @@ impl Table {
                     row.outbound && row.peer.is_some() && row.remote == canonical(entry.at)
                 })
         })
+    }
+
+    /// Whether the user named the device at `remote` by its address.
+    fn is_configured(&self, remote: SocketAddr) -> bool {
+        self.connectors.iter().any(|(key, connector)| {
+            !key.starts_with(FOUND)
+                && connector.entries.iter().any(|e| canonical(e.at).ip() == remote.ip())
+        })
+    }
+
+    /// Other apps on the SDK are nearby too. One of hopdesk's has a name, or
+    /// the user said where it is.
+    fn found(&self) -> Vec<Found> {
+        let mut found: Vec<Found> = self
+            .near()
+            .into_iter()
+            .filter_map(|near| {
+                let (name, os) = match self.names.get(&near.peer) {
+                    Some(named) => (named.name.clone(), named.os),
+                    None if self.is_configured(near.remote) => (near.remote.ip().to_string(), None),
+                    None => return None,
+                };
+                Some(Found { address: near.peer, name, os })
+            })
+            .collect();
+        found.sort_by(|a, b| (&a.name, &a.address).cmp(&(&b.name, &b.address)));
+        found
     }
 
     fn near(&self) -> Vec<Near> {
@@ -168,7 +254,8 @@ pub(crate) struct Inner {
 pub(crate) struct Lan {
     inner: Arc<Inner>,
     port: u16,
-    discover: bool,
+    /// What to publish, unless this device is not to be found.
+    card: Option<Card>,
     discovery: Option<Discovery>,
 }
 
@@ -233,7 +320,7 @@ impl Lan {
         me: String,
         at: SocketAddr,
         peers: &[PeerEntry],
-        discover: bool,
+        card: Option<Card>,
         on_near: OnNear,
     ) -> io::Result<Lan> {
         let listener = listen(at)?;
@@ -245,19 +332,23 @@ impl Lan {
         for peer in peers {
             inner.connect_to(format!("peer:{}", peer.at), vec![peer.clone()]);
         }
-        let mut lan = Lan { inner, port, discover, discovery: None };
+        let mut lan = Lan { inner, port, card, discovery: None };
         lan.discover();
         Ok(lan)
     }
 
     /// Looks for devices, and lets them find this one.
     pub(crate) fn discover(&mut self) {
-        if self.discover && self.discovery.is_none() {
-            // Without it, configured devices still work.
-            self.discovery = Discovery::start(&self.inner.me, self.port, self.inner.clone())
-                .inspect_err(|e| log::warn!("devices on this network cannot be found: {e}"))
-                .ok();
-        }
+        let Some(card) = self.card.as_ref().filter(|_| self.discovery.is_none()) else { return };
+        // Without it, configured devices still work.
+        self.discovery = Discovery::start(&self.inner.me, card, self.port, self.inner.clone())
+            .inspect_err(|e| log::warn!("devices on this network cannot be found: {e}"))
+            .ok();
+    }
+
+    /// The devices nearby that run hopdesk, linked or not.
+    pub(crate) fn found(&self) -> Vec<Found> {
+        lock(&self.inner.table).found()
     }
 
     /// What a change of network is about, to be used without holding this.
@@ -367,6 +458,11 @@ impl Inner {
         self.changed.notify_all();
     }
 
+    /// Notes what a device calls itself, by a record that proves it.
+    pub(crate) fn named(&self, address: &str, name: &str, os: Option<Os>) {
+        lock(&self.table).named(address, name, os);
+    }
+
     fn stopped(&self) -> bool {
         lock(&self.table).stopped
     }
@@ -406,10 +502,15 @@ impl Inner {
             (connector.entries, connector.retired, connector.until) = (entries, false, None);
             return;
         }
+        if key.starts_with(FOUND) && !table.make_room() {
+            return;
+        }
         let run = table.number();
         let connector = Connector { entries, retired: false, until: None, run };
         table.connectors.insert(key.clone(), connector);
         drop(table);
+        // The thread of one that made room ends now, not after its pause.
+        self.changed.notify_all();
         let inner = self.clone();
         spawn("lan-out", move || inner.keep_connected(&key, run, false));
     }
@@ -551,7 +652,7 @@ impl Inner {
     ) -> String {
         // Ours first, without waiting for theirs, and one deadline for both.
         let deadline = Instant::now() + PREAMBLE_TIMEOUT;
-        let Some(preamble) = self.core.preamble().and_then(|p| frame(&p).ok()) else {
+        let Some(preamble) = self.core.proof(&[]).and_then(|p| frame(&p).ok()) else {
             return "no proof of this device's address".into();
         };
         let _ = socket.set_write_timeout(Some(PREAMBLE_TIMEOUT));
@@ -692,10 +793,53 @@ fn write(mut socket: TcpStream, waiting: &Receiver<Vec<u8>>, flow: &Flow) -> io:
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn many_names_do_not_push_out_a_device_that_is_here_or_just_came() {
+        let mut table = Table::default();
+        table.named("off1here", "Mac", None);
+        table.by_peer.insert("off1here".into(), 1);
+        for n in 0..1000 {
+            table.named(&format!("off1x{n}"), "Mac", None);
+        }
+        table.named("off1new", "PC", Some(Os::Windows));
+        for n in 1000..1100 {
+            table.named(&format!("off1x{n}"), "Mac", None);
+        }
+        assert_eq!(table.names.len(), MAX_NAMED);
+        assert!(table.names.contains_key("off1here") && table.names.contains_key("off1new"));
+    }
+
+    #[test]
+    fn many_records_do_not_push_out_a_device_that_is_here_or_named_by_the_user() {
+        let mut table = Table::default();
+        table.by_peer.insert("off1here".into(), 1);
+        let mut add = |key: String, peer: &str| {
+            let at = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+            let entries = vec![PeerEntry { at, expected: Some(peer.to_owned()) }];
+            let room = !key.starts_with(FOUND) || table.make_room();
+            let run = table.number();
+            if room {
+                let connector = Connector { entries, retired: false, until: None, run };
+                table.connectors.insert(key, connector);
+            }
+        };
+        add("peer:127.0.0.1:9".into(), "off1user");
+        add(format!("{FOUND}here"), "off1here");
+        for n in 0..1000 {
+            add(format!("{FOUND}{n}"), &format!("off1x{n}"));
+        }
+        assert_eq!(table.connectors.len(), MAX_FOUND + 1);
+        for kept in ["peer:127.0.0.1:9", "dns-sd:here", "dns-sd:999"] {
+            assert!(table.connectors.contains_key(kept), "{kept}");
+        }
+        assert!(!table.connectors.contains_key("dns-sd:0"));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_chosen_port_can_be_used_again_at_once() {
         let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));

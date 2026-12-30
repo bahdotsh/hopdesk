@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hopdesk::app::{App, Options};
 use hopdesk::phone::Touch;
@@ -144,6 +144,153 @@ fn desk(root: &Path) -> (Side, Side) {
         at(&mac) == [json!([0.0, 0.0]), json!([1500.0, 0.0])] && at(&pc) == at(&mac)
     });
     (mac, pc)
+}
+
+/// The number that both show, once they do.
+fn shown(asks: &Side, other: &Side) -> String {
+    let number = |side: &Side| side.app.state()["meet"]["number"].as_str().map(str::to_owned);
+    within(SETUP, "a number", || number(asks).is_some() && number(other).is_some());
+    assert_eq!(number(asks), number(other));
+    number(asks).unwrap()
+}
+
+#[test]
+fn a_device_that_was_found_is_linked_without_a_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let mac = Side::start(dir.path(), Os::Macos, &[]);
+    let pc = Side::start(dir.path(), Os::Windows, &[&mac]);
+    let linked = |side: &Side| side.app.state()["devices"].as_array().unwrap().len() == 2;
+    within(SETUP, "the PC finds the Mac", || {
+        pc.app.state()["found"][0]["address"] == *mac.app.address()
+    });
+    assert!(pc.app.ask_device("off1nobody").is_err());
+
+    // The one that asked gives up.
+    pc.app.ask_device(mac.app.address()).unwrap();
+    shown(&pc, &mac);
+    assert_eq!(mac.app.state()["meet"]["name"], "windows");
+    assert_eq!(mac.app.status_line(), "“windows” wants to link: open Settings");
+    // The Mac was not told where the PC is, so it has it in no list. It can take
+    // up what the PC asked all the same.
+    assert_eq!(mac.app.state()["found"], json!([]));
+    mac.app.ask_device(pc.app.address()).unwrap();
+    assert_eq!(mac.app.state()["meet"]["wanted"], true);
+    pc.app.answer_device(false, "").unwrap();
+    until("it is over on the Mac", || mac.app.state()["meet"].is_null());
+    assert!(!linked(&mac) && !linked(&pc));
+
+    // Both say yes.
+    pc.app.ask_device(mac.app.address()).unwrap();
+    let number = shown(&pc, &mac);
+    assert!(mac.app.answer_device(true, "another").is_err());
+    pc.app.answer_device(true, &number).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!linked(&mac) && !linked(&pc), "one yes is not enough");
+    mac.app.answer_device(true, &number).unwrap();
+    within(SETUP, "both connect", || mac.is_up() && pc.is_up());
+    assert!(linked(&mac) && linked(&pc));
+    for side in [&mac, &pc] {
+        let state = side.app.state();
+        assert!(state["meet"].is_null() && state["link_result"]["ok"] == "yes", "{state}");
+        assert_eq!(state["found"], json!([]));
+    }
+
+    // A third one that asks a linked one joins both.
+    let linux = Side::start(dir.path(), Os::Linux, &[&mac, &pc]);
+    within(SETUP, "it finds both", || linux.app.state()["found"].as_array().unwrap().len() == 2);
+    linux.app.ask_device(mac.app.address()).unwrap();
+    let number = shown(&linux, &mac);
+    mac.app.answer_device(true, &number).unwrap();
+    linux.app.answer_device(true, &number).unwrap();
+    within(SETUP, "all three are linked", || {
+        [&mac, &pc, &linux].iter().all(|s| s.app.state()["devices"].as_array().unwrap().len() == 3)
+    });
+}
+
+#[test]
+fn with_requests_off_nothing_shows_until_link_is_pressed_here_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mac = Side::start(dir.path(), Os::Macos, &[]);
+    let pc = Side::start(dir.path(), Os::Windows, &[&mac]);
+    mac.app.change_settings(&json!({ "requests": false }));
+    assert_eq!(mac.app.state()["settings"]["requests"], false);
+    within(SETUP, "it finds the Mac", || pc.app.ask_device(mac.app.address()).is_ok());
+    within(SETUP, "the PC is told", || pc.app.state()["meet"]["busy"] == true);
+    assert!(mac.app.state()["meet"].is_null());
+    assert_eq!(mac.app.status_line(), "No device connected");
+    // The PC goes on asking. It is in no list on the Mac, so let it ask there.
+    mac.app.change_settings(&json!({ "requests": true }));
+    shown(&pc, &mac);
+}
+
+#[test]
+fn a_request_that_ends_with_a_wrong_code_counts_as_a_guess() {
+    let dir = tempfile::tempdir().unwrap();
+    let mac = Side::start(dir.path(), Os::Macos, &[]);
+    let pc = Side::start(dir.path(), Os::Windows, &[&mac]);
+    let ask = || {
+        within(SETUP, "it finds the Mac", || pc.app.ask_device(mac.app.address()).is_ok());
+    };
+    let over = || until("it is over on the Mac", || mac.app.state()["meet"].is_null());
+    // Two come to nothing in the ordinary way.
+    for _ in 0..2 {
+        ask();
+        shown(&pc, &mac);
+        pc.app.answer_device(false, "").unwrap();
+        over();
+    }
+    // The third has a code that the Mac never made, which ends it there.
+    ask();
+    shown(&pc, &mac);
+    let soon = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 300;
+    let code = format!("oplink1.{}.{soon}.{}", mac.app.address(), "A".repeat(22));
+    pc.app.use_code(&code, false).unwrap();
+    over();
+    until("it is over on the PC", || pc.app.state()["meet"].is_null());
+    ask();
+    until("the PC has to wait", || pc.app.state()["meet"]["busy"] == true);
+    assert!(mac.app.state()["meet"].is_null());
+}
+
+#[test]
+fn one_that_is_in_a_group_leaves_it_for_the_group_it_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mac = Side::start(dir.path(), Os::Macos, &[]);
+    let pc = Side::start(dir.path(), Os::Windows, &[&mac]);
+    let linux = Side::start(dir.path(), Os::Linux, &[&mac, &pc]);
+    let phone = Side::start(dir.path(), Os::Android, &[&linux]);
+    let knows = |side: &Side, others: &[&Side]| {
+        let state = side.app.state();
+        let all = state["devices"].as_array().unwrap();
+        let has = |other: &&Side| all.iter().any(|d| d["address"] == *other.app.address());
+        all.len() == others.len() + 1 && others.iter().all(has)
+    };
+    let ask = |asks: &Side, other: &Side| {
+        within(SETUP, "it finds the other", || asks.app.ask_device(other.app.address()).is_ok());
+        shown(asks, other)
+    };
+    for (asks, other) in [(&pc, &mac), (&phone, &linux)] {
+        let number = ask(asks, other);
+        assert_eq!(asks.app.state()["meet"]["leaves"], false);
+        asks.app.answer_device(true, &number).unwrap();
+        other.app.answer_device(true, &number).unwrap();
+        within(SETUP, "two groups", || knows(asks, &[other]) && knows(other, &[asks]));
+    }
+
+    // It says so first, and leaves nothing before both said yes.
+    let number = ask(&linux, &mac);
+    assert_eq!(linux.app.state()["meet"]["leaves"], true);
+    assert_eq!(mac.app.state()["meet"]["leaves"], false);
+    linux.app.answer_device(true, &number).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(knows(&linux, &[&phone]) && knows(&mac, &[&pc]));
+    mac.app.answer_device(true, &number).unwrap();
+    within(SETUP, "it is in the other group", || {
+        knows(&linux, &[&mac, &pc]) && knows(&mac, &[&linux, &pc]) && knows(&pc, &[&linux, &mac])
+    });
+    within(SETUP, "the one it left is alone", || knows(&phone, &[]));
+    let state = linux.app.state();
+    assert!(state["meet"].is_null() && state["link_result"]["ok"] == "yes", "{state}");
 }
 
 fn cross(mac: &Side, pc: &Side) {
@@ -407,7 +554,9 @@ fn files_follow_the_pointer_and_do_not_hold_it_up() {
         until("the pointer moves", || pc.seen().pointer != at);
         slowest = slowest.max(from.elapsed());
         moves += 1;
-        assert!(start.elapsed() < Duration::from_secs(60));
+        // Only so that it ends. With the other tests beside it, a slow computer
+        // takes more than a minute.
+        assert!(start.elapsed() < Duration::from_secs(240), "the files never came");
     }
     let took = start.elapsed().as_secs_f64();
     println!("40 MB in {took:.1} s, and the slowest of {moves} moves took {slowest:?}");

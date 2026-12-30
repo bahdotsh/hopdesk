@@ -196,6 +196,11 @@ impl Desk {
             "link" => {
                 word("code").and_then(|code| app.use_code(code, body["leave"] == json!(true)))
             }
+            "ask" => word("address").and_then(|address| app.ask_device(address)),
+            "answer" => {
+                let shown = body["number"].as_str().unwrap_or_default();
+                app.answer_device(body["yes"] == json!(true), shown)
+            }
             "unlink" => word("address").and_then(|address| app.unlink(address)),
             "places" => app.set_places(&body["places"]),
             "settings" => {

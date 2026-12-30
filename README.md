@@ -46,7 +46,7 @@ no server, no account and nothing to set up on a router.
 Say you have a MacBook and a Windows PC side by side on your desk.
 
 1. You start hopdesk on both. They find each other on the network.
-2. You link them once: one shows a code, and you paste it on the other.
+2. You link them once: pick the other one in a list, and say yes on both.
 3. On the settings page you drag the two screens to where they stand on the
    desk, the PC to the right of the Mac.
 4. You push the Mac's pointer off the right edge of its screen. It appears on
@@ -63,8 +63,8 @@ Mouse Without Borders or Apple's Universal Control, hopdesk does the same job.
 What is different:
 
 - Neither computer is the "server". Either keyboard can take over at any time.
-- You type no IP addresses and exchange no certificates. A one-time code links
-  two devices.
+- You type no IP addresses and exchange no certificates. You pick a device in a
+  list, and both show the same number.
 - Shortcuts and keyboard layouts are translated between systems, so muscle
   memory keeps working.
 
@@ -73,7 +73,7 @@ What is different:
 | Word | Meaning |
 | --- | --- |
 | **Device** | A computer or phone that runs hopdesk |
-| **Linked** | Two devices that have exchanged a code. Only linked devices can control each other |
+| **Linked** | Two devices that you joined, once, on both of them. Only linked devices can control each other |
 | **Group** | All the devices that are linked with each other. A device is in one group at a time |
 | **Has control** | The device whose keyboard and mouse are in use right now. One device has control at a time |
 | **Settings page** | hopdesk's own page in your browser, served only to your own computer. This is where you link devices and place screens |
@@ -83,7 +83,7 @@ What is different:
 - **No main computer.** The keyboard and mouse of any linked computer can
   control the others.
 - **No addresses to type.** Devices on the same network find each other. You
-  link them once, with a one-time code.
+  pick one in a list and link it once, with no code to copy.
 - **Shortcuts are translated.** Cmd+C on a Mac is Ctrl+C on the others. Typed
   text comes out right even when the keyboard layouts differ.
 - **A shared clipboard.** Text and pictures up to 24 MB, and files and folders up
@@ -300,8 +300,9 @@ install the other.
    Windows, and run `hopdesk` on Linux. The settings page opens in your browser
    by itself the first time. Later, open it from the menu bar or tray icon, or
    with `hopdesk settings`.
-2. Press **Make a code** on one device and paste the code on the other. The code
-   works once, for ten minutes, and you only do this once.
+2. The other device is in the list **On this network**. Press **Link** next to it.
+   Both settings pages now show a number. If it is the same one, press **Yes,
+   link** on both. You only do this once.
 3. Drag the screens to where they stand on your desk.
 
 Now push the pointer off the edge of the screen.
@@ -312,8 +313,8 @@ you sign in. To stop it, choose **Quit hopdesk** in its menu, or run
 
 ### On a phone
 
-Choose **Scan a link code** and point the phone at the code on the computer's
-settings page. Then tap a computer to control it.
+Tap a computer in the list, and say yes on both once they show the same number.
+Then tap it again to control it.
 
 | To | Do this |
 | --- | --- |
@@ -357,7 +358,9 @@ desktop, though Ubuntu does.
 | `hopdesk` | Runs the app |
 | `hopdesk settings` | Opens the settings page |
 | `hopdesk status` | Shows the devices and who has control |
-| `hopdesk code`, `hopdesk link CODE` | Links two devices |
+| `hopdesk nearby` | Shows the devices on this network that can be linked, and their addresses |
+| `hopdesk link DEVICE` | Links with one of them, or answers one that asks |
+| `hopdesk code`, `hopdesk link CODE` | Links two devices with a code |
 | `hopdesk unlink DEVICE` | Unlinks a device |
 | `hopdesk lock`, `hopdesk unlock` | Keeps the pointer on this device, as for a game, or lets it go again |
 | `hopdesk back` | Brings the pointer back to this device |
@@ -430,9 +433,14 @@ device by address instead: see [Troubleshooting](#troubleshooting).
 
 **Linking.** A device has an identity: a key that hopdesk makes the first time it
 runs and keeps in the system's key store (the Keychain, Windows Credential
-Manager, or a Linux keyring). A link code lets two devices learn each other's
-identity. The code works once and expires. After that the devices know each
-other for good, and input from a device that is not linked is never accepted.
+Manager, or a Linux keyring). To link two devices is to let them learn each
+other's identity. Anyone on the network can call their computer "MacBook", so a
+name proves nothing: both devices work out a number from the two identities and
+something random from each, and it is the same on both only if no other device
+is in between. Once you say yes on both, one sends the other a code that works
+once and expires, encrypted. You can also carry such a code across yourself.
+After that the devices know each other for good, and input from a device that is
+not linked is never accepted.
 
 **Crossing an edge.** hopdesk knows where you placed the screens. When the
 pointer is pushed past an edge that leads to another device, this device takes
@@ -481,9 +489,15 @@ A program that sees every key you press has to earn your trust. This is what
 hopdesk does:
 
 - **Only linked devices** can send input to a computer or receive input from it.
-  Linking takes a code that works once and expires.
+  Linking takes your yes on both devices, or a code that works once and expires.
 - **Everything between devices is encrypted**, and goes straight from one to the
   other over your network. There is no relay and no cloud service.
+- **Other devices on your network can see this one's name** and system, and that it
+  runs hopdesk, as with a shared printer or folder.
+- **They can ask to link with it.** That only shows a question, and nothing happens
+  without your yes. Say no to one that you did not start. To see no such questions,
+  turn them off on the settings page: a device is then heard only while you press
+  **Link** for it yourself.
 - **Keystrokes and clipboard contents are never written to the settings or the
   log.** Copied files that arrive are kept on disk only until
   hopdesk ends, or until its next start after a crash.
@@ -500,8 +514,9 @@ maintainer for a private way to reach them.
 
 ## Troubleshooting
 
-**The devices do not find each other.** Check that they are on the same network,
-and that the firewall lets hopdesk through. Guest and office networks often keep
+**A device is not in the list.** Check that hopdesk is running there and is later
+than 0.3.0, that both are on the same network, and that the firewall lets hopdesk
+through. Guest and office networks often keep
 devices apart or block discovery (mDNS). Where only discovery is blocked, start
 hopdesk with a fixed port on one device, and name it on the other:
 
@@ -509,6 +524,10 @@ hopdesk with a fixed port on one device, and name it on the other:
 hopdesk run --port 47000                       # on the first
 hopdesk run --peer 192.168.1.20:47000          # on the second: the first's address
 ```
+
+To link without the list, open **Link with a code** on the settings page. Make a
+code on one device and paste it on the other, or scan it with a phone. It works
+once, for ten minutes.
 
 **macOS says the app cannot be opened, or is damaged.** See step 2 under
 [macOS](#macos). If you opened the app before you moved it to Applications, quit
@@ -621,9 +640,10 @@ The desktop allows no more than this:
 - Swipes with three fingers on the trackpad of a Windows or Linux computer stay on
   it. Both devices need hopdesk 0.3.0 or later: an older version ignores swipes.
 - A lost connection is noticed after about a second. The hotkey does not wait.
-- A device is in one group at a time. To add one, make the code on a linked
-  computer and use it on the new device. A linked device that uses another group's
-  code has to leave its own, and hopdesk asks first.
+- A device is in one group at a time. A new device that you link with one of a
+  group is linked with all of it. When both are in a group already, the one where
+  you pressed **Link** leaves its own, and hopdesk says so first. With a code, it
+  is the one that uses the code that joins.
 - Keep hopdesk up to date on every device. Versions from before Linux and phones
   were supported do not work properly with either. When one device has an older
   version, shortcuts go by the place of the key and not its letter: Ctrl+Z and

@@ -55,7 +55,11 @@ function show(next) {
   $("#files-barred button").hidden = next.os !== "macos";
   if (!drag) drawDesk();
   drawDevices(before);
+  drawFound(before);
+  drawMeet(next.meet);
   $("#code").hidden = !next.code;
+  // A code made before this page was opened is not left where nobody sees it.
+  if (next.code && !(before && before.code)) $("#code").closest("details").open = true;
   if (next.code) {
     $("#code textarea").value = next.code.text;
     drawSquares(next.code.squares);
@@ -91,6 +95,43 @@ function drawDevices(before) {
     return row;
   }));
   if (state.devices.length < 2) $("#devices").append(make("li", "No other device is linked yet."));
+}
+
+const SYSTEMS = { macos: "Mac", windows: "Windows", linux: "Linux", android: "Phone" };
+function drawFound(before) {
+  const list = (s) => JSON.stringify([s.found, s.meet && s.meet.address]);
+  if (before && list(before) === list(state) && $("#found").children.length) return;
+  const others = state.found.filter((d) => !state.meet || d.address !== state.meet.address);
+  $("#found").replaceChildren(...others.map((d) => {
+    const row = make("li");
+    row.append(make("b", d.name), make("small", SYSTEMS[d.os] || ""),
+      make("button", "Link", { ariaLabel: `Link with ${d.name}`, onclick: () => { tell(""); act("ask", { address: d.address }); } }));
+    return row;
+  }));
+  if (!others.length && !state.meet)
+    $("#found").append(make("li", "Looking for other devices. Start hopdesk on them, on this same network.", { className: "none" }));
+}
+
+// Linking with a device that was found: the same number has to show on both.
+function drawMeet(m) {
+  $("#meet").hidden = !m;
+  const own = m && (m.wanted || m.yes);
+  document.title = m && !own ? `“${m.name}” wants to link` : "hopdesk";
+  if (!m) return;
+  // Written only when it changes, so that a screen reader says it once.
+  const put = (q, text) => { if ($(q).textContent !== text) $(q).textContent = text; };
+  put("#meet-what", m.what);
+  put("#meet-number", m.number || "");
+  put("#meet-hint", m.hint);
+  put("#meet-yes", m.leaves ? "Yes, leave the others and link" : "Yes, link");
+  put("#meet-no", own ? "Cancel" : "No");
+  // Anyone nearby can make this show, so No stands out unless the user asked.
+  $("#meet-yes").className = own ? "main" : "";
+  $("#meet-no").className = own ? "" : "main";
+  $("#meet-yes").hidden = !m.number || m.yes;
+  $("#meet-no").hidden = m.linking;
+  $("#meet-yes").onclick = () => act("answer", { yes: true, number: m.number });
+  $("#meet-no").onclick = () => act("answer", { yes: false });
 }
 
 async function speed(button, device) {

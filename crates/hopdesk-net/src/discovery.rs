@@ -1,21 +1,60 @@
 //! Finding devices on this network by DNS-SD, and being found.
 //!
-//! A record is an unsigned answer from anyone on the network. It says only
-//! where to connect; the stream's preamble proves who is there.
+//! A record is an answer from anyone on the network. It says only where to
+//! connect; the stream's preamble proves who is there. What the device there
+//! calls itself is signed, so that no other device can rename it.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD};
+use hopdesk_core::wire::Os;
+use mdns_sd::{ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+use offline_protocol_mls::verify_identity_assertion;
 use sha2::{Digest, Sha256};
 
-use crate::lan::{Inner, PeerEntry, FOUND};
+use crate::lan::{Card, Inner, PeerEntry, FOUND};
 
 const SERVICE_TYPE: &str = "_offlineprotocol._tcp.local.";
+/// What hopdesk adds to the record, which other apps on the SDK have too. A
+/// record without a name is not hopdesk's, or is from 0.3.0 or before.
+const NAME: &str = "hopname";
+const OS: &str = "hopos";
+const PROOF: &str = "hopproof";
+/// A key and a signature, with which the proof starts. What was signed follows,
+/// and is left out of the record, which says it already.
+const KEY_AND_SIGNATURE: usize = 96;
 
 pub(crate) struct Discovery {
     daemon: ServiceDaemon,
     name: String,
+}
+
+/// The words that a device signs. They start with what they are for, as the
+/// same key signs other things. The length says where the system ends, for a
+/// name may have any character in it.
+fn words(name: &str, os: &str) -> Vec<u8> {
+    format!("hopdesk name 1\n{}\n{os}\n{name}", os.len()).into_bytes()
+}
+
+/// What proves that this device calls itself `name`. `proof` signs.
+pub(crate) fn sign(
+    name: &str,
+    os: Os,
+    proof: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Option<String> {
+    let proof = proof(&words(name, os.name()))?;
+    Some(BASE64_URL_SAFE_NO_PAD.encode(proof.get(..KEY_AND_SIGNATURE)?))
+}
+
+/// Whether the device at `address` says that this is its name and system.
+pub(crate) fn is_signed(address: &str, name: &str, os: &str, proof: &str) -> bool {
+    let Ok(mut proof) = BASE64_URL_SAFE_NO_PAD.decode(proof) else { return false };
+    if proof.len() != KEY_AND_SIGNATURE {
+        return false;
+    }
+    proof.extend(words(name, os));
+    verify_identity_assertion(&proof).is_ok_and(|proven| proven.to_string() == address)
 }
 
 /// A short digest, not the address itself, which the record already carries.
@@ -66,20 +105,43 @@ fn entries(
     found.into_iter().map(|(_, at)| PeerEntry { at, expected: Some(expected.to_owned()) }).collect()
 }
 
+/// What this device publishes.
+fn record(me: &str, card: &Card, port: u16) -> mdns_sd::Result<ServiceInfo> {
+    let label = instance(me);
+    // The daemon follows this computer's addresses as they change.
+    let info = ServiceInfo::new(
+        SERVICE_TYPE,
+        &label,
+        &format!("{label}.local."),
+        "",
+        port,
+        &[
+            ("txtvers", "1"),
+            ("addr", me),
+            (NAME, &card.name),
+            (OS, card.os.name()),
+            (PROOF, &card.proof),
+        ][..],
+    )?;
+    Ok(info.enable_addr_auto())
+}
+
+/// The name and system in a record, if the device at `address` signed them.
+fn named<'a>(info: &'a ResolvedService, address: &str) -> Option<(&'a str, Option<Os>)> {
+    let said = |key| info.get_property_val_str(key).unwrap_or_default();
+    let (name, os) = (said(NAME), said(OS));
+    is_signed(address, name, os, said(PROOF)).then(|| (name, Os::from_name(os)))
+}
+
 impl Discovery {
-    pub(crate) fn start(me: &str, port: u16, lan: Arc<Inner>) -> mdns_sd::Result<Discovery> {
+    pub(crate) fn start(
+        me: &str,
+        card: &Card,
+        port: u16,
+        lan: Arc<Inner>,
+    ) -> mdns_sd::Result<Discovery> {
         let daemon = ServiceDaemon::new()?;
-        let label = instance(me);
-        // The daemon follows this computer's addresses as they change.
-        let info = ServiceInfo::new(
-            SERVICE_TYPE,
-            &label,
-            &format!("{label}.local."),
-            "",
-            port,
-            &[("txtvers", "1"), ("addr", me)][..],
-        )?
-        .enable_addr_auto();
+        let info = record(me, card, port)?;
         let name = info.get_fullname().to_owned();
         daemon.register(info)?;
         let found = daemon.browse(SERVICE_TYPE)?;
@@ -98,6 +160,9 @@ impl Discovery {
                             else {
                                 continue;
                             };
+                            if let Some((name, os)) = named(&info, address) {
+                                lan.named(address, name, os);
+                            }
                             let ips = info.get_addresses().iter().map(|ip| {
                                 let scope = match ip {
                                     ScopedIp::V6(v6) => v6.scope_id().index,
@@ -131,6 +196,18 @@ impl Discovery {
             let _ = down.recv_timeout(wait);
         }
     }
+}
+
+/// What another device reads in the record of the one at `me`.
+#[cfg(test)]
+pub(crate) fn read_back(me: &str, card: &Card) -> Option<(String, Option<Os>)> {
+    let info = record(me, card, 1).unwrap().as_resolved_service();
+    let address = info.get_property_val_str("addr").unwrap();
+    // Longer ones do not fit in a record, and would be cut.
+    for property in info.txt_properties.iter() {
+        assert!(property.key().len() + 1 + property.val_str().len() <= 255, "{property}");
+    }
+    named(&info, address).map(|(name, os)| (name.to_owned(), os))
 }
 
 #[cfg(test)]

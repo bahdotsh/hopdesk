@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hopdesk_core::wire::{Frame, LATEST_PING};
+use hopdesk_core::wire::{Frame, Os, LATEST_PING};
 use hopdesk_net::lan::PeerEntry;
 use hopdesk_net::{Event, LinkEvent, Links, Node, Settings};
 use mio::{Events, Poll, Token, Waker};
@@ -35,6 +35,7 @@ struct Seen {
     trips: Vec<Duration>,
     messages: Vec<(String, Value)>,
     refused: Vec<String>,
+    met: Vec<Value>,
 }
 
 /// One device: a node, and the thread that owns its links.
@@ -74,6 +75,7 @@ fn start_toward(store: &Store, name: &str, ports: &[u16]) -> Side {
             root: store.root.clone(),
             key: store.key,
             name: name.into(),
+            os: Os::Linux,
             listen: ([127, 0, 0, 1], 0).into(),
             peers: ports.iter().map(at).collect(),
             discovery: false,
@@ -119,6 +121,7 @@ fn start_toward(store: &Store, name: &str, ports: &[u16]) -> Side {
                     Do::Net(Event::SignalFailed(id)) => links.on_signal_failed(&id),
                     Do::Net(Event::Message { peer, body }) => seen.messages.push((peer, body)),
                     Do::Net(Event::Refused { reason, .. }) => seen.refused.push(reason),
+                    Do::Net(Event::Meet { body, .. }) => seen.met.push(body),
                     Do::Net(Event::Linked(_)) => {}
                 }
             }
@@ -356,6 +359,23 @@ fn unlinking_ends_the_link_and_forgets_the_device_on_both_sides() {
 }
 
 #[test]
+fn a_device_that_was_unlinked_while_it_was_off_hears_of_it_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = pair(dir.path());
+    link(&a, &b);
+    both_up(&a, &b);
+    let gone = b.address();
+    drop(b);
+    until("it is gone", || !a.is_up());
+    a.node.unlink(&gone).unwrap();
+    assert!(!a.node.is_linked(&gone));
+    // Until it knows, it takes no question about linking from the other.
+    let b = start(&Store::new(dir.path(), "b"), "b", &[&a]);
+    assert!(b.node.is_linked(a.node.address()));
+    within(SETUP, "it knows", || !b.node.is_linked(a.node.address()));
+}
+
+#[test]
 fn messages_come_only_from_linked_devices_and_no_link_opens_without_linking() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = pair(dir.path());
@@ -369,8 +389,18 @@ fn messages_come_only_from_linked_devices_and_no_link_opens_without_linking() {
         assert!(side.link_log().is_empty());
         side.job(|links| links.set_linked(BTreeSet::new()));
     }
+    // The one kind that comes through is short.
+    a.node.send(&to, json!({"t": "meet", "long": "x".repeat(5000)})).unwrap();
+    a.node.send(&to, json!({"t": "meet", "n": 1})).unwrap();
+    until("what a stranger may say", || !b.seen.lock().unwrap().met.is_empty());
+    assert_eq!(b.seen.lock().unwrap().met, [json!({"t": "meet", "n": 1, "hop": 1})]);
     assert!(b.seen.lock().unwrap().messages.is_empty());
+    // b was told where a is. To a, b could be any app on the SDK.
+    let found = b.node.found();
+    assert_eq!((found.len(), found[0].address.as_str()), (1, a.node.address()));
+    assert!(a.node.found().is_empty());
     link(&a, &b);
+    assert!(b.node.found().is_empty());
     until("a message", || {
         let _ = a.node.send(&to, json!({"n": 2}));
         !b.seen.lock().unwrap().messages.is_empty()

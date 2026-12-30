@@ -236,8 +236,13 @@ class MainActivity : Activity() {
         drawDevices(state, problem ?: if (state.optBoolean("failed")) "Something in hopdesk broke. Close it and open it again." else null)
     }
 
-    private fun devices(state: JSONObject): List<JSONObject> {
-        val all = state.optJSONArray("devices") ?: return emptyList()
+    private fun devices(state: JSONObject) = all(state, "devices")
+
+    /** Those on this network that could be linked. */
+    private fun found(state: JSONObject) = all(state, "found")
+
+    private fun all(state: JSONObject, what: String): List<JSONObject> {
+        val all = state.optJSONArray(what) ?: return emptyList()
         return (0 until all.length()).map(all::getJSONObject)
     }
 
@@ -290,25 +295,36 @@ class MainActivity : Activity() {
         list.addView(look.text(status, 15f, if (problem != null) look.bad else look.soft), look.below(2))
         others.forEachIndexed { i, device -> list.addView(row(device), look.below(if (i == 0) 24 else 10)) }
         list.addView(look.text("Link a computer", 18f).apply { typeface = look.medium }, look.below(36))
-        val hint = "On the computer, open the hopdesk settings and choose “Make a code”."
-        list.addView(look.text(hint, 14f, look.soft), look.below(6))
-        list.addView(button("Scan a link code", Kind.FILLED) { askCamera() }, look.below(18))
+        val meet = state.optJSONObject("meet")
+        if (meet != null) list.addView(meetCard(meet), look.below(14))
+        val found = found(state).filter { it.optString("address") != meet?.optString("address") }
+        if (found.isEmpty() && meet == null) {
+            val none = "Looking for computers. Start hopdesk on them, on this same Wi-Fi."
+            list.addView(look.text(none, 14f, look.soft), look.below(6))
+        }
+        found.forEachIndexed { i, device -> list.addView(foundRow(device), look.below(if (i == 0) 14 else 10)) }
+        val hint = "Not in the list? On the computer, open the hopdesk settings and make a code."
+        list.addView(look.text(hint, 14f, look.soft), look.below(24))
+        list.addView(button("Scan a link code", Kind.OUTLINED) { askCamera() }, look.below(12))
         list.addView(button("Type a link code", Kind.OUTLINED) { askCode() }, look.below(10))
         list.addView(View(this).apply { setBackgroundColor(look.line) }, look.below(28).apply { height = dp(1) })
         list.addView(clipboardRow(), look.below(28))
-        val clipboard = Switch(this).apply {
-            text = "What is copied goes along"
-            textSize = 16f
-            setTextColor(look.ink)
-            minimumHeight = dp(48)
-            thumbTintList = look.thumb()
-            trackTintList = look.track()
-            isChecked = state.optJSONObject("settings")?.optBoolean("clipboard") ?: true
-            setOnCheckedChangeListener { _, on -> act("clipboard", if (on) "on" else "off") }
-        }
-        list.addView(clipboard, look.below(12))
+        list.addView(setting(state, "clipboard", "What is copied goes along"), look.below(12))
+        list.addView(setting(state, "requests", "Devices nearby may ask to link"), look.below(4))
         root.removeAllViews()
         root.addView(ScrollView(this).apply { addView(list) }, MATCH_PARENT, MATCH_PARENT)
+    }
+
+    /** A switch for one of the settings, which are all on at first. */
+    private fun setting(state: JSONObject, name: String, label: String) = Switch(this).apply {
+        text = label
+        textSize = 16f
+        setTextColor(look.ink)
+        minimumHeight = dp(48)
+        thumbTintList = look.thumb()
+        trackTintList = look.track()
+        isChecked = state.optJSONObject("settings")?.optBoolean(name) ?: true
+        setOnCheckedChangeListener { _, on -> act(name, if (on) "on" else "off") }
     }
 
     private fun row(device: JSONObject): View {
@@ -353,6 +369,53 @@ class MainActivity : Activity() {
         row.addView(more, dp(48), dp(48))
         if (ready) row.setOnClickListener { act("control", address) }
         return row
+    }
+
+    private fun foundRow(device: JSONObject) = LinearLayout(this).apply {
+        val name = device.optString("name")
+        gravity = Gravity.CENTER_VERTICAL
+        background = look.pressed(look.plate(look.panel, look.line, 16), 16)
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        addView(Glyph(context, look, device.optString("os"), "found"))
+        val about = look.column()
+        about.addView(look.text(name, 17f).apply {
+            typeface = look.medium
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        about.addView(look.text("Tap to link", 14f, look.soft), look.below(1))
+        addView(about, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(14) })
+        setOnClickListener {
+            told = ""
+            act("ask", device.optString("address"))
+        }
+    }
+
+    /** Linking with a device that was found: both have to show the same number. */
+    private fun meetCard(meet: JSONObject): View {
+        val yes = meet.optBoolean("yes")
+        // Anyone nearby can make this show, so No stands out unless the user asked.
+        val own = meet.optBoolean("wanted") || yes
+        val number = if (meet.isNull("number")) "" else meet.optString("number")
+        val linking = meet.optBoolean("linking")
+        val card = look.column().apply {
+            background = look.plate(look.panel, look.accent, 16, 1.5f)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        card.addView(look.text(meet.optString("what"), 16f))
+        if (number.isNotEmpty()) {
+            card.addView(look.text(number, 32f).apply { typeface = look.medium }, look.below(8))
+        }
+        if (number.isNotEmpty() && !yes) {
+            card.addView(look.text(meet.optString("hint"), 14f, look.soft), look.below(8))
+            val label = if (meet.optBoolean("leaves")) "Yes, leave and link" else "Yes, link"
+            card.addView(button(label, if (own) Kind.FILLED else Kind.OUTLINED) { act("yes", number) }, look.below(14))
+        }
+        if (!linking) {
+            val kind = if (own) Kind.OUTLINED else Kind.FILLED
+            card.addView(button(if (own) "Cancel" else "No", kind) { act("no") }, look.below(10))
+        }
+        return card
     }
 
     private fun clipboardRow() = LinearLayout(this).apply {

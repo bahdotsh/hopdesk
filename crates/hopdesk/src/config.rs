@@ -87,6 +87,8 @@ pub struct Config {
     pub shortcuts: bool,
     /// The pointer stays on this device, as for a game.
     pub locked: bool,
+    /// Devices nearby may ask to be linked with this one.
+    pub requests: bool,
     /// More apps to treat as terminals: bundle ids or program names.
     pub terminals: Vec<String>,
 }
@@ -102,6 +104,7 @@ impl Default for Config {
             drag: false,
             shortcuts: true,
             locked: false,
+            requests: true,
             terminals: Vec::new(),
         }
     }
@@ -138,6 +141,7 @@ impl Config {
             drag: raw["drag"].as_bool().unwrap_or(new.drag),
             shortcuts: raw["shortcuts"].as_bool().unwrap_or(new.shortcuts),
             locked: raw["locked"].as_bool().unwrap_or(new.locked),
+            requests: raw["requests"].as_bool().unwrap_or(new.requests),
             terminals: terminals.filter_map(Value::as_str).map(str::to_owned).collect(),
         }
     }
@@ -158,6 +162,7 @@ impl Config {
                 "drag": self.drag,
                 "shortcuts": self.shortcuts,
                 "locked": self.locked,
+                "requests": self.requests,
                 "terminals": self.terminals,
             }),
         )
@@ -176,6 +181,7 @@ mod tests {
             revision: 7,
             revised_by: "off1".into(),
             shortcuts: false,
+            requests: false,
             terminals: vec!["a.b".into()],
             ..Config::default()
         };

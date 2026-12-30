@@ -9,6 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
+base64 = "0.22"
 hopdesk-core = { workspace = true }
 log = { workspace = true }
 mdns-sd = { version = "0.23", default-features = false, features = ["async"] }

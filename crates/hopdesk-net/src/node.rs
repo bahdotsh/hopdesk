@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use hopdesk_core::wire::Os;
 use offline_protocol::realtime::{RealtimeBody, RealtimeInbox, RealtimeSignal};
 use offline_protocol::{
     account_storage_namespace, Event as CoreEvent, FileStorePair, OfflineProtocol, OverflowPolicy,
@@ -22,7 +23,8 @@ use offline_protocol_core::MessagePriority;
 use offline_protocol_transport::{Transport, TransportStatus, TransportType, WifiDirectTransport};
 use serde_json::{json, Value};
 
-use crate::lan::{Lan, Near, PeerEntry};
+use crate::discovery::sign;
+use crate::lan::{Card, Found, Lan, Near, PeerEntry};
 use crate::{lock, short};
 
 const APP_LABEL: &str = "hopdesk";
@@ -33,6 +35,10 @@ pub const LINKED_ALREADY: &str = "This device is already linked. To add another,
     on a computer that is linked and use it on the new device. Or let this one leave the others.";
 /// What one message may carry, wrapping included.
 pub const MAX_MESSAGE: usize = 256 * 1024;
+
+/// The kind of message that a device may send before it is linked.
+pub const MEET: &str = "meet";
+const MAX_MEET: usize = 4 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -48,6 +54,7 @@ pub struct Settings {
     pub key: [u8; 32],
     /// What the other devices call this one.
     pub name: String,
+    pub os: Os,
     pub listen: SocketAddr,
     /// Devices to reach without discovery.
     pub peers: Vec<PeerEntry>,
@@ -67,6 +74,12 @@ pub enum Event {
     },
     /// From a linked device, always.
     Message {
+        peer: String,
+        body: Value,
+    },
+    /// About linking with a device that was found, from any device nearby
+    /// that is not linked yet.
+    Meet {
         peer: String,
         body: Value,
     },
@@ -106,10 +119,11 @@ impl Core {
         transport.as_any().downcast_ref().map(act)
     }
 
-    /// Proof of this device's address, the first thing on every stream.
-    pub(crate) fn preamble(&self) -> Option<Vec<u8>> {
+    /// Proof of this device's address, the first thing on every stream. It
+    /// proves `said` to be this device's words too.
+    pub(crate) fn proof(&self, said: &[u8]) -> Option<Vec<u8>> {
         let mls = lock(&self.protocol).mls_manager()?.clone();
-        let assertion = mls.read().unwrap_or_else(PoisonError::into_inner).identity_assertion(&[]);
+        let assertion = mls.read().unwrap_or_else(PoisonError::into_inner).identity_assertion(said);
         assertion.ok()
     }
 
@@ -220,11 +234,20 @@ impl Shared {
             CoreEvent::DeviceLinkRefused { peer_id, reason } => {
                 (self.sink)(Event::Refused { peer: peer_id, reason });
             }
-            CoreEvent::MessageReceived { sender, content, .. } if self.is_linked(&sender) => {
-                if let Ok(body) = serde_json::from_str::<Value>(&content) {
-                    if body.get("hop") == Some(&json!(1)) {
-                        (self.sink)(Event::Message { peer: sender, body });
-                    }
+            CoreEvent::MessageReceived { sender, content, .. } => {
+                let linked = self.is_linked(&sender);
+                // From a stranger, only the one short kind there is.
+                if !linked && content.len() > MAX_MEET {
+                    return;
+                }
+                let Ok(body) = serde_json::from_str::<Value>(&content) else { return };
+                if body.get("hop") != Some(&json!(1)) {
+                    return;
+                }
+                match (body["t"] == MEET, linked) {
+                    (true, false) => (self.sink)(Event::Meet { peer: sender, body }),
+                    (false, true) => (self.sink)(Event::Message { peer: sender, body }),
+                    _ => {}
                 }
             }
             _ => {}
@@ -286,7 +309,7 @@ pub struct Node {
     shared: Arc<Shared>,
     stores: FileStorePair,
     worker: Option<JoinHandle<()>>,
-    network: (SocketAddr, Vec<PeerEntry>, bool),
+    network: (SocketAddr, Vec<PeerEntry>, Option<Card>),
 }
 
 /// Tells the engine's thread what the real-time links have to say, to each
@@ -303,6 +326,11 @@ impl Signaller {
     pub fn silent(&self, peer: &str, heard: Instant) {
         let _ = self.0.send(Todo::Silent(peer.to_owned(), heard));
     }
+}
+
+/// The address of the device that made `code`.
+pub fn maker_of(code: &str) -> &str {
+    code.split('.').nth(1).unwrap_or_default()
 }
 
 fn failed(what: &str, error: impl std::fmt::Display) -> io::Error {
@@ -378,12 +406,20 @@ impl Node {
         while name.len() > MAX_DEVICE_NAME_BYTES.min(64) {
             name.pop();
         }
-        if let Err(error) = protocol.set_device_name(Some(name)) {
+        if let Err(error) = protocol.set_device_name(Some(name.clone())) {
             log::warn!("this device could not be named: {error}");
         }
+        let core = Arc::new(Core { protocol: Mutex::new(protocol), todo });
+        let card = settings.discovery.then(|| {
+            let proof = sign(&name, settings.os, |words| core.proof(words));
+            if proof.is_none() {
+                log::warn!("other devices will not list this one: its name could not be signed");
+            }
+            Card { name, os: settings.os, proof: proof.unwrap_or_default() }
+        });
 
         let shared = Arc::new(Shared {
-            core: Arc::new(Core { protocol: Mutex::new(protocol), todo }),
+            core,
             address,
             devices: RwLock::default(),
             lan: Mutex::default(),
@@ -399,14 +435,14 @@ impl Node {
             shared,
             stores,
             worker: Some(worker),
-            network: (settings.listen, settings.peers, settings.discovery),
+            network: (settings.listen, settings.peers, card),
         };
         node.start_network()?;
         Ok(node)
     }
 
     fn start_network(&self) -> io::Result<()> {
-        let (listen, peers, discovery) = &self.network;
+        let (listen, peers, card) = &self.network;
         self.shared.core.set_status(TransportStatus::Available);
         let (sink, known) = (self.shared.sink.clone(), self.shared.near.clone());
         let lan = Lan::start(
@@ -414,7 +450,7 @@ impl Node {
             self.shared.address.clone(),
             *listen,
             peers,
-            *discovery,
+            card.clone(),
             Box::new(move |near| {
                 *lock(&known) = near.iter().map(|n| n.peer.clone()).collect();
                 sink(Event::Nearby(near));
@@ -473,6 +509,13 @@ impl Node {
         self.shared.devices()
     }
 
+    /// Devices nearby that run hopdesk and are not linked with this one.
+    pub fn found(&self) -> Vec<Found> {
+        let mut found = lock(&self.shared.lan).as_ref().map(Lan::found).unwrap_or_default();
+        found.retain(|device| !self.shared.is_linked(&device.address));
+        found
+    }
+
     /// Whether `address` is another device of this user's. The one permission
     /// check for input, the clipboard and the arrangement.
     pub fn is_linked(&self, address: &str) -> bool {
@@ -483,6 +526,15 @@ impl Node {
         lock(&self.shared.core.protocol)
             .create_device_link_code(Some(LINK_CODE_SECONDS))
             .map_err(|e| e.to_string())
+    }
+
+    /// A code for a device that the user just agreed to link with. It gives up
+    /// an earlier try to join another, which could still be waiting. The code is
+    /// used at once, but lives as long as any: the other device goes by its own
+    /// clock, and would take a short one for expired if the two differ.
+    pub fn create_agreed_code(&self) -> Result<String, String> {
+        lock(&self.shared.core.protocol).create_personal_space().map_err(|e| e.to_string())?;
+        self.create_link_code()
     }
 
     /// Asks the device that made `code` to let this one in. The answer is an
@@ -506,7 +558,7 @@ impl Node {
             if !why.contains("already has a personal space") {
                 return Err(why);
             }
-            let maker = code.split('.').nth(1).unwrap_or_default();
+            let maker = maker_of(code);
             if devices.iter().any(|d| d.address == maker) {
                 return Err("These devices are linked with each other already.".into());
             }
@@ -564,5 +616,55 @@ impl Drop for Node {
         }
         drop(protocol);
         self.stores.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::{is_signed, read_back};
+
+    #[test]
+    fn only_a_device_itself_can_say_what_it_is_called() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |key: u8| {
+            let settings = Settings {
+                root: dir.path().join(key.to_string()),
+                profile: key.to_string(),
+                key: [key; 32],
+                name: "Mac".into(),
+                os: Os::Macos,
+                listen: ([127, 0, 0, 1], 0).into(),
+                peers: vec![],
+                discovery: false,
+            };
+            Node::start(settings, Arc::new(|_| {})).unwrap()
+        };
+        let (mac, other) = (start(1), start(2));
+        let by = |node: &Node, name| {
+            sign(name, Os::Macos, |words| node.shared.core.proof(words)).unwrap()
+        };
+        let proof = by(&mac, "Mac");
+        assert!(is_signed(mac.address(), "Mac", "macos", &proof));
+        assert!(!is_signed(mac.address(), "PC", "macos", &proof));
+        assert!(!is_signed(mac.address(), "Mac", "windows", &proof));
+        assert!(!is_signed(mac.address(), "PC", "macos", &by(&other, "PC")));
+        assert!(!is_signed(mac.address(), "Mac", "macos", ""));
+        // Nor can one name be cut into another name and system.
+        let proof = by(&mac, "my\nMac");
+        assert!(is_signed(mac.address(), "my\nMac", "macos", &proof));
+        assert!(!is_signed(mac.address(), "Mac", "macos\nmy", &proof));
+        // The longest name there is gets through a record whole, and a name that
+        // another device signed does not.
+        let name = "é".repeat(32);
+        let card = |by: &Node| {
+            let proof = sign(&name, Os::Macos, |words| by.shared.core.proof(words)).unwrap();
+            Card { name: name.clone(), os: Os::Macos, proof }
+        };
+        let read = read_back(mac.address(), &card(&mac));
+        assert_eq!(read, Some((name.clone(), Some(Os::Macos))));
+        assert_eq!(read_back(mac.address(), &card(&other)), None);
+        // The proof that every stream starts with is not one of a name.
+        assert_eq!(mac.shared.core.proof(&[]).unwrap().len(), 96);
     }
 }

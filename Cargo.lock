@@ -1722,6 +1722,7 @@ dependencies = [
  "secret-service",
  "security-framework",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tiny_http",
  "tokio",
@@ -1753,6 +1754,7 @@ dependencies = [
 name = "hopdesk-net"
 version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "hopdesk-core",
  "libc",
  "log",

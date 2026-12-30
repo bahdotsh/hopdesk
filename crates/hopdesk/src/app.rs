@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use crate::clips::{self, Able, Clips, Job, Moving};
 use crate::config::{make_private_dir, valid_places, Config};
 use crate::input::{Do, Input, Keys, Live, Note, Seat, Start, LOCKED};
+use crate::meet::{quoted, Act, Meet};
 use crate::{lock, os};
 
 const POLL: Duration = Duration::from_millis(500);
@@ -75,6 +76,8 @@ struct State {
     blocked_there: HashMap<String, String>,
     code: Option<(String, SystemTime)>,
     link_result: Option<Result<(), String>>,
+    /// Linking with a device that was found, without a code.
+    meet: Meet,
 }
 
 pub struct App {
@@ -128,6 +131,7 @@ impl App {
                 root: root.clone(),
                 key,
                 name: name.clone(),
+                os: platform.os(),
                 listen,
                 peers,
                 discovery,
@@ -142,6 +146,7 @@ impl App {
             }),
         )?;
         let me = node.address().to_owned();
+        let meet = Meet::new(&me, &name, config.requests);
         let state = State {
             phone: platform.os().is_phone(),
             monitors: platform.monitors(),
@@ -152,6 +157,7 @@ impl App {
             blocked_there: HashMap::new(),
             code: None,
             link_result: None,
+            meet,
         };
         let notes = todo.clone();
         let able = Able::default();
@@ -342,6 +348,8 @@ impl App {
             }
             last = clock;
             self.look_blocked();
+            let acts = lock(&self.state).meet.tick(Instant::now());
+            self.do_acts(acts);
             count += 1;
             if !count.is_multiple_of(4) {
                 continue;
@@ -395,8 +403,15 @@ impl App {
                 drop(state);
                 self.follow_devices();
             }
-            Event::Refused { reason, .. } => {
-                lock(&self.state).link_result = Some(Err(refused(&reason)));
+            Event::Refused { peer, reason } => {
+                let mut state = lock(&self.state);
+                state.meet.done(&peer, Instant::now());
+                state.link_result = Some(Err(refused(&reason)));
+            }
+            Event::Meet { peer, body } => {
+                let grouped = self.is_grouped();
+                let acts = lock(&self.state).meet.hear(&peer, &body, grouped, Instant::now());
+                self.do_acts(acts);
             }
             Event::Message { peer, body } => {
                 if clips::route(&self.clips, &peer, &body) {
@@ -424,7 +439,75 @@ impl App {
         let devices = self.node.devices();
         let others = devices.iter().filter(|d| !d.this_device);
         self.input.ask(Do::Linked(others.map(|d| d.address.clone()).collect()));
-        self.rebuild(&lock(&self.state));
+        let mut state = lock(&self.state);
+        if let Some(peer) = state.meet.peer().filter(|peer| self.node.is_linked(peer)) {
+            let peer = peer.to_owned();
+            state.meet.linked(&peer);
+        }
+        self.rebuild(&state);
+    }
+
+    // -- linking with a device that was found --------------------------------
+
+    /// Whether this device is linked with others.
+    fn is_grouped(&self) -> bool {
+        self.node.devices().iter().any(|d| !d.this_device)
+    }
+
+    /// Without holding the state, for the engine may take its time.
+    fn do_acts(&self, acts: Vec<Act>) {
+        for act in acts {
+            match act {
+                Act::Send(peer, body) => self.send(&peer, body),
+                Act::MakeCode(peer) => match self.node.create_agreed_code() {
+                    Ok(code) => {
+                        let act = lock(&self.state).meet.made(&peer, code);
+                        self.do_acts(act.into_iter().collect());
+                    }
+                    Err(why) => self.end_meet(&peer, why),
+                },
+                Act::UseCode { peer, code, leave } => {
+                    if let Err(why) = self.node.link_with_code(&code, leave) {
+                        self.end_meet(&peer, why);
+                    }
+                }
+                Act::Failed(why) => lock(&self.state).link_result = Some(Err(why)),
+            }
+        }
+    }
+
+    fn end_meet(&self, peer: &str, why: String) {
+        let acts = lock(&self.state).meet.fail(peer, why, Instant::now());
+        self.do_acts(acts);
+    }
+
+    /// Asks a device that was found to link with this one, or takes up what it
+    /// asked. Then the user says on both that they show the same number.
+    pub fn ask_device(&self, address: &str) -> Result<(), String> {
+        let found = self.node.found().into_iter().find(|d| d.address == address);
+        let grouped = self.is_grouped();
+        let mut state = lock(&self.state);
+        // One that asked need not be in the list: it may know where this device
+        // is while its own name never got here.
+        if found.is_none() && state.meet.peer() != Some(address) {
+            return Err("That device is not on the network now.".into());
+        }
+        let name = found.map(|d| d.name).unwrap_or_default();
+        let acts = state.meet.ask(address, &name, grouped, Instant::now())?;
+        state.link_result = None;
+        drop(state);
+        self.do_acts(acts);
+        Ok(())
+    }
+
+    /// The user's answer to whether both devices show the number `shown`.
+    pub fn answer_device(&self, yes: bool, shown: &str) -> Result<(), String> {
+        let mut state = lock(&self.state);
+        let acts = state.meet.answer(yes, shown, Instant::now())?;
+        state.link_result = None;
+        drop(state);
+        self.do_acts(acts);
+        Ok(())
     }
 
     fn on_note(&self, note: Note) {
@@ -598,6 +681,7 @@ impl App {
             ("drag", &mut config.drag),
             ("shortcuts", &mut config.shortcuts),
             ("locked", &mut config.locked),
+            ("requests", &mut config.requests),
         ] {
             if let Some(on) = values[name].as_bool() {
                 *setting = on;
@@ -610,6 +694,7 @@ impl App {
         let _ = self.clips.send(Job::Enable(config.clipboard));
         self.input.ask(Do::Keys(keys(config)));
         self.save(config);
+        state.meet.requests = state.config.requests;
     }
 
     /// Takes control of a device, as a phone does: it has no edge to cross.
@@ -661,6 +746,10 @@ impl App {
     pub fn state(&self) -> Value {
         let (me, live, status) = (self.node.address(), self.input.live(), self.status_line());
         let barred = self.files_barred();
+        let found = self.node.found().into_iter().map(
+            |d| json!({ "address": d.address, "name": d.name, "os": d.os.map(|os| os.name()) }),
+        );
+        let found: Value = found.collect();
         let mut state = lock(&self.state);
         state.code.take_if(|(_, until)| *until < SystemTime::now());
         let state = &*state;
@@ -718,6 +807,8 @@ impl App {
             "permission": state.permission,
             "files_barred": barred,
             "nearby": live.near.len(),
+            "found": found,
+            "meet": state.meet.view(),
             "code": code,
             "link_result": result,
             "devices": devices.collect::<Value>(),
@@ -727,6 +818,7 @@ impl App {
                 "drag": state.config.drag,
                 "shortcuts": state.config.shortcuts,
                 "locked": state.config.locked,
+                "requests": state.config.requests,
                 "terminals": state.config.terminals,
             },
             "autostart": os::autostart::enabled(),
@@ -903,6 +995,9 @@ impl App {
         }
         if let Some(why) = &state.blocked {
             return why.clone();
+        }
+        if let Some(name) = state.meet.waiting() {
+            return format!("{} wants to link: open Settings", quoted(name));
         }
         if let Some(peer) = &live.peer {
             return format!("Controlled by {}", self.device_name(&state, peer));
