@@ -16,6 +16,7 @@ pub mod windows;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use hopdesk_core::layout::{Monitor, Side};
 use hopdesk_core::wire::{Os, Way};
@@ -59,6 +60,10 @@ pub trait Platform: Send + Sync {
     /// way, so that the same keys end that.
     fn swipe_stays(&self, way: Way) -> bool {
         swipe_stays(self.os(), way)
+    }
+    /// How long those keys stay down before they are let go.
+    fn swipe_hold(&self) -> Duration {
+        swipe_hold(self.os())
     }
     /// What this key types on the layout in use, or an empty string.
     fn typed(&self, usage: u16, shift: bool) -> String;
@@ -149,6 +154,18 @@ fn swipe_stays(os: Os, way: Way) -> bool {
         // Not every desktop has a shortcut for this, so it may not be shown.
         (Os::Linux, Way::Down) => false,
         _ => true,
+    }
+}
+
+/// How long the keys of a swipe stay down. A Mac takes no notice of them when
+/// they are let go at once: macOS 27 never changed the desktop then. It did each
+/// time when they were down for 70 ms or more, and only at some times for 40 ms
+/// and 60 ms. Elsewhere this was not measured, and they go up as soon as they
+/// are down.
+fn swipe_hold(os: Os) -> Duration {
+    match os {
+        Os::Macos => Duration::from_millis(150),
+        _ => Duration::ZERO,
     }
 }
 
@@ -258,5 +275,13 @@ mod tests {
         // With natural scrolling, the next desktop comes from the right.
         assert_eq!(swipe_keys(Os::Macos, Way::Left), ["LCtrl", "Right"]);
         assert_eq!(swipe_keys(Os::Linux, Way::Left), ["LCtrl", "LAlt", "Right"]);
+    }
+
+    #[test]
+    fn only_a_mac_needs_the_keys_of_a_swipe_held() {
+        assert!(swipe_hold(Os::Macos) >= Duration::from_millis(100));
+        for os in [Os::Windows, Os::Linux, Os::Android] {
+            assert_eq!(swipe_hold(os), Duration::ZERO);
+        }
     }
 }

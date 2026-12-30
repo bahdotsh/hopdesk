@@ -432,6 +432,41 @@ fn a_phone_works_a_computer_that_has_no_other_device() {
     phone.stop();
 }
 
+/// A Mac takes no notice of a shortcut that is let go at once.
+#[test]
+fn a_mac_holds_the_keys_of_a_swipe_for_a_moment() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mac, pc) = desk(dir.path());
+    pc.gate.moved(0.0, 1000.0, -40.0, 0.0);
+    until("the PC crosses", || mac.role() == Role::Controlled);
+    let key = |name: &str, down: bool| Did::Key(named(name).unwrap(), down);
+    let pressed = |from: usize| {
+        let wanted = |did: &&Did| matches!(did, Did::Key(..) | Did::Button(..));
+        mac.seen().log[from..].iter().filter(wanted).cloned().collect::<Vec<Did>>()
+    };
+
+    let (start, from) = (Instant::now(), mac.seen().log.len());
+    assert!(pc.gate.swipe(Way::Left));
+    until("the keys go down", || mac.seen().keys == keys(&["LCtrl", "Right"]));
+    until("and up again", || mac.seen().keys.is_empty());
+    assert!(start.elapsed() >= Duration::from_millis(100), "too soon for a Mac to notice");
+    let swipe = |arrow: &str| {
+        vec![key("LCtrl", true), key(arrow, true), key(arrow, false), key("LCtrl", false)]
+    };
+    assert_eq!(pressed(from), swipe("Right"));
+
+    // A click does not wait for them, and must not be a click with Ctrl.
+    let from = mac.seen().log.len();
+    pc.gate.swipe(Way::Up);
+    pc.gate.button(1, true, 0);
+    until("the button goes down", || mac.seen().buttons.len() == 1);
+    let mut want = swipe("Up");
+    want.push(Did::Button(1, true));
+    assert_eq!(pressed(from), want);
+    pc.gate.button(1, false, 0);
+    until("and up", || mac.seen().buttons.is_empty());
+}
+
 /// A Wayland desktop says what its screens are only once it has permission.
 #[test]
 fn nothing_is_placed_beside_screens_not_known_yet() {
