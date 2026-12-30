@@ -112,7 +112,8 @@ function drawFound(before) {
     $("#found").append(make("li", "Looking for other devices. Start hopdesk on them, on this same network.", { className: "none" }));
 }
 
-// Linking with a device that was found: the same number has to show on both.
+// Linking with a device that was found: the one that asked shows a number, and it
+// is typed on the other.
 function drawMeet(m) {
   $("#meet").hidden = !m;
   const own = m && (m.wanted || m.yes);
@@ -123,14 +124,24 @@ function drawMeet(m) {
   put("#meet-what", m.what);
   put("#meet-number", m.number || "");
   put("#meet-hint", m.hint);
-  put("#meet-yes", m.leaves ? "Yes, leave the others and link" : "Yes, link");
+  const label = m.type ? "Link" : "Yes, link";
+  put("#meet-yes", m.leaves ? `${m.type ? "Leave" : "Yes, leave"} the others and link` : label);
   put("#meet-no", own ? "Cancel" : "No");
   // Anyone nearby can make this show, so No stands out unless the user asked.
   $("#meet-yes").className = own ? "main" : "";
   $("#meet-no").className = own ? "" : "main";
-  $("#meet-yes").hidden = !m.number || m.yes;
+  $("#meet-yes").hidden = !(m.number || m.type) || m.yes;
+  $("#meet-typed").hidden = !m.type;
+  // Another request has another number.
+  if ($("#meet-form").dataset.question !== m.question) $("#meet-form").reset();
+  $("#meet-form").dataset.question = m.question;
   $("#meet-no").hidden = m.linking;
-  $("#meet-yes").onclick = () => act("answer", { yes: true, number: m.number });
+  $("#meet-form").onsubmit = (e) => {
+    e.preventDefault();
+    if ($("#meet-yes").hidden) return;
+    tell("");
+    act("answer", { yes: true, number: m.type ? $("#meet-typed").value : m.number });
+  };
   $("#meet-no").onclick = () => act("answer", { yes: false });
 }
 

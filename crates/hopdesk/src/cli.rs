@@ -400,9 +400,9 @@ fn pick(state: &serde_json::Value, wanted: &str) -> Result<String, String> {
 fn link_found(client: &Client, wanted: &str, typed: &mut impl BufRead) -> Result<(), String> {
     let address = pick(&client.call(None)?, wanted)?;
     let mut state = client.call(Some(("ask", json!({ "address": address }))))?;
-    // The number the user was asked about. The other device may ask again, and
-    // then there is another.
-    let mut asked = String::new();
+    // The question that the user answered. The other device may ask again, and
+    // then there is another number.
+    let mut answered = json!(null);
     let mut told = false;
     loop {
         let meet = &state["meet"];
@@ -419,24 +419,44 @@ fn link_found(client: &Client, wanted: &str, typed: &mut impl BufRead) -> Result
             println!("{name} takes no request now. Link with this device from there too.");
             told = true;
         }
-        if let Some(number) = meet["number"].as_str().filter(|n| *n != asked && meet["yes"] != true)
-        {
+        let to_type = meet["type"] == true;
+        let number = meet["number"].as_str().unwrap_or_default();
+        let open = to_type || !number.is_empty() && meet["yes"] != true;
+        if open && meet["question"] != answered {
             let name = quoted(meet["name"].as_str().unwrap_or_default());
-            println!("{name} shows a number on its settings page.");
             if meet["leaves"] == true {
                 println!("This device will leave the others it is linked with.");
             }
-            print!("Is it {number}? [y/N] ");
+            match to_type {
+                true => print!("{name} shows a number. Type it here, or nothing to say no: "),
+                false => {
+                    println!("Type this number on {name}, on its settings page: {number}");
+                    print!("Has {name} taken it? [y/N] ");
+                }
+            }
             let _ = std::io::stdout().flush();
             let mut line = String::new();
             typed.read_line(&mut line).map_err(|e| e.to_string())?;
-            let yes = matches!(line.trim().to_lowercase().as_str(), "y" | "yes");
-            client.call(Some(("answer", json!({ "yes": yes, "number": number }))))?;
+            let line = line.trim();
+            let (yes, number) = match to_type {
+                true => (line.contains(|c: char| c.is_ascii_digit()), line),
+                false => (matches!(line.to_lowercase().as_str(), "y" | "yes"), number),
+            };
+            let said = client.call(Some(("answer", json!({ "yes": yes, "number": number }))));
             if !yes {
-                return Err("It was not linked.".into());
+                return said.and(Err("It was not linked.".into()));
             }
-            println!("Now say yes on {name} too.");
-            number.clone_into(&mut asked);
+            match said {
+                Ok(_) => {
+                    if to_type {
+                        println!("Now say yes on {name} too.");
+                    }
+                    answered = meet["question"].clone();
+                }
+                // It can be typed again, for as long as the request lasts.
+                Err(why) if to_type => println!("{why}"),
+                Err(why) => return Err(why),
+            }
         }
         std::thread::sleep(Duration::from_millis(300));
         state = client.call(None)?;
@@ -649,7 +669,10 @@ mod tests {
         let state = |number: Json, yes: bool| {
             json!({
                 "found": [{ "address": "off1b", "name": "PC" }], "devices": [],
-                "meet": { "address": "off1b", "name": "PC", "number": number, "yes": yes },
+                "meet": {
+                    "address": "off1b", "name": "PC", "number": number, "yes": yes,
+                    "question": number,
+                },
             })
         };
         let (none, shown) = (state(Json::Null, false), state(json!("123 456"), false));
@@ -677,6 +700,34 @@ mod tests {
         let over = json!({ "meet": null, "link_result": { "ok": "", "reason": "PC said no." } });
         let (done, _) = link_pc("y\n", with(&[&said, &over]));
         assert_eq!(done, Err("PC said no.".into()));
+    }
+
+    #[test]
+    fn the_number_of_a_device_that_asks_is_typed_on_the_command_line() {
+        let state = |to_type: bool, number: Json| {
+            json!({
+                "found": [{ "address": "off1b", "name": "PC" }], "devices": [],
+                "meet": {
+                    "address": "off1b", "name": "PC", "number": number, "type": to_type,
+                    "yes": !to_type, "question": "q",
+                },
+            })
+        };
+        let (waits, said) = (state(true, Json::Null), state(false, json!("123 456")));
+        let linked = json!({ "devices": [{ "address": "off1b" }], "meet": null });
+        let ask = ("ask".to_owned(), json!({ "address": "off1b" }));
+        let answer = |yes: bool, number: &str| {
+            ("answer".to_owned(), json!({ "yes": yes, "number": number }))
+        };
+        let (done, asked) =
+            link_pc("123456\n", vec![waits.clone(), waits.clone(), said.clone(), said, linked]);
+        assert_eq!((done, asked), (Ok(()), vec![ask.clone(), answer(true, "123456")]));
+        // A yes is not a number, and nothing else is one either.
+        for typed in ["y\n", "\n", ""] {
+            let (done, asked) = link_pc(typed, vec![waits.clone(), waits.clone(), json!({})]);
+            assert!(done.is_err());
+            assert_eq!(asked, [ask.clone(), answer(false, typed.trim())]);
+        }
     }
 
     #[test]

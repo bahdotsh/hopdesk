@@ -42,7 +42,10 @@
       <p id="meet-what"></p>
       <output id="meet-number"></output>
       <p class="hint" id="meet-hint"></p>
-      <div><button id="meet-yes"></button> <button id="meet-no"></button></div>
+      <form id="meet-form">
+        <input id="meet-typed" inputmode="numeric" autocomplete="off" maxlength="9" aria-label="The number that the other device shows">
+        <button type="submit" id="meet-yes"></button> <button type="button" id="meet-no"></button>
+      </form>
     </div>
     <ul id="found"></ul>
     <p id="result" role="alert"></p>

@@ -146,11 +146,12 @@ fn desk(root: &Path) -> (Side, Side) {
     (mac, pc)
 }
 
-/// The number that both show, once they do.
+/// The number that one shows, once the other waits for it to be typed.
 fn shown(asks: &Side, other: &Side) -> String {
     let number = |side: &Side| side.app.state()["meet"]["number"].as_str().map(str::to_owned);
-    within(SETUP, "a number", || number(asks).is_some() && number(other).is_some());
-    assert_eq!(number(asks), number(other));
+    let waits = || other.app.state()["meet"]["type"] == true;
+    within(SETUP, "a number", || number(asks).is_some() && waits());
+    assert_eq!(number(other), None, "it is not to be read there");
     number(asks).unwrap()
 }
 
@@ -183,6 +184,7 @@ fn a_device_that_was_found_is_linked_without_a_code() {
     pc.app.ask_device(mac.app.address()).unwrap();
     let number = shown(&pc, &mac);
     assert!(mac.app.answer_device(true, "another").is_err());
+    assert_eq!(mac.app.state()["meet"]["type"], true, "it may be typed again");
     pc.app.answer_device(true, &number).unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert!(!linked(&mac) && !linked(&pc), "one yes is not enough");

@@ -24,6 +24,9 @@ const PROOF: &str = "hopproof";
 /// A key and a signature, with which the proof starts. What was signed follows,
 /// and is left out of the record, which says it already.
 const KEY_AND_SIGNATURE: usize = 96;
+/// So many addresses of one device are tried. A record may have any number of
+/// them, and each can take seconds.
+const MAX_ADDRESSES: usize = 8;
 
 pub(crate) struct Discovery {
     daemon: ServiceDaemon,
@@ -65,7 +68,7 @@ fn instance(address: &str) -> String {
 }
 
 /// Addresses in the order to try them: this network's IPv4, then IPv6 that
-/// needs no router, then the rest.
+/// needs no router, then the rest. The first few only.
 fn entries(
     port: u16,
     expected: &str,
@@ -102,6 +105,7 @@ fn entries(
         }
     }
     found.sort_by_key(|(rank, at)| (*rank, *at));
+    found.truncate(MAX_ADDRESSES);
     found.into_iter().map(|(_, at)| PeerEntry { at, expected: Some(expected.to_owned()) }).collect()
 }
 
@@ -234,5 +238,14 @@ mod tests {
         ];
         let got: Vec<String> = entries(9, "off1x", ips).iter().map(|e| e.at.to_string()).collect();
         assert_eq!(got, ["192.168.1.5:9", "[fe80::1%7]:9", "8.8.8.8:9", "[2001:db8::1]:9"]);
+    }
+
+    #[test]
+    fn of_many_addresses_only_the_first_few_are_tried() {
+        let far = (0..200).map(|n| SocketAddr::from(([8, 8, 8, n], 0)));
+        let ips = far.chain([SocketAddr::from(([192, 168, 1, 5], 0))]).map(|at| (at, 0));
+        let got = entries(9, "off1x", ips);
+        assert_eq!(got.len(), MAX_ADDRESSES);
+        assert_eq!(got[0].at, SocketAddr::from(([192, 168, 1, 5], 9)));
     }
 }
