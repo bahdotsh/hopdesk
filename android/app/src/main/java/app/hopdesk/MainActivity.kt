@@ -391,12 +391,13 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Linking with a device that was found: both have to show the same number. */
+    /** Linking with a device that was found: the one that asked shows a number, and it is typed on the other. */
     private fun meetCard(meet: JSONObject): View {
         val yes = meet.optBoolean("yes")
         // Anyone nearby can make this show, so No stands out unless the user asked.
         val own = meet.optBoolean("wanted") || yes
         val number = if (meet.isNull("number")) "" else meet.optString("number")
+        val type = meet.optBoolean("type")
         val linking = meet.optBoolean("linking")
         val card = look.column().apply {
             background = look.plate(look.panel, look.accent, 16, 1.5f)
@@ -406,10 +407,16 @@ class MainActivity : Activity() {
         if (number.isNotEmpty()) {
             card.addView(look.text(number, 32f).apply { typeface = look.medium }, look.below(8))
         }
-        if (number.isNotEmpty() && !yes) {
+        if (type || (number.isNotEmpty() && !yes)) {
             card.addView(look.text(meet.optString("hint"), 14f, look.soft), look.below(8))
-            val label = if (meet.optBoolean("leaves")) "Yes, leave and link" else "Yes, link"
-            card.addView(button(label, if (own) Kind.FILLED else Kind.OUTLINED) { act("yes", number) }, look.below(14))
+            val leaves = meet.optBoolean("leaves")
+            val label = when {
+                type -> "Type the number"
+                leaves -> "Yes, leave and link"
+                else -> "Yes, link"
+            }
+            val go = { if (type) askNumber(meet.optString("name"), leaves) else act("yes", number) }
+            card.addView(button(label, if (own) Kind.FILLED else Kind.OUTLINED) { go() }, look.below(14))
         }
         if (!linking) {
             val kind = if (own) Kind.OUTLINED else Kind.FILLED
@@ -449,8 +456,25 @@ class MainActivity : Activity() {
             hint = "oplink1…"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         }
-        val ask = AlertDialog.Builder(this).setTitle("Link code").setView(field)
-            .setPositiveButton("Link") { _, _ -> link(field.text.toString().trim()) }
+        ask("Link code", field, "Link") { link(it) }
+    }
+
+    /** In a window of its own, as the page is drawn anew when anything changes. */
+    private fun askNumber(name: String, leaves: Boolean) {
+        val field = EditText(this).apply {
+            hint = "123 456"
+            // With this, the keyboard has a space as well.
+            inputType = InputType.TYPE_CLASS_PHONE
+        }
+        ask("The number that “$name” shows", field, if (leaves) "Leave and link" else "Link") {
+            told = "" // that the one before was wrong
+            act("yes", it)
+        }
+    }
+
+    private fun ask(title: String, field: EditText, label: String, done: (String) -> Unit) {
+        val ask = AlertDialog.Builder(this).setTitle(title).setView(field)
+            .setPositiveButton(label) { _, _ -> done(field.text.toString().trim()) }
             .setNegativeButton("Cancel", null).create()
         field.requestFocus()
         ask.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)

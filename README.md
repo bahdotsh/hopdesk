@@ -46,7 +46,8 @@ no server, no account and nothing to set up on a router.
 Say you have a MacBook and a Windows PC side by side on your desk.
 
 1. You start hopdesk on both. They find each other on the network.
-2. You link them once: pick the other one in a list, and say yes on both.
+2. You link them once: pick the other one in a list, and type the number that
+   the first one shows.
 3. On the settings page you drag the two screens to where they stand on the
    desk, the PC to the right of the Mac.
 4. You push the Mac's pointer off the right edge of its screen. It appears on
@@ -64,7 +65,7 @@ What is different:
 
 - Neither computer is the "server". Either keyboard can take over at any time.
 - You type no IP addresses and exchange no certificates. You pick a device in a
-  list, and both show the same number.
+  list, and type a six-digit number once.
 - Shortcuts and keyboard layouts are translated between systems, so muscle
   memory keeps working.
 
@@ -83,7 +84,7 @@ What is different:
 - **No main computer.** The keyboard and mouse of any linked computer can
   control the others.
 - **No addresses to type.** Devices on the same network find each other. You
-  pick one in a list and link it once, with no code to copy.
+  pick one in a list and link it once, with a short number and no code to copy.
 - **Shortcuts are translated.** Cmd+C on a Mac is Ctrl+C on the others. Typed
   text comes out right even when the keyboard layouts differ.
 - **A shared clipboard.** Text and pictures up to 24 MB, and files and folders up
@@ -300,9 +301,9 @@ install the other.
    Windows, and run `hopdesk` on Linux. The settings page opens in your browser
    by itself the first time. Later, open it from the menu bar or tray icon, or
    with `hopdesk settings`.
-2. The other device is in the list **On this network**. Press **Link** next to it.
-   Both settings pages now show a number. If it is the same one, press **Yes,
-   link** on both. You only do this once.
+2. The other device is in the list **On this network**. Press **Link** next to it,
+   and a number shows. Type it on the settings page of the other device. Once it
+   is taken there, press **Yes, link** on the first. You only do this once.
 3. Drag the screens to where they stand on your desk.
 
 Now push the pointer off the edge of the screen.
@@ -313,8 +314,9 @@ you sign in. To stop it, choose **Quit hopdesk** in its menu, or run
 
 ### On a phone
 
-Tap a computer in the list, and say yes on both once they show the same number.
-Then tap it again to control it.
+Tap a computer in the list, and type the number that the phone shows on that
+computer's settings page. Once it is taken there, tap **Yes, link** on the phone.
+Then tap the computer again to control it.
 
 | To | Do this |
 | --- | --- |
@@ -437,8 +439,10 @@ Manager, or a Linux keyring). To link two devices is to let them learn each
 other's identity. Anyone on the network can call their computer "MacBook", so a
 name proves nothing: both devices work out a number from the two identities and
 something random from each, and it is the same on both only if no other device
-is in between. Once you say yes on both, one sends the other a code that works
-once and expires, encrypted. You can also carry such a code across yourself.
+is in between. The device where you pressed **Link** shows it, and you type it on
+the other. So a request from a stranger cannot be let in with one press. Once you
+say yes on the first as well, one sends the other a code that works once and
+expires, encrypted. You can also carry such a code across yourself.
 After that the devices know each other for good, and input from a device that is
 not linked is never accepted.
 

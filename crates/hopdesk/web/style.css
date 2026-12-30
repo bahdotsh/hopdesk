@@ -42,6 +42,7 @@ kbd { font: 12.5px ui-monospace, Consolas, monospace; border: 1px solid var(--li
 #meet output { display: block; margin: 6px 0; font: 600 30px/1.2 ui-monospace, Consolas, monospace; letter-spacing: .04em; }
 #meet output:empty { display: none; }
 #meet .hint { margin-bottom: 12px; }
+#meet #meet-typed { display: block; width: 9em; margin-bottom: 12px; font-size: 22px; letter-spacing: .04em; }
 #meet .main { background: var(--accent); border-color: var(--accent); color: var(--panel); }
 summary { cursor: pointer; color: var(--soft); }
 details[open] summary { margin-bottom: 14px; }

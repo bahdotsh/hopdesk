@@ -482,7 +482,7 @@ impl App {
     }
 
     /// Asks a device that was found to link with this one, or takes up what it
-    /// asked. Then the user says on both that they show the same number.
+    /// asked. Then the one that asked shows a number, to be typed on the other.
     pub fn ask_device(&self, address: &str) -> Result<(), String> {
         let found = self.node.found().into_iter().find(|d| d.address == address);
         let grouped = self.is_grouped();
@@ -500,7 +500,7 @@ impl App {
         Ok(())
     }
 
-    /// The user's answer to whether both devices show the number `shown`.
+    /// The user's answer. With a yes comes the number that they saw or typed.
     pub fn answer_device(&self, yes: bool, shown: &str) -> Result<(), String> {
         let mut state = lock(&self.state);
         let acts = state.meet.answer(yes, shown, Instant::now())?;

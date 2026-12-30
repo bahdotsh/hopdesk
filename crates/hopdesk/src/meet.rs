@@ -1,9 +1,11 @@
 //! Linking with a device that was found on the network, with no code to type.
 //!
 //! Its address is proven, but its name is only what it says, and anyone on
-//! the network can say "MacBook". So both devices show the same number, and
-//! the user says on each that the other shows it too. Then one of them makes
-//! an ordinary link code and sends it, sealed, to the other.
+//! the network can say "MacBook". So both devices work out the same number. The
+//! one that asked shows it, and the user types it on the other: a request that
+//! came by itself cannot be let in with one press by someone who never looked.
+//! Once both said yes, one of them makes an ordinary link code and sends it,
+//! sealed, to the other.
 //!
 //! Each side adds something random to the number. The one that asks promises
 //! its part (as a hash) before it sees the other's, so that a device between
@@ -89,7 +91,7 @@ fn about(question: &Part, what: &str) -> Value {
     json!({ "t": MEET, "do": what, "about": text(question) })
 }
 
-/// The number that both devices show.
+/// The number that both devices work out. The one that asked shows it.
 enum Number {
     Unknown,
     /// Nor will it be known soon: the other device takes no question now. This
@@ -164,12 +166,16 @@ impl Talk {
             format!("Asking {name}…")
         } else if self.both() {
             format!("Linking with {name}…")
+        } else if self.yes && self.asked {
+            format!("Now type this number on {name}.")
         } else if self.yes {
             format!("Now say yes on {name} too.")
+        } else if self.asked {
+            format!("Open hopdesk’s settings on {name} and type this number there.")
         } else if self.wanted {
-            format!("Open hopdesk’s settings on {name}. Does it show this number?")
+            format!("Type the number that {name} shows.")
         } else {
-            format!("{name} wants to link with this device. Does it show this number?")
+            format!("{name} wants to link with this device. To link, type the number it shows.")
         }
     }
 
@@ -182,9 +188,14 @@ impl Talk {
             true => "This device then leaves the others it is linked with. ",
             false => "",
         };
-        let no = match self.wanted {
-            true => "If the number is not the same, it is some other device.",
-            false => "Say no if you are not linking them now, or if the number is not the same.",
+        let name = quoted(&self.name);
+        let no = match (self.asked, self.wanted) {
+            (true, _) => format!(
+                "Say yes here once {name} has taken the number. If it does not take it, cancel: \
+                 it is some other device."
+            ),
+            (false, true) => "If the number is not taken, it is some other device.".into(),
+            (false, false) => "Say no if you are not linking them now.".into(),
         };
         format!("{leaves}Linked devices can control each other. {no}")
     }
@@ -240,6 +251,11 @@ fn number(asker: (&str, &Part), other: (&str, &Part)) -> String {
         hash(&[b"hopdesk meet number 1", asker.0.as_bytes(), other.0.as_bytes(), asker.1, other.1]);
     let n = all[..8].iter().fold(0u64, |n, byte| n << 8 | u64::from(*byte)) % 1_000_000;
     format!("{:03} {:03}", n / 1000, n % 1000)
+}
+
+/// A number as people type it, with a space in it or not.
+fn digits(number: &str) -> String {
+    number.chars().filter(char::is_ascii_digit).collect()
 }
 
 fn text(part: &Part) -> String {
@@ -354,8 +370,10 @@ impl Meet {
         Ok(acts)
     }
 
-    /// The user's answer. `shown` is the number they saw, for it may have
-    /// changed as they pressed.
+    /// The user's answer. With a yes, `shown` is the number of the device that
+    /// asked: there, what they saw, for it may have changed as they pressed, and
+    /// here, what they typed. A wrong one may be typed again. That gives nobody
+    /// another guess, as the number of this request stays what it is.
     pub fn answer(&mut self, yes: bool, shown: &str, now: Instant) -> Result<Vec<Act>, String> {
         let gone = || "That request is over. Start again.".to_owned();
         let talk = self.talk.as_mut().ok_or_else(gone)?;
@@ -367,8 +385,16 @@ impl Meet {
             }
             return Ok(vec![talk.say("no")]);
         }
-        if talk.number() != Some(shown) {
-            return Err(gone());
+        let number = talk.number().ok_or_else(gone)?;
+        if digits(number) != digits(shown) {
+            if talk.asked || talk.yes {
+                return Err(gone());
+            }
+            return Err(format!(
+                "That is not the number. Type it again. If {} does show it, say no: some other \
+                 device is asking.",
+                quoted(&talk.name)
+            ));
         }
         if talk.yes {
             return Ok(vec![]);
@@ -591,6 +617,7 @@ impl Meet {
     /// What to show, once there is something to say.
     pub fn view(&self) -> Option<Value> {
         let talk = self.talk.as_ref().filter(|t| t.wanted || t.number().is_some())?;
+        let to_type = !talk.asked && !talk.yes && talk.number().is_some();
         Some(json!({
             "address": talk.peer,
             "name": talk.name,
@@ -598,7 +625,10 @@ impl Meet {
             "hint": talk.hint(),
             "wanted": talk.wanted,
             "busy": talk.is_busy(),
-            "number": talk.number(),
+            // Not while it is to be typed, or it could be copied from here.
+            "number": talk.number().filter(|_| !to_type),
+            "type": to_type,
+            "question": text(&talk.question),
             "yes": talk.yes,
             "linking": talk.both(),
             "leaves": talk.joins() && talk.grouped,
@@ -650,10 +680,16 @@ mod tests {
             self.same_number()
         }
 
+        /// Both know it. One shows it, and it is to be typed on the other.
         fn same_number(&self) -> String {
-            let shown = [&self.a, &self.b].map(|m| m.view().unwrap()["number"].clone());
-            assert_eq!(shown[0], shown[1]);
-            shown[0].as_str().unwrap().to_owned()
+            let known = [&self.a, &self.b].map(|m| m.talk.as_ref().unwrap().number().unwrap());
+            assert_eq!(known[0], known[1]);
+            for meet in [&self.a, &self.b] {
+                let (talk, view) = (meet.talk.as_ref().unwrap(), meet.view().unwrap());
+                let to_type = !talk.asked && !talk.yes;
+                assert_eq!((&view["type"], view["number"].is_null()), (&json!(to_type), to_type));
+            }
+            known[0].to_owned()
         }
 
         fn yes(&mut self, who: &'static str, shown: &str) {
@@ -1054,8 +1090,35 @@ mod tests {
         let from_b = two.b.ask(A, "Mac", false, two.now).unwrap();
         two.pass(B, from_b);
         two.pass(A, from_a);
-        let shown = [&two.a, &two.b].map(|m| m.view().unwrap()["number"].clone());
-        assert!(shown[0].is_string() && shown[0] == shown[1]);
+        two.same_number();
+    }
+
+    #[test]
+    fn the_number_is_typed_on_the_one_that_was_asked() {
+        // Also when its user pressed Link there too.
+        for wanted in [false, true] {
+            let mut two = Two::new((false, false));
+            let shown = two.ask();
+            if wanted {
+                assert_eq!(two.b.ask(A, "Mac", false, two.now), Ok(vec![]));
+            }
+            let before = two.b.view().unwrap();
+            assert!(!before.to_string().contains(&shown), "{before}");
+            // A yes without the number is none, and neither is a wrong one. Both
+            // leave the request as it was.
+            let other = if shown.starts_with('1') { "200 000" } else { "100 000" };
+            for wrong in ["", other, &shown[..6]] {
+                let why = two.b.answer(true, wrong, two.now).unwrap_err();
+                assert!(why.contains("not the number") && !why.contains(&shown), "{why}");
+            }
+            assert_eq!((two.b.view().unwrap(), two.b.guesses), (before, 0));
+            // The space does not matter. Then it shows here as well.
+            two.yes(B, &format!(" {}", shown.replace(' ', "")));
+            assert_eq!(two.b.view().unwrap()["number"], shown);
+            assert_eq!(two.did, []);
+            two.yes(A, &shown);
+            assert_eq!(two.did, [(B, Act::MakeCode(A.into()))]);
+        }
     }
 
     #[test]
@@ -1136,10 +1199,17 @@ mod tests {
         let of = |meet: &Meet, key: &str| meet.view().unwrap()[key].as_str().unwrap().to_owned();
         assert!(of(&two.a, "what").contains("settings on “PC”"));
         assert!(of(&two.a, "hint").starts_with("This device then leaves the others"));
+        assert!(of(&two.a, "hint").contains("once “PC” has taken the number"));
         assert!(of(&two.b, "what").starts_with("“Mac” wants to link"));
         assert!(of(&two.b, "hint").contains("Say no if you are not linking them now"));
         two.yes(B, &shown);
         assert_eq!((&*of(&two.b, "what"), &*of(&two.b, "hint")), ("Now say yes on “Mac” too.", ""));
+
+        // The other way round, the number is still to be typed.
+        let mut two = Two::new((false, false));
+        let shown = two.ask();
+        two.yes(A, &shown);
+        assert_eq!(of(&two.a, "what"), "Now type this number on “PC”.");
     }
 
     #[test]
@@ -1179,7 +1249,7 @@ mod tests {
         let shown = two.ask();
         let (ask, busy) = (ask_with(&[1; 32]), about(&promise(&[1; 32]), "busy"));
         assert_eq!(two.b.hear("off1c", &ask, false, two.now), [Act::Send("off1c".into(), busy)]);
-        assert_eq!(two.b.view().unwrap()["number"], shown);
+        assert_eq!(two.same_number(), shown);
     }
 
     #[test]
@@ -1199,8 +1269,8 @@ mod tests {
         two.pass(A, again.clone());
         let shown = two.b.view().unwrap();
         two.pass(A, again);
-        assert!(shown["number"].is_string() && two.b.view().unwrap() == shown);
-        assert_eq!(two.a.view().unwrap()["number"], shown["number"]);
+        assert_eq!(two.b.view().unwrap(), shown);
+        two.same_number();
         assert_eq!(two.b.tick(two.now + AGAIN), [], "it waits for its user");
         assert_eq!(two.b.tick(two.now + LIFE), []);
         assert!(two.b.view().is_none());
@@ -1220,8 +1290,7 @@ mod tests {
         two.now += AGAIN;
         let again = two.a.tick(two.now);
         two.pass(A, again);
-        let shown = two.a.view().unwrap()["number"].as_str().unwrap().to_owned();
-        assert_eq!(two.b.view().unwrap()["number"], shown);
+        let shown = two.same_number();
 
         // Then the yes of the one that joins, which hears the other's.
         two.a.answer(true, &shown, two.now).unwrap();
