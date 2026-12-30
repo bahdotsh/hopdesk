@@ -51,6 +51,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_QUEUED: usize = 4 * 1024 * 1024;
 /// Anyone on the network may publish as many names as they like.
 const MAX_NAMED: usize = 256;
+/// And as many devices to connect to, each of which takes a thread.
+const MAX_FOUND: usize = 256;
 
 /// What the keys of devices that discovery found start with.
 pub(crate) const FOUND: &str = "dns-sd:";
@@ -176,6 +178,19 @@ impl Table {
         }
         let named = Named { name: plain_name(name, address), os, turn: self.number() };
         self.names.insert(address.to_owned(), named);
+    }
+
+    /// Makes room for one more device that discovery found. Without any, the
+    /// oldest that no stream reaches goes, as with the names. `false` if all are
+    /// reached.
+    fn make_room(&mut self) -> bool {
+        let found = || self.connectors.iter().filter(|(key, _)| key.starts_with(FOUND));
+        if found().count() < MAX_FOUND {
+            return true;
+        }
+        let far = found().filter(|(_, connector)| !self.reaches(&connector.entries));
+        let oldest = far.min_by_key(|(_, connector)| connector.run).map(|(key, _)| key.clone());
+        oldest.is_some_and(|key| self.connectors.remove(&key).is_some())
     }
 
     /// Whether a stream reaches one of `entries` now.
@@ -487,10 +502,15 @@ impl Inner {
             (connector.entries, connector.retired, connector.until) = (entries, false, None);
             return;
         }
+        if key.starts_with(FOUND) && !table.make_room() {
+            return;
+        }
         let run = table.number();
         let connector = Connector { entries, retired: false, until: None, run };
         table.connectors.insert(key.clone(), connector);
         drop(table);
+        // The thread of one that made room ends now, not after its pause.
+        self.changed.notify_all();
         let inner = self.clone();
         spawn("lan-out", move || inner.keep_connected(&key, run, false));
     }
@@ -791,6 +811,32 @@ mod tests {
         }
         assert_eq!(table.names.len(), MAX_NAMED);
         assert!(table.names.contains_key("off1here") && table.names.contains_key("off1new"));
+    }
+
+    #[test]
+    fn many_records_do_not_push_out_a_device_that_is_here_or_named_by_the_user() {
+        let mut table = Table::default();
+        table.by_peer.insert("off1here".into(), 1);
+        let mut add = |key: String, peer: &str| {
+            let at = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+            let entries = vec![PeerEntry { at, expected: Some(peer.to_owned()) }];
+            let room = !key.starts_with(FOUND) || table.make_room();
+            let run = table.number();
+            if room {
+                let connector = Connector { entries, retired: false, until: None, run };
+                table.connectors.insert(key, connector);
+            }
+        };
+        add("peer:127.0.0.1:9".into(), "off1user");
+        add(format!("{FOUND}here"), "off1here");
+        for n in 0..1000 {
+            add(format!("{FOUND}{n}"), &format!("off1x{n}"));
+        }
+        assert_eq!(table.connectors.len(), MAX_FOUND + 1);
+        for kept in ["peer:127.0.0.1:9", "dns-sd:here", "dns-sd:999"] {
+            assert!(table.connectors.contains_key(kept), "{kept}");
+        }
+        assert!(!table.connectors.contains_key("dns-sd:0"));
     }
 
     #[cfg(unix)]
