@@ -14,15 +14,19 @@
 //!
 //! What they say, in this order. `t` is [`MEET`] and `do` is one of these:
 //!
-//! | `do`    | From          | With                         |
-//! | ------- | ------------- | ---------------------------- |
-//! | `ask`   | the asker     | `name`, `grouped`, `promise` |
-//! | `reply` | the asked     | `name`, `grouped`, `part`    |
-//! | `open`  | the asker     | `part`, as promised          |
-//! | `yes`   | both          |                              |
-//! | `code`  | the one that the other joins | `code`        |
-//! | `busy`  | the asked, in place of a `reply` |           |
-//! | `no`    | either, to end it |                          |
+//! | `do`    | From          | With                              |
+//! | ------- | ------------- | --------------------------------- |
+//! | `ask`   | the asker     | `v`, `name`, `grouped`, `promise` |
+//! | `reply` | the asked     | `name`, `grouped`, `part`         |
+//! | `open`  | the asker     | `part`, as promised               |
+//! | `yes`   | both          |                                   |
+//! | `code`  | the one that the other joins | `code`             |
+//! | `busy`  | the asked, in place of a `reply` |                |
+//! | `no`    | either, to end it |                               |
+//!
+//! All but `ask` also say which question they are `about`, by its promise. One
+//! that comes late, when the user has asked again, is not taken for an answer
+//! to the new question.
 //!
 //! Nothing here touches the network or the clock. What to do comes back as
 //! [`Act`]s.
@@ -34,6 +38,9 @@ use hopdesk_net::{maker_of, plain_name, MEET};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+/// How the two talk. A question in another way is not answered, and the one that
+/// asked then tells its user to check that both are up to date.
+const VERSION: u32 = 1;
 /// For the other device, which answers by itself.
 const ANSWER: Duration = Duration::from_secs(30);
 /// What the other device may not have heard is said again this often. Two that
@@ -72,13 +79,9 @@ pub enum Act {
     Failed(String),
 }
 
-/// The message that carries a code.
-fn code(code: &str) -> Value {
-    json!({ "t": MEET, "do": "code", "code": code })
-}
-
-pub fn no() -> Value {
-    json!({ "t": MEET, "do": "no" })
+/// A message about the question that came with this promise.
+fn about(question: &Part, what: &str) -> Value {
+    json!({ "t": MEET, "do": what, "about": text(question) })
 }
 
 /// The number that both devices show.
@@ -110,8 +113,8 @@ struct Talk {
     /// When to say again what was not answered.
     again: Instant,
     part: Part,
-    /// What the other device promised, when it asked.
-    promise: Option<Part>,
+    /// What the one that asked promised. It also tells this question from others.
+    question: Part,
     number: Number,
     /// Which of the two is linked with others already.
     grouped: bool,
@@ -147,14 +150,19 @@ impl Talk {
         self.yes && self.they_yes
     }
 
-    /// This device's part, which it promised with its question.
-    fn open(&self) -> Act {
-        let body = json!({ "t": MEET, "do": "open", "part": text(&self.part) });
+    fn say(&self, what: &str) -> Act {
+        Act::Send(self.peer.clone(), about(&self.question, what))
+    }
+
+    fn say_with(&self, what: &str, key: &str, value: &str) -> Act {
+        let mut body = about(&self.question, what);
+        body[key] = json!(value);
         Act::Send(self.peer.clone(), body)
     }
 
-    fn say_yes(&self) -> Act {
-        Act::Send(self.peer.clone(), json!({ "t": MEET, "do": "yes" }))
+    /// This device's part, which it promised with its question.
+    fn open(&self) -> Act {
+        self.say_with("open", "part", &text(&self.part))
     }
 }
 
@@ -236,8 +244,8 @@ impl Meet {
 
     fn question(&self, talk: &Talk) -> Act {
         let body = json!({
-            "t": MEET, "do": "ask", "name": self.name, "grouped": talk.grouped,
-            "promise": text(&promise(&talk.part)),
+            "t": MEET, "do": "ask", "v": VERSION, "name": self.name,
+            "grouped": talk.grouped, "promise": text(&talk.question),
         });
         Act::Send(talk.peer.clone(), body)
     }
@@ -254,7 +262,7 @@ impl Meet {
         // The one that makes the code has heard enough once both said yes. The
         // one that joins hears nothing until the code comes.
         if talk.yes && !matches!(talk.code, Code::Used) && (talk.joins() || !talk.they_yes) {
-            acts.push(talk.say_yes());
+            acts.push(talk.say("yes"));
         }
         acts
     }
@@ -277,16 +285,17 @@ impl Meet {
             if talk.both() {
                 return Err(format!("Wait until {} is linked.", talk.name));
             }
-            acts.push(Act::Send(talk.peer.clone(), no()));
+            acts.push(talk.say("no"));
         }
+        let part = random()?;
         let talk = Talk {
             peer: peer.to_owned(),
             name: name.to_owned(),
             asked: true,
             wanted: true,
             again: now + AGAIN,
-            part: random()?,
-            promise: None,
+            part,
+            question: promise(&part),
             number: Number::Unknown,
             grouped,
             they_grouped: false,
@@ -312,7 +321,7 @@ impl Meet {
             if !talk.asked {
                 self.refused = Some((talk.peer.clone(), now + REFUSED));
             }
-            return Ok(vec![Act::Send(talk.peer, no())]);
+            return Ok(vec![talk.say("no")]);
         }
         if talk.number() != Some(shown) {
             return Err(gone());
@@ -321,7 +330,7 @@ impl Meet {
             return Ok(vec![]);
         }
         (talk.yes, talk.again) = (true, now + AGAIN);
-        let said = talk.say_yes();
+        let said = talk.say("yes");
         Ok([said].into_iter().chain(self.agreed(now)).collect())
     }
 
@@ -336,7 +345,7 @@ impl Meet {
     /// request ended meanwhile.
     pub fn made(&mut self, peer: &str, made: String) -> Option<Act> {
         let talk = self.talk.as_mut().filter(|t| t.peer == peer && t.both() && !t.joins())?;
-        let act = Act::Send(talk.peer.clone(), code(&made));
+        let act = talk.say_with("code", "code", &made);
         talk.code = Code::Made(made);
         Some(act)
     }
@@ -346,9 +355,9 @@ impl Meet {
         if body["do"] == "ask" {
             return self.hear_ask(peer, body, grouped, now);
         }
-        let Some(talk) = self.talk.as_mut().filter(|t| t.peer == peer) else {
-            return vec![];
-        };
+        let question = part(&body["about"]);
+        let ours = |t: &&mut Talk| t.peer == peer && question == Some(t.question);
+        let Some(talk) = self.talk.as_mut().filter(ours) else { return vec![] };
         match body["do"].as_str() {
             Some("reply") if talk.asked && talk.number().is_none() => {
                 let Some(theirs) = part(&body["part"]) else { return vec![] };
@@ -359,11 +368,10 @@ impl Meet {
                 vec![talk.open()]
             }
             Some("open") if !talk.asked && talk.number().is_none() => {
-                let theirs = part(&body["part"]).filter(|p| Some(promise(p)) == talk.promise);
+                let theirs = part(&body["part"]).filter(|p| promise(p) == talk.question);
                 let Some(theirs) = theirs else {
                     log::warn!("a device that asked to link did not keep its promise");
-                    self.end(now);
-                    return vec![Act::Send(peer.to_owned(), no())];
+                    return self.end(now).map(|talk| talk.say("no")).into_iter().collect();
                 };
                 talk.number = Number::Known(number((peer, &theirs), (&self.me, &talk.part)));
                 talk.until = now + LIFE;
@@ -375,7 +383,7 @@ impl Meet {
             }
             // The one that joins says yes until it has the code.
             Some("yes") => match &talk.code {
-                Code::Made(made) => vec![Act::Send(peer.to_owned(), code(made))],
+                Code::Made(made) => vec![talk.say_with("code", "code", made)],
                 Code::Awaited | Code::Used => vec![],
             },
             // The other one sends it once its user said yes, which this may
@@ -383,8 +391,7 @@ impl Meet {
             Some("code") if talk.yes && talk.joins() && !matches!(talk.code, Code::Used) => {
                 let code = body["code"].as_str().unwrap_or_default();
                 if maker_of(code) != peer {
-                    self.end(now);
-                    return vec![Act::Send(peer.to_owned(), no())];
+                    return self.end(now).map(|talk| talk.say("no")).into_iter().collect();
                 }
                 (talk.they_yes, talk.code, talk.until) = (true, Code::Used, now + LINK);
                 let (code, leave) = (code.to_owned(), talk.grouped);
@@ -408,12 +415,14 @@ impl Meet {
     }
 
     fn hear_ask(&mut self, peer: &str, body: &Value, grouped: bool, now: Instant) -> Vec<Act> {
+        let Some(question) = part(&body["promise"]).filter(|_| body["v"] == VERSION) else {
+            return vec![];
+        };
         let send = |body| vec![Act::Send(peer.to_owned(), body)];
-        let Some(promise) = part(&body["promise"]) else { return vec![] };
         if self.refused.as_ref().is_some_and(|(who, until)| who == peer && now < *until) {
-            return send(no());
+            return send(about(&question, "no"));
         }
-        let busy = json!({ "t": MEET, "do": "busy" });
+        let busy = about(&question, "busy");
         match &self.talk {
             Some(talk) if talk.peer != peer => return send(busy),
             // Both asked at once: the question of the lower address counts,
@@ -425,13 +434,14 @@ impl Meet {
         }
         let me = self.name.clone();
         let reply = |part: &Part, grouped: bool| {
-            json!({
-                "t": MEET, "do": "reply", "name": me, "grouped": grouped,
-                "part": text(part),
-            })
+            let mut body = about(&question, "reply");
+            (body["name"], body["grouped"]) = (json!(me), json!(grouped));
+            body["part"] = json!(text(part));
+            body
         };
-        // The same question again gets the same answer, and changes nothing.
-        if let Some(talk) = self.talk.as_ref().filter(|t| t.promise == Some(promise)) {
+        // The same question again gets the same answer, and changes nothing. But
+        // this device's own, sent back to it, does not get its part.
+        if let Some(talk) = self.talk.as_ref().filter(|t| !t.asked && t.question == question) {
             return send(reply(&talk.part, talk.grouped));
         }
         // Another question ends the one before it, which was a guess too.
@@ -449,7 +459,7 @@ impl Meet {
             wanted,
             again: now,
             part,
-            promise: Some(promise),
+            question,
             number: Number::Unknown,
             grouped,
             they_grouped: body["grouped"] == true,
@@ -496,6 +506,15 @@ impl Meet {
         if self.peer() == Some(peer) {
             self.end(now);
         }
+    }
+
+    /// This device cannot go on with `peer`, and says so there and here.
+    pub fn fail(&mut self, peer: &str, why: String, now: Instant) -> Vec<Act> {
+        if self.peer() != Some(peer) {
+            return vec![];
+        }
+        let no = self.end(now).map(|talk| talk.say("no"));
+        no.into_iter().chain([Act::Failed(why)]).collect()
     }
 
     /// Ends it with `peer`, which is linked now. This user said yes to that, so
@@ -603,11 +622,13 @@ mod tests {
             assert_eq!(two.did, [(B, Act::MakeCode(A.into()))]);
             two.did.clear();
             let made = format!("oplink1.{B}.9.x");
-            two.pass(B, vec![Act::Send(A.into(), code(&made))]);
+            let sent = code(&two.a, &made);
+            two.pass(B, vec![Act::Send(A.into(), sent)]);
             let used = Act::UseCode { peer: B.into(), code: made, leave: false };
             assert_eq!(two.did, [(A, used)]);
             // Once. To use it again could undo what the first use did.
-            two.pass(B, vec![Act::Send(A.into(), code(&format!("oplink1.{B}.9.y")))]);
+            let sent = code(&two.a, &format!("oplink1.{B}.9.y"));
+            two.pass(B, vec![Act::Send(A.into(), sent)]);
             assert_eq!(two.did.len(), 1);
             assert_eq!(two.a.tick(two.now + AGAIN), []);
             two.a.linked(B);
@@ -639,12 +660,12 @@ mod tests {
     fn a_device_in_the_middle_cannot_choose_the_number() {
         let now = Instant::now();
         let mut b = Meet::new(B, "PC");
-        let ask = json!({ "do": "ask", "name": "Mac", "promise": text(&promise(&[1; 32])) });
-        assert_eq!(b.hear(A, &ask, false, now).len(), 1);
+        assert_eq!(b.hear(A, &ask_with(&[1; 32]), false, now).len(), 1);
         assert!(b.view().is_none(), "nothing shows before there is a number");
         // Another part than the promised one, as if searched for.
-        let open = json!({ "do": "open", "part": text(&[2; 32]) });
-        assert_eq!(b.hear(A, &open, false, now), [Act::Send(A.into(), no())]);
+        let (mut open, no) = (say(&b, "open"), say(&b, "no"));
+        open["part"] = json!(text(&[2; 32]));
+        assert_eq!(b.hear(A, &open, false, now), [Act::Send(A.into(), no)]);
         assert!(b.view().is_none());
 
         // Other devices, or other parts, give another number.
@@ -653,6 +674,30 @@ mod tests {
         for other in [of(B, A, 1, 2), of(A, "off1c", 1, 2), of(A, B, 3, 2), of(A, B, 1, 3)] {
             assert_ne!(one, other);
         }
+    }
+
+    /// A question from someone whose part is `part`.
+    fn ask_with(part: &Part) -> Value {
+        json!({ "do": "ask", "v": VERSION, "name": "Mac", "promise": text(&promise(part)) })
+    }
+
+    /// What someone says about that question, with that part.
+    fn say_with(part: &Part, what: &str) -> Value {
+        let mut body = about(&promise(part), what);
+        body["part"] = json!(text(part));
+        body
+    }
+
+    /// What the other device says about what `meet` is at.
+    fn say(meet: &Meet, what: &str) -> Value {
+        about(&meet.talk.as_ref().unwrap().question, what)
+    }
+
+    /// The same, with a code.
+    fn code(meet: &Meet, code: &str) -> Value {
+        let mut body = say(meet, "code");
+        body["code"] = json!(code);
+        body
     }
 
     /// How many parts `b` gives away in `time` to one that asks all the time and
@@ -665,15 +710,13 @@ mod tests {
             let mut p = [0; 32];
             p[..8].copy_from_slice(&n.to_be_bytes());
             let from = if alone { A.to_owned() } else { format!("{A}{n}") };
-            let ask = json!({ "do": "ask", "name": "Mac", "promise": text(&promise(&p)) });
+            let ask = ask_with(&p);
             let answered = |act: &Act| matches!(act, Act::Send(_, body) if body["do"] == "reply");
             got += b.hear(&from, &ask, false, now).iter().filter(|act| answered(act)).count();
             for what in then {
                 match *what {
                     "refused" => b.done(&from, now),
-                    what => {
-                        drop(b.hear(&from, &json!({ "do": what, "part": text(&p) }), false, now))
-                    }
+                    what => drop(b.hear(&from, &say_with(&p, what), false, now)),
                 }
             }
         }
@@ -702,9 +745,8 @@ mod tests {
 
     /// One request that nobody answers. Whether it was heard at all.
     fn ignored(b: &mut Meet, now: Instant) -> bool {
-        let ask = json!({ "do": "ask", "name": "Mac", "promise": text(&promise(&[1; 32])) });
-        let acts = b.hear(A, &ask, false, now);
-        b.hear(A, &no(), false, now);
+        let acts = b.hear(A, &ask_with(&[1; 32]), false, now);
+        b.hear(A, &say_with(&[1; 32], "no"), false, now);
         matches!(&acts[..], [Act::Send(_, body)] if body["do"] == "reply")
     }
 
@@ -792,9 +834,8 @@ mod tests {
             let mut two = Two::new((false, false));
             for meet in [&mut two.a, &mut two.b] {
                 for _ in 0..=FREE {
-                    let ask = json!({ "do": "ask", "promise": text(&promise(&[1; 32])) });
-                    meet.hear("off1c", &ask, false, two.now);
-                    meet.hear("off1c", &no(), false, two.now);
+                    meet.hear("off1c", &ask_with(&[1; 32]), false, two.now);
+                    meet.hear("off1c", &say_with(&[1; 32], "no"), false, two.now);
                 }
                 assert!(meet.shut.is_some());
             }
@@ -819,7 +860,7 @@ mod tests {
         let start = Instant::now();
         let mut a = Meet::new(A, "Mac");
         a.ask(B, "PC", false, start).unwrap();
-        let busy = json!({ "do": "busy" });
+        let busy = say(&a, "busy");
         assert_eq!(a.hear(B, &busy, false, start), []);
         // To hear it again does not make the time longer.
         assert_eq!(a.hear(B, &busy, false, start + ANSWER), []);
@@ -856,8 +897,7 @@ mod tests {
         let acts = two.b.ask(A, "Mac", false, two.now).unwrap();
         two.pass(B, acts);
         let shown = two.b.view().unwrap();
-        let ask = json!({ "do": "ask", "name": "Mac", "promise": text(&[1; 32]) });
-        assert_eq!(two.b.hear(A, &ask, false, two.now), []);
+        assert_eq!(two.b.hear(A, &ask_with(&[1; 32]), false, two.now), []);
         assert_eq!(two.b.view().unwrap(), shown);
     }
 
@@ -866,16 +906,16 @@ mod tests {
         let mut two = Two::new((false, false));
         let shown = two.ask();
         let now = two.now;
-        let made = code(&format!("oplink1.{B}.9.x"));
-        assert_eq!(two.a.hear(B, &json!({ "do": "yes" }), false, now), []);
+        let (yes, made) = (say(&two.a, "yes"), code(&two.a, &format!("oplink1.{B}.9.x")));
+        assert_eq!(two.a.hear(B, &yes, false, now), []);
         assert_eq!(two.a.hear(B, &made, false, now), []);
         assert!(two.a.answer(true, "000 00x", now).is_err());
         // Nor with a code of some other device.
         two.yes(A, &shown);
-        let other = code("oplink1.off1c.9.x");
-        assert_eq!(two.a.hear(B, &other, false, now), [Act::Send(B.into(), no())]);
+        let (other, no) = (code(&two.a, "oplink1.off1c.9.x"), say(&two.a, "no"));
+        assert_eq!(two.a.hear(B, &other, false, now), [Act::Send(B.into(), no)]);
         // Or from one that was never asked.
-        assert_eq!(two.b.hear("off1c", &json!({ "do": "yes" }), false, now), []);
+        assert_eq!(two.b.hear("off1c", &yes, false, now), []);
     }
 
     #[test]
@@ -919,7 +959,7 @@ mod tests {
 
     #[test]
     fn one_that_pressed_link_is_told_from_the_start() {
-        let ask = json!({ "do": "ask", "name": "Mac", "promise": text(&promise(&[1; 32])) });
+        let ask = ask_with(&[1; 32]);
         // Before the other's question came, and after it.
         for first in [true, false] {
             let (mut b, now) = (Meet::new(B, "PC"), Instant::now());
@@ -939,11 +979,60 @@ mod tests {
     }
 
     #[test]
+    fn what_is_about_an_earlier_question_is_not_taken_for_the_new_one() {
+        let mut two = Two::new((false, false));
+        let ask = two.a.ask(B, "PC", false, two.now).unwrap();
+        let [Act::Send(_, ask)] = &ask[..] else { panic!("{ask:?}") };
+        let late = two.b.hear(A, ask, false, two.now);
+        let old = say(&two.a, "yes");
+        // The user cancels and asks again before the answer is here.
+        let mut acts = two.a.answer(false, "", two.now).unwrap();
+        acts.extend(two.a.ask(B, "PC", false, two.now).unwrap());
+        two.pass(B, late);
+        assert!(two.a.view().unwrap()["number"].is_null(), "that is no answer to this one");
+        two.pass(A, acts);
+        let shown = two.same_number();
+        // A yes to a number that is gone is none to this one, and an old no
+        // ends nothing.
+        for what in ["yes", "no", "busy"] {
+            let mut late = old.clone();
+            late["do"] = json!(what);
+            assert_eq!(two.a.hear(B, &late, false, two.now), []);
+            assert_eq!(two.b.hear(A, &late, false, two.now), []);
+        }
+        two.yes(A, &shown);
+        assert_eq!(two.did, []);
+        two.yes(B, &shown);
+        assert_eq!(two.did, [(B, Act::MakeCode(A.into()))]);
+    }
+
+    #[test]
+    fn a_question_that_is_sent_back_does_not_tell_this_devices_part() {
+        // The higher address, whose question gives way to another.
+        let (mut b, now) = (Meet::new(B, "PC"), Instant::now());
+        let acts = b.ask(A, "Mac", false, now).unwrap();
+        let [Act::Send(_, ask)] = &acts[..] else { panic!("{acts:?}") };
+        let mine = text(&b.talk.as_ref().unwrap().part);
+        let acts = b.hear(A, ask, false, now);
+        assert!(!format!("{acts:?}").contains(&mine), "{acts:?}");
+    }
+
+    #[test]
+    fn a_question_from_another_version_is_not_answered() {
+        let (mut b, now) = (Meet::new(B, "PC"), Instant::now());
+        for version in [json!(VERSION + 1), Value::Null] {
+            let mut ask = ask_with(&[1; 32]);
+            ask["v"] = version;
+            assert_eq!(b.hear(A, &ask, false, now), []);
+        }
+        assert!(b.talk.is_none() && b.guesses == 0);
+    }
+
+    #[test]
     fn a_third_device_has_to_wait() {
         let mut two = Two::new((false, false));
         let shown = two.ask();
-        let ask = json!({ "do": "ask", "name": "Mac", "promise": text(&[1; 32]) });
-        let busy = json!({ "t": MEET, "do": "busy" });
+        let (ask, busy) = (ask_with(&[1; 32]), about(&promise(&[1; 32]), "busy"));
         assert_eq!(two.b.hear("off1c", &ask, false, two.now), [Act::Send("off1c".into(), busy)]);
         assert_eq!(two.b.view().unwrap()["number"], shown);
     }

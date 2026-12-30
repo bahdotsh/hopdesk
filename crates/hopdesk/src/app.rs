@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use crate::clips::{self, Able, Clips, Job, Moving};
 use crate::config::{make_private_dir, valid_places, Config};
 use crate::input::{Do, Input, Keys, Live, Note, Seat, Start, LOCKED};
-use crate::meet::{self, Act, Meet};
+use crate::meet::{Act, Meet};
 use crate::{lock, os};
 
 const POLL: Duration = Duration::from_millis(500);
@@ -476,10 +476,8 @@ impl App {
     }
 
     fn end_meet(&self, peer: &str, why: String) {
-        self.send(peer, meet::no());
-        let mut state = lock(&self.state);
-        state.meet.done(peer, Instant::now());
-        state.link_result = Some(Err(why));
+        let acts = lock(&self.state).meet.fail(peer, why, Instant::now());
+        self.do_acts(acts);
     }
 
     /// Asks a device that was found to link with this one, or takes up what it
