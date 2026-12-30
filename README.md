@@ -24,7 +24,7 @@ straight from one device to the other over your own network, encrypted. There is
 no server, no account and nothing to set up on a router.
 
 > [!NOTE]
-> hopdesk is young: the version is 0.3.0. macOS and Windows have had the most
+> hopdesk is young: the version is 0.4.0. macOS and Windows have had the most
 > use. Linux and Android have had less testing on real devices. The downloads are
 > not signed with a paid certificate, so macOS and Windows ask you to confirm the
 > first start. [Install](#install) says how.
@@ -304,6 +304,8 @@ install the other.
 2. The other device is in the list **On this network**. Press **Link** next to it,
    and a number shows. Type it on the settings page of the other device. Once it
    is taken there, press **Yes, link** on the first. You only do this once.
+   If the other device does not take the number, press **Cancel**: you picked
+   some other device.
 3. Drag the screens to where they stand on your desk.
 
 Now push the pointer off the edge of the screen.
@@ -316,7 +318,8 @@ you sign in. To stop it, choose **Quit hopdesk** in its menu, or run
 
 Tap a computer in the list, and type the number that the phone shows on that
 computer's settings page. Once it is taken there, tap **Yes, link** on the phone.
-Then tap the computer again to control it.
+Then tap the computer again to control it. You can also press **Link** on the
+computer, and type its number on the phone.
 
 | To | Do this |
 | --- | --- |
@@ -500,8 +503,11 @@ hopdesk does:
   runs hopdesk, as with a shared printer or folder.
 - **They can ask to link with it.** That only shows a question, and nothing happens
   without your yes. Say no to one that you did not start. To see no such questions,
-  turn them off on the settings page: a device is then heard only while you press
-  **Link** for it yourself.
+  turn them off on the settings page, or in the app on a phone: a device is then
+  heard only while you press **Link** for it yourself.
+- **A name in the list proves nothing**, because any device can call itself
+  "MacBook". After you press **Link**, say yes only once your other device has taken
+  the number. If you say yes without that, you may link a stranger's device.
 - **Keystrokes and clipboard contents are never written to the settings or the
   log.** Copied files that arrive are kept on disk only until
   hopdesk ends, or until its next start after a crash.
@@ -518,11 +524,11 @@ maintainer for a private way to reach them.
 
 ## Troubleshooting
 
-**A device is not in the list.** Check that hopdesk is running there and is later
-than 0.3.0, that both are on the same network, and that the firewall lets hopdesk
-through. Guest and office networks often keep
-devices apart or block discovery (mDNS). Where only discovery is blocked, start
-hopdesk with a fixed port on one device, and name it on the other:
+**A device is not in the list.** Check that hopdesk is running there and is 0.4.0
+or later, that both are on the same network, and that the firewall lets hopdesk
+through. Guest and office networks often keep devices apart or block discovery
+(mDNS). Where only discovery is blocked, start hopdesk with a fixed port on one
+device, and name it on the other:
 
 ```sh
 hopdesk run --port 47000                       # on the first
@@ -531,7 +537,7 @@ hopdesk run --peer 192.168.1.20:47000          # on the second: the first's addr
 
 To link without the list, open **Link with a code** on the settings page. Make a
 code on one device and paste it on the other, or scan it with a phone. It works
-once, for ten minutes.
+once, for ten minutes, and also with versions before 0.4.0.
 
 **macOS says the app cannot be opened, or is damaged.** See step 2 under
 [macOS](#macos). If you opened the app before you moved it to Applications, quit
@@ -643,6 +649,7 @@ The desktop allows no more than this:
 
 - Swipes with three fingers on the trackpad of a Windows or Linux computer stay on
   it. Both devices need hopdesk 0.3.0 or later: an older version ignores swipes.
+  A Mac that you control needs 0.4.0 or later to switch desktops.
 - A lost connection is noticed after about a second. The hotkey does not wait.
 - A device is in one group at a time. A new device that you link with one of a
   group is linked with all of it. When both are in a group already, the one where
