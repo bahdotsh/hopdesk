@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use crate::clips::{self, Able, Clips, Job, Moving};
 use crate::config::{make_private_dir, valid_places, Config};
 use crate::input::{Do, Input, Keys, Live, Note, Seat, Start, LOCKED};
-use crate::meet::{Act, Meet};
+use crate::meet::{quoted, Act, Meet};
 use crate::{lock, os};
 
 const POLL: Duration = Duration::from_millis(500);
@@ -993,7 +993,7 @@ impl App {
             return why.clone();
         }
         if let Some(name) = state.meet.waiting() {
-            return format!("{name} wants to link: open Settings");
+            return format!("{} wants to link: open Settings", quoted(name));
         }
         if let Some(peer) = &live.peer {
             return format!("Controlled by {}", self.device_name(&state, peer));

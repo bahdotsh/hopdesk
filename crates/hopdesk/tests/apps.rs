@@ -169,7 +169,7 @@ fn a_device_that_was_found_is_linked_without_a_code() {
     pc.app.ask_device(mac.app.address()).unwrap();
     shown(&pc, &mac);
     assert_eq!(mac.app.state()["meet"]["name"], "windows");
-    assert_eq!(mac.app.status_line(), "windows wants to link: open Settings");
+    assert_eq!(mac.app.status_line(), "“windows” wants to link: open Settings");
     // The Mac was not told where the PC is, so it has it in no list. It can take
     // up what the PC asked all the same.
     assert_eq!(mac.app.state()["found"], json!([]));

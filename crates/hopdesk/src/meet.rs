@@ -79,6 +79,11 @@ pub enum Act {
     Failed(String),
 }
 
+/// A name in a sentence. The device chose it, and it can be a sentence itself.
+pub fn quoted(name: &str) -> String {
+    format!("“{name}”")
+}
+
 /// A message about the question that came with this promise.
 fn about(question: &Part, what: &str) -> Value {
     json!({ "t": MEET, "do": what, "about": text(question) })
@@ -148,6 +153,40 @@ impl Talk {
 
     fn both(&self) -> bool {
         self.yes && self.they_yes
+    }
+
+    /// How it goes, for the user.
+    fn what(&self) -> String {
+        let name = quoted(&self.name);
+        if self.is_busy() {
+            format!("{name} takes no request now. Press Link on {name} too.")
+        } else if self.number().is_none() {
+            format!("Asking {name}…")
+        } else if self.both() {
+            format!("Linking with {name}…")
+        } else if self.yes {
+            format!("Now say yes on {name} too.")
+        } else if self.wanted {
+            format!("Open hopdesk’s settings on {name}. Does it show this number?")
+        } else {
+            format!("{name} wants to link with this device. Does it show this number?")
+        }
+    }
+
+    /// What the user has to know to say yes or no.
+    fn hint(&self) -> String {
+        if self.number().is_none() || self.yes {
+            return String::new();
+        }
+        let leaves = match self.joins() && self.grouped {
+            true => "This device then leaves the others it is linked with. ",
+            false => "",
+        };
+        let no = match self.wanted {
+            true => "If the number is not the same, it is some other device.",
+            false => "Say no if you are not linking them now, or if the number is not the same.",
+        };
+        format!("{leaves}Linked devices can control each other. {no}")
     }
 
     fn say(&self, what: &str) -> Act {
@@ -283,7 +322,7 @@ impl Meet {
                 return Ok(acts);
             }
             if talk.both() {
-                return Err(format!("Wait until {} is linked.", talk.name));
+                return Err(format!("Wait until {} is linked.", quoted(&talk.name)));
             }
             acts.push(talk.say("no"));
         }
@@ -399,7 +438,7 @@ impl Meet {
                 vec![Act::UseCode { peer: peer.to_owned(), code, leave }]
             }
             Some("no") => {
-                let (name, told) = (talk.name.clone(), talk.wanted || talk.yes);
+                let (name, told) = (quoted(&talk.name), talk.wanted || talk.yes);
                 self.end(now);
                 told.then(|| Act::Failed(format!("{name} did not go on with it.")))
                     .into_iter()
@@ -450,7 +489,8 @@ impl Meet {
         let waits = self.end(now).filter(|talk| talk.wanted);
         if self.shut.is_some_and(|until| now < until) {
             let why = |talk: Talk| {
-                Act::Failed(format!("{} asked again too many times. Try again.", talk.name))
+                let name = quoted(&talk.name);
+                Act::Failed(format!("{name} asked again too many times. Try again."))
             };
             return send(busy).into_iter().chain(waits.map(why)).collect();
         }
@@ -485,7 +525,7 @@ impl Meet {
             talk.again = now + AGAIN;
             return self.talk.as_ref().map(|talk| self.unheard(talk)).unwrap_or_default();
         }
-        let name = &talk.name;
+        let name = quoted(&talk.name);
         let why = if talk.both() {
             Some(format!("{name} was not linked. Try again, or use a code."))
         } else if talk.is_busy() {
@@ -547,6 +587,8 @@ impl Meet {
         Some(json!({
             "address": talk.peer,
             "name": talk.name,
+            "what": talk.what(),
+            "hint": talk.hint(),
             "wanted": talk.wanted,
             "busy": talk.is_busy(),
             "number": talk.number(),
@@ -981,7 +1023,7 @@ mod tests {
     #[test]
     fn who_did_not_say_yes_in_time_is_told_right() {
         for (says, a_told, b_told) in
-            [(A, Some("Nobody said yes on PC"), None), (B, Some("on this device"), Some("on Mac"))]
+            [(A, Some("yes on “PC”"), None), (B, Some("yes on this device"), Some("yes on “Mac”"))]
         {
             let mut two = Two::new((false, false));
             let shown = two.ask();
@@ -1078,6 +1120,19 @@ mod tests {
             assert_eq!(b.hear(A, &ask, false, now), []);
         }
         assert!(b.talk.is_none() && b.guesses == 0);
+    }
+
+    #[test]
+    fn a_request_that_came_by_itself_says_when_to_say_no() {
+        let mut two = Two::new((true, true));
+        let shown = two.ask();
+        let of = |meet: &Meet, key: &str| meet.view().unwrap()[key].as_str().unwrap().to_owned();
+        assert!(of(&two.a, "what").contains("settings on “PC”"));
+        assert!(of(&two.a, "hint").starts_with("This device then leaves the others"));
+        assert!(of(&two.b, "what").starts_with("“Mac” wants to link"));
+        assert!(of(&two.b, "hint").contains("Say no if you are not linking them now"));
+        two.yes(B, &shown);
+        assert_eq!((&*of(&two.b, "what"), &*of(&two.b, "hint")), ("Now say yes on “Mac” too.", ""));
     }
 
     #[test]

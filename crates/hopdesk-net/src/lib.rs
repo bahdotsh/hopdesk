@@ -25,13 +25,14 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A name that a device gave itself, fit to show: nothing in it that is not
-/// seen, or that turns the text around it.
+/// seen, that turns the text around it, or that ends the quotes around it.
 pub fn plain_name(name: &str, address: &str) -> String {
     let hidden = |c: char| {
         c.is_control()
             || matches!(c,
                 '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{201c}' | '\u{201d}'
+                | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
                 | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
     };
@@ -56,6 +57,7 @@ mod tests {
         assert_eq!(plain_name(" Zoë’s Mac \n", "off1"), "Zoë’s Mac");
         assert_eq!(plain_name("PC\u{202e}cam", "off1"), "PCcam");
         assert_eq!(plain_name("\u{61c}PC\u{ad}", "off1"), "PC");
+        assert_eq!(plain_name("PC” is linked. “Mac", "off1"), "PC is linked. Mac");
         assert_eq!(plain_name("\u{3164}\u{2800}\u{e0041}", "off1"), "off1");
         assert_eq!(plain_name("\u{200b} \t", "off1abcdefghijkl"), "off1abcdefgh");
         assert_eq!(plain_name(&"x".repeat(500), "off1").len(), 64);

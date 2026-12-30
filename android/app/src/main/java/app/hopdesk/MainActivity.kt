@@ -390,37 +390,27 @@ class MainActivity : Activity() {
 
     /** Linking with a device that was found: both have to show the same number. */
     private fun meetCard(meet: JSONObject): View {
-        val (name, wanted, yes) = Triple(meet.optString("name"), meet.optBoolean("wanted"), meet.optBoolean("yes"))
+        val yes = meet.optBoolean("yes")
+        // Anyone nearby can make this show, so No stands out unless the user asked.
+        val own = meet.optBoolean("wanted") || yes
         val number = if (meet.isNull("number")) "" else meet.optString("number")
         val linking = meet.optBoolean("linking")
         val card = look.column().apply {
             background = look.plate(look.panel, look.accent, 16, 1.5f)
             setPadding(dp(16), dp(14), dp(16), dp(14))
         }
-        val what = when {
-            meet.optBoolean("busy") -> "$name takes no request now. Press Link on $name too."
-            number.isEmpty() -> "Asking $name…"
-            linking -> "Linking with $name…"
-            yes -> "Now say yes on $name too."
-            wanted -> "Open hopdesk’s settings on $name. Does it show this number?"
-            else -> "$name wants to link with this phone. Does it show this number?"
-        }
-        card.addView(look.text(what, 16f))
+        card.addView(look.text(meet.optString("what"), 16f))
         if (number.isNotEmpty()) {
             card.addView(look.text(number, 32f).apply { typeface = look.medium }, look.below(8))
         }
-        val choose = number.isNotEmpty() && !yes
-        val leaves = meet.optBoolean("leaves")
-        if (choose) {
-            val leave = if (leaves) "This phone then leaves the devices it is linked with. " else ""
-            val why = leave + "If the number is not the same, it is some other device."
-            card.addView(look.text(why, 14f, look.soft), look.below(8))
-            val label = if (leaves) "Yes, leave and link" else "Yes, link"
-            card.addView(button(label, Kind.FILLED) { act("yes", number) }, look.below(14))
+        if (number.isNotEmpty() && !yes) {
+            card.addView(look.text(meet.optString("hint"), 14f, look.soft), look.below(8))
+            val label = if (meet.optBoolean("leaves")) "Yes, leave and link" else "Yes, link"
+            card.addView(button(label, if (own) Kind.FILLED else Kind.OUTLINED) { act("yes", number) }, look.below(14))
         }
         if (!linking) {
-            val label = if (wanted || yes) "Cancel" else "No"
-            card.addView(button(label, Kind.OUTLINED) { act("no") }, look.below(10))
+            val kind = if (own) Kind.OUTLINED else Kind.FILLED
+            card.addView(button(if (own) "Cancel" else "No", kind) { act("no") }, look.below(10))
         }
         return card
     }

@@ -19,6 +19,7 @@ use serde_json::json;
 
 use crate::app::{App, Options};
 use crate::config::{data_dir, make_private_dir};
+use crate::meet::quoted;
 use crate::web::{Web, TOKEN_HEADER};
 use crate::{logfile, os};
 
@@ -414,13 +415,13 @@ fn link_found(client: &Client, wanted: &str, typed: &mut impl BufRead) -> Result
             return Err(why.unwrap_or("It was not linked. Try again.").to_owned());
         }
         if meet["busy"] == true && !told {
-            let name = meet["name"].as_str().unwrap_or_default();
+            let name = quoted(meet["name"].as_str().unwrap_or_default());
             println!("{name} takes no request now. Link with this device from there too.");
             told = true;
         }
         if let Some(number) = meet["number"].as_str().filter(|n| *n != asked && meet["yes"] != true)
         {
-            let name = meet["name"].as_str().unwrap_or_default();
+            let name = quoted(meet["name"].as_str().unwrap_or_default());
             println!("{name} shows a number on its settings page.");
             if meet["leaves"] == true {
                 println!("This device will leave the others it is linked with.");
@@ -494,7 +495,7 @@ fn ask(args: &Args) -> Result<(), String> {
             // what is in it.
             let meet = &state["meet"];
             if meet.is_object() {
-                let (name, address) = (text(&meet["name"]), text(&meet["address"]));
+                let (name, address) = (quoted(&text(&meet["name"])), text(&meet["address"]));
                 println!("{name} is being linked. Answer with: hopdesk link {address}");
             }
         }
