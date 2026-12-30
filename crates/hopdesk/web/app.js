@@ -58,6 +58,8 @@ function show(next) {
   drawFound(before);
   drawMeet(next.meet);
   $("#code").hidden = !next.code;
+  // A code made before this page was opened is not left where nobody sees it.
+  if (next.code && !(before && before.code)) $("#code").closest("details").open = true;
   if (next.code) {
     $("#code textarea").value = next.code.text;
     drawSquares(next.code.squares);
