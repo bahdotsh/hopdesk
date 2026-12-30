@@ -374,8 +374,12 @@ fn pick(state: &serde_json::Value, wanted: &str) -> Result<String, String> {
         all.push(asks.clone());
     }
     let name = |d: &serde_json::Value| d["name"].as_str().unwrap_or_default().to_owned();
-    let fits = |d: &&serde_json::Value| {
-        d["address"] == *wanted || name(d).to_lowercase() == wanted.to_lowercase()
+    // What looks like an address is one. A device can call itself anything, and
+    // so also by the address of another.
+    let low = wanted.to_lowercase();
+    let fits = |d: &&serde_json::Value| match low.starts_with("off1") {
+        true => d["address"] == *low,
+        false => name(d).to_lowercase() == low,
     };
     match all.iter().filter(fits).collect::<Vec<_>>()[..] {
         [one] => Ok(one["address"].as_str().unwrap_or_default().to_owned()),
@@ -395,7 +399,10 @@ fn pick(state: &serde_json::Value, wanted: &str) -> Result<String, String> {
 fn link_found(client: &Client, wanted: &str, typed: &mut impl BufRead) -> Result<(), String> {
     let address = pick(&client.call(None)?, wanted)?;
     let mut state = client.call(Some(("ask", json!({ "address": address }))))?;
-    let (mut said, mut told) = (false, false);
+    // The number the user was asked about. The other device may ask again, and
+    // then there is another.
+    let mut asked = String::new();
+    let mut told = false;
     loop {
         let meet = &state["meet"];
         if state["devices"].as_array().into_iter().flatten().any(|d| d["address"] == *address) {
@@ -411,7 +418,8 @@ fn link_found(client: &Client, wanted: &str, typed: &mut impl BufRead) -> Result
             println!("{name} takes no request now. Link with this device from there too.");
             told = true;
         }
-        if let Some(number) = meet["number"].as_str().filter(|_| !said && meet["yes"] != true) {
+        if let Some(number) = meet["number"].as_str().filter(|n| *n != asked && meet["yes"] != true)
+        {
             let name = meet["name"].as_str().unwrap_or_default();
             println!("{name} shows a number on its settings page.");
             if meet["leaves"] == true {
@@ -427,7 +435,7 @@ fn link_found(client: &Client, wanted: &str, typed: &mut impl BufRead) -> Result
                 return Err("It was not linked.".into());
             }
             println!("Now say yes on {name} too.");
-            said = true;
+            number.clone_into(&mut asked);
         }
         std::thread::sleep(Duration::from_millis(300));
         state = client.call(None)?;
@@ -586,6 +594,20 @@ mod tests {
         assert_eq!(pick(&found, "mac").unwrap(), "off1a");
     }
 
+    #[test]
+    fn a_device_that_is_called_by_the_address_of_another_is_not_taken_for_it() {
+        let found = |all: Json| json!({ "meet": null, "found": all });
+        let (mac, other) = (
+            json!({ "address": "off1a", "name": "Mac" }),
+            json!({ "address": "off1z", "name": "off1a" }),
+        );
+        for wanted in ["off1a", "OFF1A"] {
+            assert_eq!(pick(&found(json!([mac, other])), wanted).unwrap(), "off1a");
+            assert!(pick(&found(json!([other])), wanted).is_err());
+        }
+        assert_eq!(pick(&found(json!([mac, other])), "off1z").unwrap(), "off1z");
+    }
+
     /// Runs `link pc` against an app that gives these answers in turn. Also says
     /// what the app was asked to do.
     fn link_pc(typed: &str, answers: Vec<Json>) -> (Result<(), String>, Vec<(String, Json)>) {
@@ -639,6 +661,11 @@ mod tests {
         let with = |more: &[&Json]| start.iter().chain(more.iter().copied()).cloned().collect();
         let (done, asked) = link_pc("y\n", with(&[&said, &said, &linked]));
         assert_eq!((done, asked), (Ok(()), vec![ask.clone(), answer(true)]));
+        // The other device asked again, so there is another number to look at.
+        let other = state(json!("654 321"), false);
+        let (done, asked) = link_pc("y\ny\n", with(&[&said, &other, &said, &linked]));
+        let again = ("answer".to_owned(), json!({ "yes": true, "number": "654 321" }));
+        assert_eq!((done, asked), (Ok(()), vec![ask.clone(), answer(true), again]));
         // Anything but a yes is a no, and so is the end of the input.
         for typed in ["\n", "no\n", ""] {
             let (done, asked) = link_pc(typed, with(&[&json!({})]));
