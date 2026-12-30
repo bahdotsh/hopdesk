@@ -529,7 +529,9 @@ impl Node {
     }
 
     /// A code for a device that the user just agreed to link with. It gives up
-    /// an earlier try to join another, which could still be waiting.
+    /// an earlier try to join another, which could still be waiting. The code is
+    /// used at once, but lives as long as any: the other device goes by its own
+    /// clock, and would take a short one for expired if the two differ.
     pub fn create_agreed_code(&self) -> Result<String, String> {
         lock(&self.shared.core.protocol).create_personal_space().map_err(|e| e.to_string())?;
         self.create_link_code()
