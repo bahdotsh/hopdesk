@@ -216,7 +216,9 @@ pub extern "system" fn Java_app_hopdesk_Native_act<'a>(
                 r.touch.let_go();
                 r.app.bring_back();
             }
-            "clipboard" => r.app.change_settings(&json!({ "clipboard": with == "on" })),
+            "clipboard" | "requests" => {
+                r.app.change_settings(&json!({ what.as_str(): with == "on" }));
+            }
             "sleep" => {
                 r.touch.let_go();
                 r.app.on_sleep();

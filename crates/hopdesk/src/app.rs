@@ -146,6 +146,7 @@ impl App {
             }),
         )?;
         let me = node.address().to_owned();
+        let meet = Meet::new(&me, &name, config.requests);
         let state = State {
             phone: platform.os().is_phone(),
             monitors: platform.monitors(),
@@ -156,7 +157,7 @@ impl App {
             blocked_there: HashMap::new(),
             code: None,
             link_result: None,
-            meet: Meet::new(&me, &name),
+            meet,
         };
         let notes = todo.clone();
         let able = Able::default();
@@ -680,6 +681,7 @@ impl App {
             ("drag", &mut config.drag),
             ("shortcuts", &mut config.shortcuts),
             ("locked", &mut config.locked),
+            ("requests", &mut config.requests),
         ] {
             if let Some(on) = values[name].as_bool() {
                 *setting = on;
@@ -692,6 +694,7 @@ impl App {
         let _ = self.clips.send(Job::Enable(config.clipboard));
         self.input.ask(Do::Keys(keys(config)));
         self.save(config);
+        state.meet.requests = state.config.requests;
     }
 
     /// Takes control of a device, as a phone does: it has no edge to cross.
@@ -815,6 +818,7 @@ impl App {
                 "drag": state.config.drag,
                 "shortcuts": state.config.shortcuts,
                 "locked": state.config.locked,
+                "requests": state.config.requests,
                 "terminals": state.config.terminals,
             },
             "autostart": os::autostart::enabled(),

@@ -309,19 +309,22 @@ class MainActivity : Activity() {
         list.addView(button("Type a link code", Kind.OUTLINED) { askCode() }, look.below(10))
         list.addView(View(this).apply { setBackgroundColor(look.line) }, look.below(28).apply { height = dp(1) })
         list.addView(clipboardRow(), look.below(28))
-        val clipboard = Switch(this).apply {
-            text = "What is copied goes along"
-            textSize = 16f
-            setTextColor(look.ink)
-            minimumHeight = dp(48)
-            thumbTintList = look.thumb()
-            trackTintList = look.track()
-            isChecked = state.optJSONObject("settings")?.optBoolean("clipboard") ?: true
-            setOnCheckedChangeListener { _, on -> act("clipboard", if (on) "on" else "off") }
-        }
-        list.addView(clipboard, look.below(12))
+        list.addView(setting(state, "clipboard", "What is copied goes along"), look.below(12))
+        list.addView(setting(state, "requests", "Devices nearby may ask to link"), look.below(4))
         root.removeAllViews()
         root.addView(ScrollView(this).apply { addView(list) }, MATCH_PARENT, MATCH_PARENT)
+    }
+
+    /** A switch for one of the settings, which are all on at first. */
+    private fun setting(state: JSONObject, name: String, label: String) = Switch(this).apply {
+        text = label
+        textSize = 16f
+        setTextColor(look.ink)
+        minimumHeight = dp(48)
+        thumbTintList = look.thumb()
+        trackTintList = look.track()
+        isChecked = state.optJSONObject("settings")?.optBoolean(name) ?: true
+        setOnCheckedChangeListener { _, on -> act(name, if (on) "on" else "off") }
     }
 
     private fun row(device: JSONObject): View {

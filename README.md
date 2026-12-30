@@ -494,6 +494,10 @@ hopdesk does:
   other over your network. There is no relay and no cloud service.
 - **Other devices on your network can see this one's name** and system, and that it
   runs hopdesk, as with a shared printer or folder.
+- **They can ask to link with it.** That only shows a question, and nothing happens
+  without your yes. Say no to one that you did not start. To see no such questions,
+  turn them off on the settings page: a device is then heard only while you press
+  **Link** for it yourself.
 - **Keystrokes and clipboard contents are never written to the settings or the
   log.** Copied files that arrive are kept on disk only until
   hopdesk ends, or until its next start after a crash.

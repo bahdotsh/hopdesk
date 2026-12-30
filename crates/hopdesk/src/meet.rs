@@ -209,6 +209,9 @@ impl Talk {
 pub struct Meet {
     me: String,
     name: String,
+    /// Whether any device may ask. Else only the one that this user wants to
+    /// link with is heard, and the others are told to have Link pressed here.
+    pub requests: bool,
     talk: Option<Talk>,
     refused: Option<(String, Instant)>,
     /// Questions from others that came to nothing since this user last asked or
@@ -254,10 +257,11 @@ fn random() -> Result<Part, String> {
 }
 
 impl Meet {
-    pub fn new(me: &str, name: &str) -> Meet {
+    pub fn new(me: &str, name: &str, requests: bool) -> Meet {
         Meet {
             me: me.to_owned(),
             name: name.to_owned(),
+            requests,
             talk: None,
             refused: None,
             guesses: 0,
@@ -487,6 +491,9 @@ impl Meet {
         // Another question ends the one before it, which was a guess too.
         // From the same device, so this user still waits for it.
         let waits = self.end(now).filter(|talk| talk.wanted);
+        if !self.requests && waits.is_none() {
+            return send(busy);
+        }
         if self.shut.is_some_and(|until| now < until) {
             let why = |talk: Talk| {
                 let name = quoted(&talk.name);
@@ -617,7 +624,7 @@ mod tests {
 
     impl Two {
         fn new(grouped: (bool, bool)) -> Two {
-            let (a, b) = (Meet::new(A, "Mac"), Meet::new(B, "PC"));
+            let (a, b) = (Meet::new(A, "Mac", true), Meet::new(B, "PC", true));
             Two { a, b, grouped, now: Instant::now(), did: vec![] }
         }
 
@@ -707,7 +714,7 @@ mod tests {
     #[test]
     fn a_device_in_the_middle_cannot_choose_the_number() {
         let now = Instant::now();
-        let mut b = Meet::new(B, "PC");
+        let mut b = Meet::new(B, "PC", true);
         assert_eq!(b.hear(A, &ask_with(&[1; 32]), false, now).len(), 1);
         assert!(b.view().is_none(), "nothing shows before there is a number");
         // Another part than the promised one, as if searched for.
@@ -778,14 +785,14 @@ mod tests {
         // Or it has its request refused, with a code that nobody made.
         for then in [&[][..], &["no"], &["open", "no"], &["refused"], &["open", "refused"]] {
             for alone in [true, false] {
-                let mut b = Meet::new(B, "PC");
+                let mut b = Meet::new(B, "PC", true);
                 let hour = guesses(&mut b, start, Duration::from_secs(3600), then, alone);
                 assert!((3..=16).contains(&hour), "{then:?}: {hour} in an hour");
             }
         }
         // While the user waits for another device, with the lower address and
         // so with the question that counts.
-        let mut b = Meet::new(B, "PC");
+        let mut b = Meet::new(B, "PC", true);
         b.ask(A, "Mac", false, start).unwrap();
         let few = guesses(&mut b, start, LIFE, &[], true);
         assert!(few <= 7, "{few} while the user looks");
@@ -800,7 +807,7 @@ mod tests {
 
     #[test]
     fn requests_that_came_to_nothing_are_forgotten_in_time() {
-        let mut b = Meet::new(B, "PC");
+        let mut b = Meet::new(B, "PC", true);
         let mut now = Instant::now();
         for _ in 0..20 {
             assert!(ignored(&mut b, now));
@@ -821,7 +828,7 @@ mod tests {
         let start = Instant::now();
         let day = Duration::from_secs(24 * 3600);
         for burst in 1..30 {
-            let (mut b, mut now, mut got) = (Meet::new(B, "PC"), start, 0);
+            let (mut b, mut now, mut got) = (Meet::new(B, "PC", true), start, 0);
             while now < start + day {
                 for _ in 0..burst {
                     while !ignored(&mut b, now) {
@@ -906,7 +913,7 @@ mod tests {
     #[test]
     fn one_that_takes_no_question_is_asked_until_it_does_or_time_is_up() {
         let start = Instant::now();
-        let mut a = Meet::new(A, "Mac");
+        let mut a = Meet::new(A, "Mac", true);
         a.ask(B, "PC", false, start).unwrap();
         let busy = say(&a, "busy");
         assert_eq!(a.hear(B, &busy, false, start), []);
@@ -1006,7 +1013,7 @@ mod tests {
 
     #[test]
     fn one_that_waits_is_told_when_the_other_asks_too_often() {
-        let (mut b, now) = (Meet::new(B, "PC"), Instant::now());
+        let (mut b, now) = (Meet::new(B, "PC", true), Instant::now());
         b.hear(A, &ask_with(&[0; 32]), false, now);
         b.ask(A, "Mac", false, now).unwrap();
         for n in 1..=FREE as u8 {
@@ -1056,7 +1063,7 @@ mod tests {
         let ask = ask_with(&[1; 32]);
         // Before the other's question came, and after it.
         for first in [true, false] {
-            let (mut b, now) = (Meet::new(B, "PC"), Instant::now());
+            let (mut b, now) = (Meet::new(B, "PC", true), Instant::now());
             if first {
                 b.ask(A, "Mac", false, now).unwrap();
             }
@@ -1103,7 +1110,7 @@ mod tests {
     #[test]
     fn a_question_that_is_sent_back_does_not_tell_this_devices_part() {
         // The higher address, whose question gives way to another.
-        let (mut b, now) = (Meet::new(B, "PC"), Instant::now());
+        let (mut b, now) = (Meet::new(B, "PC", true), Instant::now());
         let acts = b.ask(A, "Mac", false, now).unwrap();
         let [Act::Send(_, ask)] = &acts[..] else { panic!("{acts:?}") };
         let mine = text(&b.talk.as_ref().unwrap().part);
@@ -1113,7 +1120,7 @@ mod tests {
 
     #[test]
     fn a_question_from_another_version_is_not_answered() {
-        let (mut b, now) = (Meet::new(B, "PC"), Instant::now());
+        let (mut b, now) = (Meet::new(B, "PC", true), Instant::now());
         for version in [json!(VERSION + 1), Value::Null] {
             let mut ask = ask_with(&[1; 32]);
             ask["v"] = version;
@@ -1136,6 +1143,37 @@ mod tests {
     }
 
     #[test]
+    fn with_requests_off_only_the_one_that_this_user_picked_is_heard() {
+        // Whoever has the lower address, whose question counts.
+        for (off, on) in [(A, B), (B, A)] {
+            let mut two = Two::new((false, false));
+            let quiet = if off == A { &mut two.a } else { &mut two.b };
+            quiet.requests = false;
+            let acts = quiet.hear("off1c", &ask_with(&[1; 32]), false, two.now);
+            assert_eq!(acts, [Act::Send("off1c".into(), about(&promise(&[1; 32]), "busy"))]);
+            for (who, other) in [(on, off), (off, on)] {
+                let meet = if who == A { &mut two.a } else { &mut two.b };
+                let acts = meet.ask(other, "x", false, two.now).unwrap();
+                two.pass(who, acts);
+                let quiet = if off == A { &two.a } else { &two.b };
+                assert_eq!(
+                    quiet.view().is_some(),
+                    who == off,
+                    "it shows once Link is pressed there"
+                );
+            }
+            two.now += AGAIN;
+            for who in [A, B] {
+                let meet = if who == A { &mut two.a } else { &mut two.b };
+                let acts = meet.tick(two.now);
+                two.pass(who, acts);
+            }
+            two.same_number();
+            assert_eq!(two.did, []);
+        }
+    }
+
+    #[test]
     fn a_third_device_has_to_wait() {
         let mut two = Two::new((false, false));
         let shown = two.ask();
@@ -1147,7 +1185,7 @@ mod tests {
     #[test]
     fn a_question_is_repeated_without_harm_and_what_takes_long_ends() {
         let start = Instant::now();
-        let mut a = Meet::new(A, "Mac");
+        let mut a = Meet::new(A, "Mac", true);
         let first = a.ask(B, "PC", false, start).unwrap();
         assert_eq!(a.tick(start), []);
         assert_eq!(a.tick(start + AGAIN), first);

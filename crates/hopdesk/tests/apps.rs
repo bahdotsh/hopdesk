@@ -208,6 +208,22 @@ fn a_device_that_was_found_is_linked_without_a_code() {
 }
 
 #[test]
+fn with_requests_off_nothing_shows_until_link_is_pressed_here_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mac = Side::start(dir.path(), Os::Macos, &[]);
+    let pc = Side::start(dir.path(), Os::Windows, &[&mac]);
+    mac.app.change_settings(&json!({ "requests": false }));
+    assert_eq!(mac.app.state()["settings"]["requests"], false);
+    within(SETUP, "it finds the Mac", || pc.app.ask_device(mac.app.address()).is_ok());
+    within(SETUP, "the PC is told", || pc.app.state()["meet"]["busy"] == true);
+    assert!(mac.app.state()["meet"].is_null());
+    assert_eq!(mac.app.status_line(), "No device connected");
+    // The PC goes on asking. It is in no list on the Mac, so let it ask there.
+    mac.app.change_settings(&json!({ "requests": true }));
+    shown(&pc, &mac);
+}
+
+#[test]
 fn a_request_that_ends_with_a_wrong_code_counts_as_a_guess() {
     let dir = tempfile::tempdir().unwrap();
     let mac = Side::start(dir.path(), Os::Macos, &[]);
