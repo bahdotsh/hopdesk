@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hopdesk::app::{App, Options};
 use hopdesk::phone::Touch;
@@ -205,6 +205,35 @@ fn a_device_that_was_found_is_linked_without_a_code() {
     within(SETUP, "all three are linked", || {
         [&mac, &pc, &linux].iter().all(|s| s.app.state()["devices"].as_array().unwrap().len() == 3)
     });
+}
+
+#[test]
+fn a_request_that_ends_with_a_wrong_code_counts_as_a_guess() {
+    let dir = tempfile::tempdir().unwrap();
+    let mac = Side::start(dir.path(), Os::Macos, &[]);
+    let pc = Side::start(dir.path(), Os::Windows, &[&mac]);
+    let ask = || {
+        within(SETUP, "it finds the Mac", || pc.app.ask_device(mac.app.address()).is_ok());
+    };
+    let over = || until("it is over on the Mac", || mac.app.state()["meet"].is_null());
+    // Two come to nothing in the ordinary way.
+    for _ in 0..2 {
+        ask();
+        shown(&pc, &mac);
+        pc.app.answer_device(false, "").unwrap();
+        over();
+    }
+    // The third has a code that the Mac never made, which ends it there.
+    ask();
+    shown(&pc, &mac);
+    let soon = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 300;
+    let code = format!("oplink1.{}.{soon}.{}", mac.app.address(), "A".repeat(22));
+    pc.app.use_code(&code, false).unwrap();
+    over();
+    until("it is over on the PC", || pc.app.state()["meet"].is_null());
+    ask();
+    until("the PC has to wait", || pc.app.state()["meet"]["busy"] == true);
+    assert!(mac.app.state()["meet"].is_null());
 }
 
 #[test]

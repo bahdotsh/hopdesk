@@ -490,9 +490,12 @@ impl Meet {
         why.map(Act::Failed).into_iter().collect()
     }
 
-    /// Ends it with `peer`, which will not be linked.
-    pub fn done(&mut self, peer: &str) {
-        self.talk.take_if(|talk| talk.peer == peer);
+    /// Ends it with `peer`, which will not be linked. Anyone can bring that about
+    /// for what they asked, with a wrong code, so it counts like any other end.
+    pub fn done(&mut self, peer: &str, now: Instant) {
+        if self.peer() == Some(peer) {
+            self.end(now);
+        }
     }
 
     /// Ends it with `peer`, which is linked now. This user said yes to that, so
@@ -666,7 +669,12 @@ mod tests {
             let answered = |act: &Act| matches!(act, Act::Send(_, body) if body["do"] == "reply");
             got += b.hear(&from, &ask, false, now).iter().filter(|act| answered(act)).count();
             for what in then {
-                b.hear(&from, &json!({ "do": what, "part": text(&p) }), false, now);
+                match *what {
+                    "refused" => b.done(&from, now),
+                    what => {
+                        drop(b.hear(&from, &json!({ "do": what, "part": text(&p) }), false, now))
+                    }
+                }
             }
         }
         got
@@ -676,7 +684,8 @@ mod tests {
     fn a_device_that_asks_again_and_again_gets_few_guesses() {
         let start = Instant::now();
         // It asks something else, or gives up before or after its number shows.
-        for then in [&[][..], &["no"], &["open", "no"]] {
+        // Or it has its request refused, with a code that nobody made.
+        for then in [&[][..], &["no"], &["open", "no"], &["refused"], &["open", "refused"]] {
             for alone in [true, false] {
                 let mut b = Meet::new(B, "PC");
                 let hour = guesses(&mut b, start, Duration::from_secs(3600), then, alone);
@@ -837,7 +846,7 @@ mod tests {
         assert_eq!(two.did, [(A, used)]);
         assert_eq!(two.a.tick(two.now + AGAIN), [], "it has what it needs");
         // Nor for one that gave up.
-        two.b.done(A);
+        two.b.done(A, two.now);
         assert_eq!(two.b.made(A, made), None);
     }
 

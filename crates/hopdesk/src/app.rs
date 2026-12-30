@@ -404,7 +404,7 @@ impl App {
             }
             Event::Refused { peer, reason } => {
                 let mut state = lock(&self.state);
-                state.meet.done(&peer);
+                state.meet.done(&peer, Instant::now());
                 state.link_result = Some(Err(refused(&reason)));
             }
             Event::Meet { peer, body } => {
@@ -478,7 +478,7 @@ impl App {
     fn end_meet(&self, peer: &str, why: String) {
         self.send(peer, meet::no());
         let mut state = lock(&self.state);
-        state.meet.done(peer);
+        state.meet.done(peer, Instant::now());
         state.link_result = Some(Err(why));
     }
 
