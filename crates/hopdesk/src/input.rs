@@ -201,6 +201,8 @@ struct Hands {
     /// What this thread holds down here, to let go of if it fails.
     held: BTreeSet<u16>,
     pressed: BTreeSet<u8>,
+    /// The keys of a swipe that are still down, and when they go up.
+    swiping: Option<(Vec<u16>, Instant)>,
     notes: Box<dyn Fn(Note) + Send>,
     changed: bool,
     asker: Asker,
@@ -226,6 +228,32 @@ impl Here for Hands {
 
     fn in_terminal(&self) -> bool {
         is_terminal(&self.platform.front_app(), &self.keys.terminals)
+    }
+}
+
+impl Hands {
+    fn press(&mut self, usage: u16, down: bool, repeat: bool) {
+        if down {
+            self.held.insert(usage);
+        } else {
+            self.held.remove(&usage);
+        }
+        self.inject.key(usage, down, repeat);
+    }
+
+    /// Lets go of the keys of a swipe. Whatever else is pressed, turned or
+    /// typed comes after this, so that those keys are no part of it.
+    fn end_swipe(&mut self) {
+        let Some((keys, _)) = self.swiping.take() else { return };
+        for usage in keys.iter().rev() {
+            self.press(*usage, false, false);
+        }
+    }
+
+    fn end_swipe_if_due(&mut self, now: Instant) {
+        if self.swiping.as_ref().is_some_and(|(_, until)| *until <= now) {
+            self.end_swipe();
+        }
     }
 }
 
@@ -270,6 +298,7 @@ impl Host for Hands {
     }
 
     fn button(&mut self, button: u8, down: bool) {
+        self.end_swipe();
         if down {
             if button == 1 && self.keys.files {
                 self.platform.note_press();
@@ -282,31 +311,29 @@ impl Host for Hands {
     }
 
     fn scroll(&mut self, dx: i32, dy: i32) {
+        self.end_swipe();
         self.inject.scroll(dx, dy);
     }
 
     fn swipe(&mut self, way: Way) -> bool {
+        self.end_swipe();
         let keys = self.platform.swipe_keys(way).iter().filter_map(|name| named(name));
         let keys: Vec<u16> = keys.collect();
         for usage in &keys {
-            self.key(*usage, true, false);
+            self.press(*usage, true, false);
         }
-        for usage in keys.iter().rev() {
-            self.key(*usage, false, false);
-        }
+        self.swiping = Some((keys, Instant::now() + self.platform.swipe_hold()));
+        self.end_swipe_if_due(Instant::now());
         self.platform.swipe_stays(way)
     }
 
     fn key(&mut self, usage: u16, down: bool, repeat: bool) {
-        if down {
-            self.held.insert(usage);
-        } else {
-            self.held.remove(&usage);
-        }
-        self.inject.key(usage, down, repeat);
+        self.end_swipe();
+        self.press(usage, down, repeat);
     }
 
     fn text(&mut self, text: &str) {
+        self.end_swipe();
         self.inject.text(text);
     }
 
@@ -493,6 +520,7 @@ impl Input {
                     oses: HashMap::new(),
                     held: BTreeSet::new(),
                     pressed: BTreeSet::new(),
+                    swiping: None,
                     notes: start.notes,
                     changed: false,
                     asker: asks,
@@ -562,6 +590,7 @@ impl Worker {
                 self.hands.links.next_timeout(),
                 self.speed.as_ref().map(SpeedTest::next),
                 self.hands.starting.map(|(_, until)| until),
+                self.hands.swiping.as_ref().map(|(_, until)| *until),
             ];
             let wait = next.into_iter().flatten().min();
             let wait = wait.map(|at| at.saturating_duration_since(now));
@@ -588,6 +617,7 @@ impl Worker {
                 self.act(what);
             }
             let now = Instant::now();
+            self.hands.end_swipe_if_due(now);
             self.end_late_start(now);
             self.hands.links.tick(now);
             if self.speed.as_mut().is_some_and(|test| test.tick(now, &mut self.hands.links)) {
@@ -763,6 +793,7 @@ impl Worker {
 
     /// Whatever happened, nothing stays held here and input is ours again.
     fn let_go(&mut self) {
+        self.hands.swiping = None; // its keys are among those held
         for usage in std::mem::take(&mut self.hands.held) {
             self.hands.inject.key(usage, false, false);
         }
