@@ -51,7 +51,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_QUEUED: usize = 4 * 1024 * 1024;
 /// Anyone on the network may publish as many names as they like.
 const MAX_NAMED: usize = 256;
-/// And as many devices to connect to, each of which takes a thread.
+/// And as many devices to connect to. No more threads than this connect to them.
 const MAX_FOUND: usize = 256;
 
 /// What the keys of devices that discovery found start with.
@@ -140,6 +140,9 @@ struct Connector {
     until: Option<Instant>,
     /// The thread it belongs to. One with another number ends.
     run: u64,
+    /// No thread was free for it. The next that ends takes it up, and hurries if
+    /// this says so.
+    waits: Option<bool>,
 }
 
 #[derive(Default)]
@@ -149,6 +152,10 @@ struct Table {
     rows: HashMap<u64, Row>,
     by_peer: HashMap<String, u64>,
     connectors: HashMap<String, Connector>,
+    /// How many threads connect to devices that discovery found. One goes on
+    /// for a while after its connector is gone, until the address it tries
+    /// answers or does not.
+    threads: usize,
     /// What devices call themselves, by address. Kept when a record goes: a
     /// stream says better whether the device is still there.
     names: HashMap<String, Named>,
@@ -191,6 +198,35 @@ impl Table {
         let far = found().filter(|(_, connector)| !self.reaches(&connector.entries));
         let oldest = far.min_by_key(|(_, connector)| connector.run).map(|(key, _)| key.clone());
         oldest.is_some_and(|key| self.connectors.remove(&key).is_some())
+    }
+
+    /// Whether a thread may start for the connector at `key`. If not, that one
+    /// waits. What the user named never does.
+    fn may_start(&mut self, key: &str, hurry: bool) -> bool {
+        if !key.starts_with(FOUND) {
+            return true;
+        }
+        if self.threads < MAX_FOUND {
+            self.threads += 1;
+            return true;
+        }
+        if let Some(connector) = self.connectors.get_mut(key) {
+            connector.waits = Some(hurry);
+        }
+        false
+    }
+
+    /// What a thread that is done with a found device goes on with: the newest
+    /// that waits, for the user may be looking for one that just came. With
+    /// none, the thread has to end.
+    fn take_up(&mut self) -> Option<(String, u64, bool)> {
+        let waiting = self.connectors.iter_mut().filter(|(_, c)| c.waits.is_some());
+        let Some((key, connector)) = waiting.max_by_key(|(_, c)| c.run) else {
+            self.threads -= 1;
+            return None;
+        };
+        let hurry = connector.waits.take().unwrap_or_default();
+        Some((key.clone(), connector.run, hurry))
     }
 
     /// Whether a stream reaches one of `entries` now.
@@ -308,10 +344,12 @@ fn readable(socket: &TcpStream, wait: Duration) -> bool {
     unsafe { WSAPoll(&mut asked, 1, wait.as_millis() as i32) != 0 }
 }
 
-fn spawn(name: &str, run: impl FnOnce() + Send + 'static) {
-    if let Err(error) = std::thread::Builder::new().name(name.into()).spawn(run) {
-        log::error!("no thread for {name}: {error}");
-    }
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> bool {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(run)
+        .inspect_err(|error| log::error!("no thread for {name}: {error}"))
+        .is_ok()
 }
 
 impl Lan {
@@ -451,8 +489,7 @@ impl Inner {
             }
             if !reached {
                 connector.run = run;
-                let inner = self.clone();
-                spawn("lan-out", move || inner.keep_connected(&key, run, true));
+                self.start(&mut table, key, run, true);
             }
         }
         self.changed.notify_all();
@@ -506,13 +543,31 @@ impl Inner {
             return;
         }
         let run = table.number();
-        let connector = Connector { entries, retired: false, until: None, run };
+        let connector = Connector { entries, retired: false, until: None, run, waits: None };
         table.connectors.insert(key.clone(), connector);
+        self.start(&mut table, key, run, false);
         drop(table);
         // The thread of one that made room ends now, not after its pause.
         self.changed.notify_all();
+    }
+
+    /// Starts a thread for the connector at `key`, or lets it wait for one.
+    fn start(self: &Arc<Self>, table: &mut Table, key: String, run: u64, hurry: bool) {
+        if !table.may_start(&key, hurry) {
+            return;
+        }
+        let found = key.starts_with(FOUND);
         let inner = self.clone();
-        spawn("lan-out", move || inner.keep_connected(&key, run, false));
+        let started = spawn("lan-out", move || {
+            let mut next = Some((key, run, hurry));
+            while let Some((key, run, hurry)) = next {
+                inner.keep_connected(&key, run, hurry);
+                next = if found { lock(&inner.table).take_up() } else { None };
+            }
+        });
+        if found && !started {
+            table.threads -= 1;
+        }
     }
 
     pub(crate) fn retire(&self, key: &str) {
@@ -823,7 +878,8 @@ mod tests {
             let room = !key.starts_with(FOUND) || table.make_room();
             let run = table.number();
             if room {
-                let connector = Connector { entries, retired: false, until: None, run };
+                let connector =
+                    Connector { entries, retired: false, until: None, run, waits: None };
                 table.connectors.insert(key, connector);
             }
         };
@@ -837,6 +893,39 @@ mod tests {
             assert!(table.connectors.contains_key(kept), "{kept}");
         }
         assert!(!table.connectors.contains_key("dns-sd:0"));
+    }
+
+    #[test]
+    fn many_records_start_only_so_many_threads() {
+        let mut table = Table::default();
+        let mut started = 0;
+        let mut add = |table: &mut Table, key: String| {
+            assert!(!key.starts_with(FOUND) || table.make_room());
+            let run = table.number();
+            let connector =
+                Connector { entries: vec![], retired: false, until: None, run, waits: None };
+            table.connectors.insert(key.clone(), connector);
+            started += usize::from(table.may_start(&key, false));
+        };
+        // None of these threads ends: each still tries an address.
+        for n in 0..1000 {
+            add(&mut table, format!("{FOUND}{n}"));
+        }
+        add(&mut table, "peer:127.0.0.1:9".into());
+        assert_eq!((started, table.threads), (MAX_FOUND + 1, MAX_FOUND));
+
+        // Those that end take up what waits, each once and the newest first.
+        let mut taken = Vec::new();
+        while let Some((key, run, hurry)) = table.take_up() {
+            assert_eq!((table.connectors[&key].run, hurry), (run, false));
+            taken.push(key);
+        }
+        assert_eq!((taken.len(), table.threads), (MAX_FOUND, MAX_FOUND - 1));
+        assert_eq!((&*taken[0], &*taken[MAX_FOUND - 1]), ("dns-sd:999", "dns-sd:744"));
+        for _ in 1..MAX_FOUND {
+            assert_eq!(table.take_up(), None);
+        }
+        assert_eq!(table.threads, 0);
     }
 
     #[cfg(unix)]
